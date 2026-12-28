@@ -180,6 +180,10 @@ impl Facts {
     pub fn of(op: &Op, cx: &Context) -> Facts {
         let mut facts = Facts::default();
         facts.collect(op, cx);
+        // While a subquery runs, the row of the enclosing query does not change.
+        facts
+            .dependencies
+            .push((Columns::new(), op.outer_columns()));
         // Last, because predicates decide which nullable unique keys count.
         for rel in op.relations() {
             for key in facts.keys(rel, cx) {

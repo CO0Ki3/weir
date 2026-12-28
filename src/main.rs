@@ -8,8 +8,17 @@ usage: weir check --schema <schema.sql> [--json] <query.sql>...
 
 diff exits with 1 if a query got worse. Any error exits with 2.";
 
+/// Long chains of AND and OR nest deeply, so the work gets a roomy stack.
+const STACK: usize = 256 * 1024 * 1024;
+
 fn main() -> ExitCode {
-    match run() {
+    let worker = std::thread::Builder::new().stack_size(STACK).spawn(run);
+    let result = match worker.map(|w| w.join()) {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("internal error, please report the query".into()),
+        Err(e) => Err(e.to_string()),
+    };
+    match result {
         Ok(code) => code,
         Err(message) => {
             eprintln!("error: {message}");

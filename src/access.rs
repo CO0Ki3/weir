@@ -3,6 +3,7 @@
 use crate::catalog::TypeClass;
 use crate::facts::{Context, Facts, simplify_joins};
 use crate::plan::*;
+use crate::print;
 use std::collections::BTreeSet;
 
 /// A prefix of an index that the conditions of a query can seek on.
@@ -11,6 +12,17 @@ pub struct Path {
     pub columns: Vec<String>,
     /// At most one row matches.
     pub point: bool,
+    /// Tables that have to be read first to know what to look for.
+    pub needs: BTreeSet<RelId>,
+}
+
+impl Path {
+    /// True if this path is at least as good as `other` wherever `other` works.
+    pub fn covers(&self, other: &Path) -> bool {
+        self.needs.is_subset(&other.needs)
+            && (self.point
+                || (!other.point && other.columns.iter().all(|c| self.columns.contains(c))))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -25,6 +37,8 @@ pub struct Access {
 pub struct Scan {
     pub rels: BTreeSet<RelId>,
     pub columns: BTreeSet<ColumnRef>,
+    /// False for the one full read that a join without any filter starts with.
+    pub avoidable: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -42,7 +56,9 @@ enum Kind {
 }
 
 /// A condition that could seek on `column` once `sources` have been read.
+#[derive(Clone)]
 struct Seek {
+    /// A column, or an expression in the form of `print::key` as its name.
     column: ColumnRef,
     kind: Kind,
     sources: BTreeSet<RelId>,
@@ -57,7 +73,14 @@ pub fn of_statement(statement: &Statement, cx: &Context) -> Vec<Block> {
 
 fn collect(root: &Op, cx: &Context, found: &mut Vec<Block>) {
     let (op, _) = simplify_joins(root, cx);
-    found.push(of_block(&op, cx));
+    let block = of_block(&op, cx);
+    // `ORDER BY alias` repeats the expression, and with it any subquery inside.
+    let first = block.tables.first().map(|t| t.rel);
+    let mut seen = found.iter().flat_map(|b| &b.tables).map(|t| t.rel);
+    if first.is_some_and(|rel| seen.any(|r| r == rel)) {
+        return;
+    }
+    found.push(block);
     op.walk(&mut |op| {
         for expr in op.exprs() {
             expr.walk(&mut |e| {
@@ -133,7 +156,14 @@ pub fn of_block(root: &Op, cx: &Context) -> Block {
         .collect();
     let mut reached: BTreeSet<RelId> = &(&own - &known) | &merged;
     grow(&mut reached, &known, &seeks, cx);
-    let used: BTreeSet<&ColumnRef> = seeks.iter().map(|s| &s.column).chain(&restricted).collect();
+    // Including conditions that no index could serve.
+    let used: BTreeSet<ColumnRef> = conditions
+        .iter()
+        .flat_map(|(expr, targets)| {
+            let columns = expr.columns().into_iter();
+            columns.filter(|c| targets.contains(&c.rel))
+        })
+        .collect();
     let mut scans = vec![];
     let mut started = !reached.is_empty();
     loop {
@@ -154,16 +184,17 @@ pub fn of_block(root: &Op, cx: &Context) -> Block {
         let best = options.iter().filter(|(_, after)| after.len() == most);
         let rels: BTreeSet<RelId> = best.clone().map(|(rel, _)| *rel).collect();
         // A join without any filter has to start with one full read.
-        if started || restricted.iter().any(|c| rels.contains(&c.rel)) {
-            let columns: BTreeSet<ColumnRef> = used
-                .iter()
-                .filter(|c| rels.contains(&c.rel))
-                .map(|c| (*c).clone())
-                .collect();
-            if !columns.is_empty() {
-                scans.push(Scan { rels, columns });
-            }
-        }
+        let avoidable = started || restricted.iter().any(|c| rels.contains(&c.rel));
+        let columns: BTreeSet<ColumnRef> = used
+            .iter()
+            .filter(|c| rels.contains(&c.rel))
+            .cloned()
+            .collect();
+        scans.push(Scan {
+            rels,
+            avoidable: avoidable && !columns.is_empty(),
+            columns,
+        });
         started = true;
         reached = best
             .max_by_key(|(rel, _)| std::cmp::Reverse(*rel))
@@ -237,8 +268,20 @@ fn optional(op: &Op) -> BTreeSet<RelId> {
 
 fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek>) {
     let mut add = |arg: &Expr, kind, others: &[&Expr]| {
-        let Some(column) = arg.as_column() else {
-            return;
+        let column = match arg {
+            Expr::Column(c) => c.clone(),
+            // An index on the same expression can serve this.
+            Expr::Call { .. } => {
+                let rels: BTreeSet<RelId> = arg.columns().iter().map(|c| c.rel).collect();
+                let Some(rel) = rels.first().filter(|_| rels.len() == 1) else {
+                    return;
+                };
+                ColumnRef {
+                    rel: *rel,
+                    name: print::key(arg),
+                }
+            }
+            _ => return,
         };
         let read: BTreeSet<ColumnRef> = others.iter().flat_map(|e| e.columns()).collect();
         let sources: BTreeSet<RelId> = read
@@ -248,10 +291,10 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
             .collect();
         let usable = own.contains(&column.rel)
             && !sources.contains(&column.rel)
-            && others.iter().all(|e| keeps_index(column, e, cx));
+            && others.iter().all(|e| keeps_index(&column, e, cx));
         if usable {
             out.push(Seek {
-                column: column.clone(),
+                column,
                 kind,
                 sources,
             });
@@ -271,7 +314,11 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
         Expr::InQuery { arg, .. } => add(arg, Kind::Many, &[]),
         Expr::Between { arg, low, high } => add(arg, Kind::Range, &[low, high]),
         Expr::Like { arg, pattern } if !pattern.starts_with_wildcard() => {
-            add(arg, Kind::Range, &[pattern])
+            // A number or date is converted to text first.
+            let text = |c| matches!(cx.class(c), None | Some(TypeClass::String(_)));
+            if arg.as_column().is_none_or(text) {
+                add(arg, Kind::Range, &[pattern])
+            }
         }
         Expr::Not { arg } => {
             // Rarely selective, but MySQL can turn these into ranges.
@@ -314,18 +361,33 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
     }
 }
 
-/// Comparing a string column with a number converts every row, so no index helps.
+/// False if MySQL has to convert the column before it can compare, which
+/// keeps it from using an index on that column.
 fn keeps_index(column: &ColumnRef, other: &Expr, cx: &Context) -> bool {
-    if !matches!(cx.class(column), Some(TypeClass::String(_))) {
+    let Some(TypeClass::String(collation)) = cx.class(column) else {
         return true;
-    }
+    };
     match other {
         Expr::Literal { kind, .. } => *kind != LiteralKind::Number,
-        Expr::Column(c) => !matches!(
-            cx.class(c),
-            Some(TypeClass::Integer | TypeClass::Decimal | TypeClass::Temporal(_))
-        ),
+        Expr::Column(c) => match cx.class(c) {
+            Some(TypeClass::String(other)) => keeps_collation(collation, other),
+            Some(TypeClass::Other) | None => true,
+            Some(_) => false,
+        },
         _ => true,
+    }
+}
+
+/// Two columns of one character set only compare if one is `_bin`, which wins.
+/// Across character sets the narrower side is converted to utf8mb4.
+fn keeps_collation(own: &str, other: &str) -> bool {
+    let charset = |c: &str| c.split('_').next().unwrap_or_default().to_string();
+    if own == other {
+        true
+    } else if charset(own) == charset(other) {
+        own.ends_with("_bin")
+    } else {
+        charset(own) == "utf8mb4"
     }
 }
 
@@ -345,10 +407,10 @@ fn grow(reached: &mut BTreeSet<RelId>, known: &BTreeSet<RelId>, seeks: &[Seek], 
     loop {
         let next = (known - reached).into_iter().find(|rel| {
             let indexes = cx.table(*rel).into_iter().flat_map(|t| &t.indexes);
-            indexes.filter_map(|i| i.parts.first()).any(|part| {
+            indexes.filter_map(|i| i.seek.first()).any(|part| {
                 seeks.iter().any(|s| {
                     s.column.rel == *rel
-                        && s.column.name == part.column
+                        && s.column.name == part.key
                         && s.sources.is_subset(reached)
                 })
             })
@@ -360,33 +422,67 @@ fn grow(reached: &mut BTreeSet<RelId>, known: &BTreeSet<RelId>, seeks: &[Seek], 
     }
 }
 
+/// Every way into `rel`: from constants alone, from each table that a condition
+/// refers to, and from all of them together.
 fn paths(rel: RelId, seeks: &[Seek], cx: &Context) -> Vec<Path> {
+    let seeks: Vec<&Seek> = seeks.iter().filter(|s| s.column.rel == rel).collect();
+    let mut starts: Vec<BTreeSet<RelId>> = vec![BTreeSet::new()];
+    starts.extend(seeks.iter().map(|s| s.sources.clone()));
+    starts.push(seeks.iter().flat_map(|s| s.sources.clone()).collect());
+    let mut found: Vec<Path> = vec![];
+    for start in starts {
+        let usable: Vec<&Seek> = seeks
+            .iter()
+            .copied()
+            .filter(|s| s.sources.is_subset(&start))
+            .collect();
+        for path in paths_from(rel, &usable, cx) {
+            if !found.contains(&path) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn paths_from(rel: RelId, seeks: &[&Seek], cx: &Context) -> Vec<Path> {
     let Some(table) = cx.table(rel) else {
         return vec![];
     };
-    let mut paths: Vec<Path> = vec![];
+    let primary: Vec<&str> = table
+        .primary()
+        .into_iter()
+        .flat_map(|p| p.seek.iter().map(|s| s.key.as_str()))
+        .collect();
+    let mut paths = vec![];
     for index in &table.indexes {
+        let declared: Vec<&str> = index.seek.iter().map(|s| s.key.as_str()).collect();
+        // InnoDB appends the primary key to every secondary index.
+        let hidden = primary.iter().filter(|k| !declared.contains(k));
         let mut path = Path {
             columns: vec![],
-            point: index.unique && index.complete,
+            point: false,
+            needs: BTreeSet::new(),
         };
-        for part in &index.parts {
-            let kinds: Vec<Kind> = seeks
+        let mut exact = index.unique && index.complete;
+        for (i, key) in declared.iter().chain(hidden).enumerate() {
+            let hits: Vec<&&Seek> = seeks.iter().filter(|s| s.column.name == **key).collect();
+            // Prefer the condition that depends on the fewest tables.
+            let Some(best) = hits
                 .iter()
-                .filter(|s| s.column.rel == rel && s.column.name == part.column)
-                .map(|s| s.kind)
-                .collect();
-            if kinds.is_empty() {
-                path.point = false;
+                .min_by_key(|s| (s.kind == Kind::Range, s.sources.len()))
+            else {
                 break;
-            }
-            path.columns.push(part.column.clone());
-            path.point &= kinds.contains(&Kind::One);
-            if kinds.iter().all(|k| *k == Kind::Range) {
+            };
+            path.columns.push(key.to_string());
+            path.needs.extend(best.sources.iter().copied());
+            exact &= best.kind == Kind::One;
+            path.point |= exact && i + 1 == declared.len();
+            if best.kind == Kind::Range {
                 break;
             }
         }
-        if !path.columns.is_empty() && !paths.contains(&path) {
+        if !path.columns.is_empty() {
             paths.push(path);
         }
     }
