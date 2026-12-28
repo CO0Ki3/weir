@@ -3,7 +3,7 @@
 //! SQLite from `.schema`.
 
 use crate::catalog::{
-    Catalog, Index, IndexPart, Method, SeekPart, Table, read_foreign_key, read_table,
+    Catalog, Index, IndexPart, Method, SeekPart, Table, plain_column, read_foreign_key, read_table,
 };
 use crate::lower::{Chunk, last_name, lower_expression, split_definitions};
 use crate::print;
@@ -102,7 +102,8 @@ fn note(chunk: &Chunk, catalog: &mut Catalog) {
         if chunk.has_word("DEFAULT") {
             catalog.defaulting.extend(after("DOMAIN"));
         }
-    } else if chunk.has_word("BEFORE")
+    } else if !catalog.rules.is_sqlite()
+        && chunk.has_word("BEFORE")
         && chunk.has_word("INSERT")
         && chunk.has_word("TRIGGER")
         && let Some(table) = after("ON").and_then(|t| catalog.table_mut(&t))
@@ -115,7 +116,7 @@ fn note(chunk: &Chunk, catalog: &mut Catalog) {
 /// tables keep their data in others, whose names start with their own.
 fn is_sqlite_detail(chunk: &Chunk, catalog: &mut Catalog) -> bool {
     if chunk.starts_with(&["CREATE", "VIRTUAL", "TABLE"]) {
-        catalog.views.extend(chunk.name_after("TABLE"));
+        catalog.virtual_tables.extend(chunk.name_after("TABLE"));
         return true;
     }
     let skipped = ["PRAGMA", "BEGIN", "COMMIT", "INSERT", "ANALYZE"];
@@ -129,8 +130,13 @@ fn is_sqlite_detail(chunk: &Chunk, catalog: &mut Catalog) -> bool {
     else {
         return false;
     };
-    let mut virtual_tables = catalog.views.iter();
-    name.starts_with("sqlite_") || virtual_tables.any(|v| name.starts_with(&format!("{v}_")))
+    // Those of fts3 to fts5 and of rtree.
+    let suffixes = [
+        "data", "idx", "content", "docsize", "config", "segments", "segdir", "stat", "node",
+        "rowid", "parent",
+    ];
+    let behind = |v: &String| suffixes.iter().any(|s| name == format!("{v}_{s}"));
+    name.starts_with("sqlite_") || catalog.virtual_tables.iter().any(behind)
 }
 
 fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
@@ -169,6 +175,9 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
             return Ok(());
         }
         chunk.cut_identity();
+    }
+    if catalog.rules.is_sqlite() {
+        chunk.simplify_sqlite();
     }
     chunk.cut_definition();
     let partitioned = chunk.cut_partitions();
@@ -343,6 +352,7 @@ fn constraint_index(
                     k.clone()
                 },
                 pattern: false,
+                like: None,
             })
             .collect(),
         method: Method::Ordered,
@@ -366,15 +376,24 @@ fn read_index(create: &ast::CreateIndex, table: &str, catalog: &Catalog) -> Inde
         let part = &column.column;
         let desc = matches!(part.options.sort, Some(ast::OrderBySort::Desc));
         let class = column.operator_class.as_ref().map(last_name);
-        let key = match &part.expr {
-            ast::Expr::Identifier(i) => i.value.to_lowercase(),
-            // `email COLLATE NOCASE` is about the column all the same.
-            ast::Expr::Collate { expr, .. } => expr
-                .to_string()
-                .replace(['"', '`', '['], "")
-                .replace(']', "")
-                .to_lowercase(),
-            other => print::key(&lower_expression(other, table, catalog)),
+        let plain = plain_column(&part.expr, table, catalog);
+        let key = plain
+            .clone()
+            .unwrap_or_else(|| print::key(&lower_expression(&part.expr, table, catalog)));
+        // Another collation than that of the column is no help for a plain
+        // comparison, but maybe for LIKE.
+        let like = match &part.expr {
+            ast::Expr::Collate { expr, collation } if plain.is_none() => {
+                let fits = catalog
+                    .rules
+                    .like_collations
+                    .contains(&last_name(collation).as_str());
+                let ast::Expr::Identifier(i) = &**expr else {
+                    continue;
+                };
+                fits.then(|| i.value.to_lowercase())
+            }
+            _ => None,
         };
         let label = column
             .to_string()
@@ -382,7 +401,7 @@ fn read_index(create: &ast::CreateIndex, table: &str, catalog: &Catalog) -> Inde
             .to_lowercase();
         // Only plain columns prove uniqueness and give an order that a query
         // can ask for by name.
-        whole &= matches!(part.expr, ast::Expr::Identifier(_)) && class.is_none();
+        whole &= plain.is_some() && class.is_none();
         if whole {
             parts.push(IndexPart {
                 column: key.clone(),
@@ -396,9 +415,8 @@ fn read_index(create: &ast::CreateIndex, table: &str, catalog: &Catalog) -> Inde
         seek.push(SeekPart {
             key,
             label,
-            pattern: class.is_some_and(|c| c.ends_with("_pattern_ops"))
-                || matches!(&part.expr, ast::Expr::Collate { collation, .. }
-                    if catalog.rules.like_collations.contains(&last_name(collation).as_str())),
+            pattern: class.is_some_and(|c| c.ends_with("_pattern_ops")),
+            like,
         });
     }
     Index {

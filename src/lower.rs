@@ -3,7 +3,7 @@
 use crate::catalog::{Catalog, TypeClass, classify};
 use crate::origin;
 use crate::plan::*;
-use crate::rules::{Rules, WIDE};
+use crate::rules::{Engine, Rules, WIDE};
 use sqlparser::ast::{self, BinaryOperator as Bin, SetExpr, TableFactor, UnaryOperator};
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
@@ -78,6 +78,14 @@ const AGGREGATES: &[&str] = &[
     "approx_count_distinct",
     "grouping",
     "grouping_id",
+    // SQLite
+    "json_group_array",
+    "json_group_object",
+    "jsonb_group_array",
+    "jsonb_group_object",
+    "total",
+    "median",
+    "percentile",
 ];
 
 /// One statement of a script, not yet parsed, so that a statement the parser
@@ -159,8 +167,12 @@ impl Chunk {
     }
 
     pub fn is_create_view(&self) -> bool {
-        let head = self.words().map(|(_, w)| w).take_while(|w| w != "AS");
-        self.starts_with(&["CREATE"]) && head.into_iter().any(|w| w == "VIEW")
+        // A column can be called `view` too, but comes in parentheses.
+        let paren = self.tokens.iter().position(|t| t.token == Token::LParen);
+        let mut head = self
+            .words()
+            .take_while(|(i, w)| w != "AS" && w != "TABLE" && paren.is_none_or(|p| *i < p));
+        self.starts_with(&["CREATE"]) && head.any(|(_, w)| w == "VIEW")
     }
 
     /// Nesting depth in front of every token.
@@ -321,6 +333,42 @@ impl Chunk {
                     let group = group.map(|token| TokenWithSpan { token, span: at });
                     self.tokens.splice(open..open, group);
                 }
+            }
+        }
+    }
+
+    /// Rewrites parts of a SQLite schema that the parser does not know.
+    pub fn simplify_sqlite(&mut self) {
+        let words: Vec<(usize, String)> = self.words().collect();
+        for (n, (i, word)) in words.iter().enumerate().rev() {
+            let next = |k: usize| words.get(n + k).map(|w| w.1.as_str());
+            let end = |k: usize| words[n + k].0;
+            let put = |tokens: &mut Vec<TokenWithSpan>, to: usize, text: &[&str]| {
+                let span = tokens[*i].span;
+                let new = text.iter().flat_map(|t| {
+                    [
+                        Token::make_word(t, None),
+                        Token::Whitespace(Whitespace::Space),
+                    ]
+                });
+                let new: Vec<_> = new.map(|token| TokenWithSpan { token, span }).collect();
+                tokens.splice(*i..=to, new);
+            };
+            match word.as_str() {
+                // What to do with duplicates.
+                "ON" if next(1) == Some("CONFLICT") && next(2).is_some() => {
+                    self.tokens.drain(*i..=end(2));
+                }
+                "UNSIGNED" if next(1) == Some("BIG") && next(2) == Some("INT") => {
+                    put(&mut self.tokens, end(2), &["BIGINT"]);
+                }
+                "LONG" if next(1) == Some("VARCHAR") => put(&mut self.tokens, end(1), &["TEXT"]),
+                "VARYING" if next(1) == Some("CHARACTER") => {
+                    put(&mut self.tokens, end(1), &["VARCHAR"]);
+                }
+                "ISNULL" => put(&mut self.tokens, *i, &["IS", "NULL"]),
+                "NOTNULL" => put(&mut self.tokens, *i, &["IS", "NOT", "NULL"]),
+                _ => {}
             }
         }
     }
@@ -600,19 +648,17 @@ pub fn split_definitions(sql: &str, rules: &'static Rules) -> Result<Vec<Chunk>,
     for chunk in split_statements(sql, rules)? {
         let words: Vec<String> = chunk.words().map(|(_, w)| w).collect();
         let continued = open > 0;
-        let mut before = "";
         for (i, word) in words.iter().enumerate() {
             let trigger = words.starts_with(&["CREATE".into(), "TRIGGER".into()])
                 || words.starts_with(&["CREATE".into(), "TEMP".into(), "TRIGGER".into()]);
             let atomic = word == "BEGIN"
                 && (words.get(i + 1).is_some_and(|w| w == "ATOMIC")
                     || (rules.is_sqlite() && trigger));
-            if atomic || (word == "CASE" && open > 0 && before != "END") {
+            if atomic || (word == "CASE" && open > 0) {
                 open += 1;
             } else if word == "END" && open > 0 {
                 open -= 1;
             }
-            before = word;
         }
         for t in &chunk.tokens {
             match t.token {
@@ -2115,8 +2161,12 @@ impl Lower<'_> {
                     if qualifier.is_none() && hidden {
                         return unknown("ambiguous column", sql.to_string());
                     }
-                    let system = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"];
-                    if self.catalog.rules.is_postgres() && system.contains(&name.as_str()) {
+                    let system: &[&str] = match self.catalog.rules.engine {
+                        Engine::PostgreSql => &["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"],
+                        Engine::Sqlite => &["rowid", "oid", "_rowid_"],
+                        _ => &[],
+                    };
+                    if system.contains(&name.as_str()) && !self.has_column(*rel, &name) {
                         break;
                     }
                     if self.is_known(*rel) && !self.has_column(*rel, &name) {
@@ -2131,6 +2181,10 @@ impl Lower<'_> {
                 }
                 (None, _) => {}
             }
+        }
+        let rowid = ["rowid", "oid", "_rowid_"];
+        if self.catalog.rules.is_sqlite() && rowid.contains(&name.as_str()) {
+            return self.rowid(qualifier.as_deref());
         }
         if self.catalog.rules.is_postgres() {
             // Every table has these, and a table name alone means its whole row.
@@ -2224,6 +2278,11 @@ impl Lower<'_> {
             } => {
                 let arg = self.boxed(arg);
                 let result = match target {
+                    // Never true, and true for NULL when negated.
+                    ast::InTarget::List(list) if list.is_empty() => Expr::Call {
+                        name: "in_nothing".into(),
+                        args: vec![*arg],
+                    },
                     ast::InTarget::List(list) => Expr::InList {
                         arg,
                         list: self.exprs(list),
@@ -2391,6 +2450,13 @@ impl Lower<'_> {
                     args: vec![arg],
                 }
             }
+            E::Collate {
+                expr: arg,
+                collation,
+            } => Expr::Call {
+                name: format!("collate_{}", last_name(collation)),
+                args: vec![self.expr(arg)],
+            },
             // CONVERT(date, c) is CAST(c AS date).
             E::Convert {
                 expr: arg,
@@ -2463,6 +2529,33 @@ impl Lower<'_> {
             E::Function(f) => self.function(f),
             other => unknown("expression is not supported yet", other),
         }
+    }
+
+    /// The number that SQLite gives each row. An INTEGER PRIMARY KEY is another
+    /// name for it, and otherwise nothing is known about it but that it is fast.
+    fn rowid(&self, qualifier: Option<&str>) -> Expr {
+        let scope = self.scopes.last().into_iter().flatten();
+        let mut named = scope.filter(|(alias, _)| qualifier.is_none_or(|q| q == alias));
+        let key = named.next().and_then(|(_, rel)| {
+            let table = self
+                .catalog
+                .table(self.relations[rel.0].table.as_deref()?)?;
+            let [part] = table.primary()?.parts.as_slice() else {
+                return None;
+            };
+            let integer = table.column(&part.column)?.data_type == "integer";
+            (integer && !table.heap).then(|| ColumnRef {
+                rel: *rel,
+                name: part.column.clone(),
+            })
+        });
+        key.map_or_else(
+            || Expr::Call {
+                name: "rowid".into(),
+                args: vec![],
+            },
+            Expr::Column,
+        )
     }
 
     fn class(&self, column: &ColumnRef) -> Option<&TypeClass> {
@@ -2561,7 +2654,11 @@ impl Lower<'_> {
             args.push(self.expr(filter));
         }
         args.extend(f.within_group.iter().map(|k| self.expr(&k.expr)));
-        if AGGREGATES.contains(&name.as_str())
+        // With two arguments, these are ordinary functions of SQLite.
+        let scalar = self.catalog.rules.is_sqlite()
+            && ["min", "max"].contains(&name.as_str())
+            && args.len() > 1;
+        if (AGGREGATES.contains(&name.as_str()) && !scalar)
             || self.catalog.aggregates.contains(&name)
             || !f.within_group.is_empty()
         {
@@ -2842,6 +2939,12 @@ fn binary(op: &Bin, left: Expr, right: Expr) -> Expr {
         Bin::Gt => compare(CompareOp::Gt),
         Bin::GtEq => compare(CompareOp::Ge),
         Bin::Spaceship => compare(CompareOp::NullSafeEq),
+        // `a IS 1` of SQLite, which also compares NULL.
+        other if other.to_string() == "IS" => compare(CompareOp::NullSafeEq),
+        other if other.to_string() == "IS NOT" => {
+            let (op, left, right) = compare(CompareOp::NullSafeEq);
+            return not(Expr::Compare { op, left, right });
+        }
         other => {
             return Expr::Call {
                 name: other.to_string(),

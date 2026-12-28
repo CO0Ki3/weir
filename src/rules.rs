@@ -35,6 +35,8 @@ pub struct Rules {
     pub implied_key: bool,
     /// `ORDER BY id, name` needs no sort by `name` if `id` is unique.
     pub sort_knows_keys: bool,
+    /// `a IS NULL` fixes `a` for sorting and grouping, as `a = 1` does.
+    pub null_is_constant: bool,
     /// GROUP BY without aggregates stops as DISTINCT does.
     pub group_stops_early: bool,
     /// A unique index allows a single NULL.
@@ -118,6 +120,7 @@ const MYSQL_RULES: Rules = Rules {
     dialect: &MySqlDialect {},
     implied_key: true,
     sort_knows_keys: false,
+    null_is_constant: false,
     group_stops_early: false,
     unique_null: false,
     group_by_key: true,
@@ -189,6 +192,7 @@ pub static POSTGRESQL: Rules = Rules {
     dialect: &PostgreSqlDialect {},
     implied_key: false,
     sort_knows_keys: false,
+    null_is_constant: false,
     group_stops_early: false,
     unique_null: false,
     group_by_key: true,
@@ -257,6 +261,7 @@ pub static SQLSERVER: Rules = Rules {
     dialect: &MsSqlDialect {},
     implied_key: true,
     sort_knows_keys: true,
+    null_is_constant: true,
     group_stops_early: true,
     unique_null: true,
     group_by_key: false,
@@ -327,6 +332,7 @@ pub static SQLITE: Rules = Rules {
     // The rowid, which an INTEGER PRIMARY KEY is another name for.
     implied_key: true,
     sort_knows_keys: true,
+    null_is_constant: true,
     group_stops_early: false,
     unique_null: false,
     group_by_key: true,
@@ -348,6 +354,16 @@ pub static SQLITE: Rules = Rules {
     required_column: "the column is NOT NULL without a default, so SQLite rejects this",
     skips_generated: true,
     compares: |_, _| true,
-    // The value is converted to the type of the column, not the other way round.
-    index_serves: |_, _| true,
+    index_serves: sqlite_index_serves,
 };
+
+/// A value is converted to the type of the column. Between two columns, text
+/// gives way to numbers.
+fn sqlite_index_serves(own: &TypeClass, other: Other) -> bool {
+    let text = |c: &TypeClass| matches!(c, TypeClass::String(_));
+    match other {
+        Other::Column(TypeClass::Other) => true,
+        Other::Column(other) => !text(own) || text(other),
+        _ => true,
+    }
+}

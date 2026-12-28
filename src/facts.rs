@@ -309,8 +309,7 @@ impl Facts {
                     self.not_null.extend(left.as_column().cloned());
                     self.not_null.extend(right.as_column().cloned());
                 }
-                // PostgreSQL still sorts by a column that is always NULL.
-                Expr::IsNull { arg } if !cx.catalog.rules.is_postgres() => {
+                Expr::IsNull { arg } if cx.catalog.rules.null_is_constant => {
                     let always = arg.as_column().cloned().into_iter().collect();
                     self.dependencies.push((Columns::new(), always));
                 }

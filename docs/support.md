@@ -87,7 +87,8 @@ grouped, allows one NULL in a unique index, and does not use an index on a
 SQLite 3.53 sorts in batches like PostgreSQL and knows keys like SQL Server. `LIKE`
 needs an index that ignores case, `UNION` and `GROUP BY` read every row before
 `LIMIT` applies, and `EXISTS` is checked for every row instead of becoming a join.
-A value is converted to the type of the column, so no comparison loses an index.
+A value is converted to the type of the column, so only a text column compared with a
+number column loses its index.
 
 An answer for one is often wrong for the other, so these rules are kept in one
 place per database, and each has to be confirmed on a real server.

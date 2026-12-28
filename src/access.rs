@@ -765,7 +765,12 @@ fn paths_from(rel: RelId, seeks: &[&Seek], held: &Held, cx: &Context) -> Vec<Pat
                 let c_collation = cx.class(&seek.column).is_some_and(
                     |c| matches!(c, TypeClass::String(c) if fitting.contains(&c.as_str())),
                 );
-                any_index || c_collation || index.seek.get(at).is_some_and(|s| s.pattern)
+                any_index
+                    || c_collation
+                    || index
+                        .seek
+                        .get(at)
+                        .is_some_and(|s| s.pattern || s.like.is_some())
             }
             (Method::Ordered, Kind::Range) => index.seek.get(at).is_none_or(|s| !s.pattern),
             (Method::Ordered, _) => true,
@@ -781,7 +786,10 @@ fn paths_from(rel: RelId, seeks: &[&Seek], held: &Held, cx: &Context) -> Vec<Pat
         };
         let mut exact = index.unique && index.complete;
         for (i, key) in declared.iter().chain(hidden).enumerate() {
-            let hits = seeks.iter().filter(|s| s.column.name == **key);
+            let like = index.seek.get(i).and_then(|s| s.like.as_ref());
+            let hits = seeks.iter().filter(|s| {
+                s.column.name == **key || (s.kind == Kind::Prefix && Some(&s.column.name) == like)
+            });
             let hits: Vec<&&Seek> = hits.filter(|s| serves(i, s)).collect();
             // Prefer the condition that depends on the fewest tables.
             let Some(best) = hits

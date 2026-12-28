@@ -116,6 +116,8 @@ pub struct SeekPart {
     pub label: String,
     /// Made for LIKE with a fixed start, and for no order.
     pub pattern: bool,
+    /// The column behind a key with another collation, if LIKE can use it.
+    pub like: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -185,6 +187,8 @@ pub struct Catalog {
     /// Domains that bring a default.
     pub defaulting: BTreeSet<String>,
     pub views: BTreeSet<String>,
+    /// Virtual tables of SQLite.
+    pub virtual_tables: BTreeSet<String>,
 }
 
 impl Default for Catalog {
@@ -228,6 +232,7 @@ impl Catalog {
             set_returning: BTreeSet::new(),
             defaulting: BTreeSet::new(),
             views: BTreeSet::new(),
+            virtual_tables: BTreeSet::new(),
         }
     }
 
@@ -378,6 +383,7 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
                     key: name.clone(),
                     label: name.clone(),
                     pattern: false,
+                    like: None,
                 }],
             };
             match &option.option {
@@ -478,24 +484,30 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
         }
     }
 
+    let mut null_key = false;
     if rules.is_sqlite() {
+        let text = create.to_string().to_uppercase();
+        let options = text.rsplit(')').next().unwrap_or_default();
+        let stored = options.contains("WITHOUT ROWID");
+        let strict = options.contains("STRICT");
         let mut parts = primary.iter().flat_map(|k| &k.parts);
-        let rowid = match (parts.next(), parts.next()) {
-            (Some(only), None) => table.columns.iter_mut().find(|c| c.name == only.column),
+        let only = match (parts.next(), parts.next()) {
+            (Some(only), None) => Some(only.column.clone()),
             _ => None,
         };
-        // INTEGER PRIMARY KEY is the rowid, and SQLite numbers it by itself.
-        let options = create.to_string().to_uppercase();
-        let mut stored = options.trim_end_matches(';').ends_with("WITHOUT ROWID")
-            || options.contains(") WITHOUT ROWID");
-        if let Some(c) = rowid.filter(|c| c.data_type == "integer") {
-            c.has_default = true;
-            stored = true;
-        }
-        table.heap = !stored;
+        // INTEGER PRIMARY KEY is the rowid, which SQLite numbers by itself. An
+        // old quirk leaves out the form with DESC.
+        let rowid = table
+            .columns
+            .iter_mut()
+            .find(|c| Some(&c.name) == only.as_ref() && c.data_type == "integer");
+        let alias = !stored && rowid.is_some() && !text.contains("PRIMARY KEY DESC");
+        rowid.into_iter().for_each(|c| c.has_default |= alias);
+        table.heap = !stored && !alias;
+        null_key = !stored && !alias && !strict;
     }
     // Only SQLite lets other primary keys hold NULL.
-    if let Some(key) = primary.as_ref().filter(|_| !table.heap) {
+    if let Some(key) = primary.as_ref().filter(|_| !null_key) {
         for part in &key.parts {
             if let Some(c) = table.columns.iter_mut().find(|c| c.name == part.column) {
                 c.nullable = false;
@@ -524,12 +536,12 @@ fn read_index(
         .collect();
     let mut parts = vec![];
     for c in columns {
-        let ast::Expr::Identifier(ident) = &c.column.expr else {
+        let Some(column) = plain_column(&c.column.expr, table, shell) else {
             break;
         };
         let desc = matches!(c.column.options.sort, Some(ast::OrderBySort::Desc));
         parts.push(IndexPart {
-            column: ident.value.to_lowercase(),
+            column,
             desc,
             // MySQL sorts NULL as the smallest value.
             nulls_first: !desc,
@@ -562,12 +574,32 @@ fn seek_part(part: &ast::OrderByExpr, table: &str, shell: &Catalog) -> SeekPart 
         ast::Expr::Identifier(ident) => ident.value.to_lowercase(),
         // The parser reads the prefix `email(20)` as a function call.
         ast::Expr::Function(f) if is_prefix(f, table, shell) => last_name(&f.name),
+        other if plain_column(other, table, shell).is_some() => {
+            plain_column(other, table, shell).expect("just checked")
+        }
         other => print::key(&lower_expression(other, table, shell)),
     };
     SeekPart {
         key,
         label,
         pattern: false,
+        like: None,
+    }
+}
+
+/// The column that an index part is, also if it repeats its collation.
+pub fn plain_column(part: &ast::Expr, table: &str, catalog: &Catalog) -> Option<String> {
+    match part {
+        ast::Expr::Identifier(ident) => Some(ident.value.to_lowercase()),
+        ast::Expr::Collate { expr, collation } => {
+            let ast::Expr::Identifier(ident) = &**expr else {
+                return None;
+            };
+            let name = ident.value.to_lowercase();
+            let column = catalog.table(table)?.column(&name)?;
+            (column.collation() == Some(last_name(collation).as_str())).then_some(name)
+        }
+        _ => None,
     }
 }
 

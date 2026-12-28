@@ -164,9 +164,23 @@ impl Reporter<'_> {
                     .then(|| format!("ON CONFLICT names constraint `{name}`, which does not exist"))
             }
             Conflict::Columns(columns, condition) => {
-                let wanted: BTreeSet<&String> = columns.iter().collect();
+                let wanted: BTreeSet<String> = columns.iter().cloned().collect();
+                let rowid = ["rowid", "oid", "_rowid_"];
+                if self.cx.catalog.rules.is_sqlite()
+                    && matches!(columns.as_slice(), [c] if rowid.contains(&c.as_str()))
+                {
+                    return None;
+                }
                 let fits = |i: &Index| {
-                    let keys: BTreeSet<_> = i.seek.iter().map(|s| &s.key).collect();
+                    // `UNIQUE (k COLLATE NOCASE)` answers to `k`.
+                    let bare = |key: &str| match key.strip_prefix("collate_") {
+                        Some(rest) if self.cx.catalog.rules.is_sqlite() => {
+                            let inner = rest.split_once('(').map_or(rest, |(_, r)| r);
+                            inner.trim_end_matches(')').to_string()
+                        }
+                        _ => key.to_string(),
+                    };
+                    let keys: BTreeSet<_> = i.seek.iter().map(|s| bare(&s.key)).collect();
                     let covered = match (&i.predicate, condition) {
                         (None, _) => true,
                         (Some(own), Some(given)) => print::key(own) == print::key(given),
@@ -607,7 +621,7 @@ impl Reporter<'_> {
                 ));
             }
         });
-        if rules.is_sqlite() && extremes == [true] {
+        if rules.is_sqlite() && extremes.iter().filter(|e| **e).count() == 1 {
             return;
         }
         let fixed = if !rules.group_by_key {
