@@ -3,7 +3,7 @@
 
 use crate::analyze::{CODES, Diagnostic};
 use crate::catalog::Catalog;
-use crate::lower::split_statements;
+use crate::chunk::split_statements;
 use crate::plan::Statement;
 use crate::rules::Rules;
 use serde::Deserialize;

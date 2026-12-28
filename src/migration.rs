@@ -5,8 +5,8 @@
 
 use crate::analyze::{Diagnostic, Severity};
 use crate::catalog::{Catalog, Column, Index, Table, TypeClass, read_table};
+use crate::chunk::{Chunk, split_definitions};
 use crate::ignore::Ignores;
-use crate::lower::{Chunk, split_definitions};
 use crate::plan::Loc;
 use crate::rules::{Engine, Rules};
 use crate::suggest;

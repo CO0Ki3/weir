@@ -1,7 +1,8 @@
 //! Schema information, read from `CREATE TABLE` statements such as those
 //! printed by `SHOW CREATE TABLE`.
 
-use crate::lower::{last_name, lower_expression, schema_of, split_statements};
+use crate::chunk::split_statements;
+use crate::lower::{last_name, lower_expression, schema_of};
 use crate::plan::Expr;
 use crate::print;
 use crate::rules::{self, Engine, Rules, WIDE};

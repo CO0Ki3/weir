@@ -1,6 +1,7 @@
 //! Weir finds slow SQL queries before they are deployed.
 //!
-//! `catalog` reads the schema, `lower` turns statements into the logical plan in `plan`,
+//! `catalog` reads the schema, `chunk` splits a script into
+//! statements, `lower` turns statements into the logical plan in `plan`,
 //! `facts` derives keys and functional dependencies, `access` finds usable indexes,
 //! `analyze` reports diagnostics, `diff` compares them across two schemas, and
 //! `ignore` holds those that people know not to matter. `suggest` finds indexes
@@ -11,6 +12,7 @@ pub mod access;
 pub mod analyze;
 pub mod breaks;
 pub mod catalog;
+pub mod chunk;
 pub mod collect;
 pub mod diff;
 pub mod facts;

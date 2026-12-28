@@ -5,7 +5,8 @@
 use crate::catalog::{
     Catalog, Index, IndexPart, Method, SeekPart, Table, plain_column, read_foreign_key, read_table,
 };
-use crate::lower::{self, Chunk, last_name, lower_expression, split_definitions};
+use crate::chunk::{Chunk, split_definitions};
+use crate::lower::{self, last_name, lower_expression};
 use crate::print;
 use crate::rules::{POSTGRESQL, Rules};
 use sqlparser::ast::{self, AlterColumnOperation, AlterTableOperation, Statement, TableConstraint};

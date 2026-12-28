@@ -40,6 +40,7 @@ and the query do not decide it, say less.
 | Files in `src` | |
 |---|---|
 | `catalog.rs`, `postgres.rs` | Read a schema |
+| `chunk.rs` | Splits a script into statements and prepares their text |
 | `lower.rs` | Turns a statement into a logical plan |
 | `plan.rs`, `print.rs` | The plan, and how it is written |
 | `rules.rs` | What differs between databases |

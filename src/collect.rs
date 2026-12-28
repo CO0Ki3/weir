@@ -2,7 +2,7 @@
 //! log of MySQL or the JSON log of PostgreSQL. A log holds whatever reached the
 //! server, so the language and the ORM do not matter.
 
-use crate::lower::{Chunk, split_statements};
+use crate::chunk::{Chunk, split_statements};
 use crate::origin;
 use crate::rules::{Engine, Rules};
 use crate::shape::shape;
