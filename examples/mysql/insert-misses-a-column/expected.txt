@@ -1,0 +1,7 @@
+insert loc("query.sql:2") {
+  %0 = values [1, 'PENDING', now()]
+}
+
+warning[missing-value]: INSERT gives no value for `orders.total`
+  - the column is NOT NULL without a default, so MySQL rejects this in strict mode, the default
+

@@ -1,0 +1,10 @@
+schema changes
+  column orders.currency was added
+
+query.sql:2 got worse
+  insert into orders (user_id, status, total, created_at) values (1, 'PENDING', 5000, now())
+  column orders.currency was added
++ warning[missing-value]: INSERT gives no value for `orders.currency`
+  - the column is NOT NULL without a default, so MySQL rejects this in strict mode, the default
+
+1 queries compared, 1 got worse

@@ -1,0 +1,10 @@
+update loc("query.sql:2") {
+  %0 = scan @orders as orders
+  %1 = filter %0, orders.status = 'PENDING'
+  %2 = project %1, ['EXPIRED' as status]
+}
+
+warning[full-scan]: no index can narrow the read of `orders`
+  - no index narrows the first read by: orders.status
+  - UPDATE locks every row it reads until the transaction ends, not only those that match (under REPEATABLE READ, the default)
+

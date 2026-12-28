@@ -1,0 +1,10 @@
+schema changes
+  column invitations.email changed collation from utf8mb4_0900_ai_ci to utf8mb4_general_ci
+
+query.sql:2 got worse
+  select i.id from users u join invitations i on i.email = u.email where u.id = 7
+  column invitations.email changed collation from utf8mb4_0900_ai_ci to utf8mb4_general_ci
++ warning[full-scan]: no index can narrow the read of `i`
+  - no index narrows the first read by: i.email
+
+1 queries compared, 1 got worse
