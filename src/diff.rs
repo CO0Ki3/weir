@@ -18,6 +18,27 @@ pub struct Change {
     pub schema: Vec<String>,
 }
 
+/// What happened to one table, in words.
+#[derive(Debug, Clone, Serialize)]
+pub struct TableChange {
+    pub table: String,
+    pub changes: Vec<String>,
+}
+
+/// Every table that differs, whether or not a query reads it.
+pub fn schema_changes(before: &Catalog, after: &Catalog) -> Vec<TableChange> {
+    let names: BTreeSet<&String> = before
+        .tables()
+        .chain(after.tables())
+        .map(|(n, _)| n)
+        .collect();
+    let changes = names.into_iter().map(|name| TableChange {
+        table: name.clone(),
+        changes: table_changes(name, before, after),
+    });
+    changes.filter(|c| !c.changes.is_empty()).collect()
+}
+
 type Side<'a> = (&'a Statement, &'a Catalog);
 
 /// Problems that a schema change can add without making the query slower.
@@ -153,9 +174,15 @@ fn table_changes(name: &str, before: &Catalog, after: &Catalog) -> Vec<String> {
     for c in &old.columns {
         match new.column(&c.name) {
             None => changes.push(format!("column {name}.{} was dropped", c.name)),
+            Some(n) if n.data_type != c.data_type => changes.push(format!(
+                "column {name}.{} changed from {} to {}",
+                c.name, c.data_type, n.data_type
+            )),
             Some(n) if n.class != c.class => changes.push(format!(
-                "column {name}.{} changed type or collation",
-                c.name
+                "column {name}.{} changed collation from {} to {}",
+                c.name,
+                c.collation().unwrap_or("none"),
+                n.collation().unwrap_or("none")
             )),
             Some(n) if n.nullable != c.nullable => {
                 let now = if n.nullable { "nullable" } else { "NOT NULL" };
@@ -163,6 +190,9 @@ fn table_changes(name: &str, before: &Catalog, after: &Catalog) -> Vec<String> {
             }
             Some(_) => {}
         }
+    }
+    for c in new.columns.iter().filter(|c| old.column(&c.name).is_none()) {
+        changes.push(format!("column {name}.{} was added", c.name));
     }
     let gone = |a: &Table, b: &Table, what: &str| -> Vec<String> {
         // Matched by content, so a renamed index is no change.
@@ -174,6 +204,34 @@ fn table_changes(name: &str, before: &Catalog, after: &Catalog) -> Vec<String> {
     };
     changes.extend(gone(old, new, "dropped"));
     changes.extend(gone(new, old, "added"));
+    let hidden = |a: &Table, b: &Table, what: &str| -> Vec<String> {
+        a.invisible
+            .iter()
+            .filter(|i| !b.invisible.iter().any(|j| shape(i) == shape(j)))
+            .map(|i| format!("invisible index {name}.{} was {what}", describe(i)))
+            .collect()
+    };
+    changes.extend(hidden(old, new, "dropped"));
+    changes.extend(hidden(new, old, "added"));
+    let keys = |a: &Table, b: &Table, what: &str| -> Vec<String> {
+        a.foreign_keys
+            .iter()
+            .filter(|k| !b.foreign_keys.contains(k))
+            .map(|k| {
+                let (from, to) = (k.columns.join(", "), k.references.join(", "));
+                format!(
+                    "foreign key {name} ({from}) to {} ({to}) was {what}",
+                    k.table
+                )
+            })
+            .collect()
+    };
+    changes.extend(keys(old, new, "dropped"));
+    changes.extend(keys(new, old, "added"));
+    if old.partitioned != new.partitioned {
+        let now = if new.partitioned { "now" } else { "no longer" };
+        changes.push(format!("table {name} is {now} partitioned"));
+    }
     changes
 }
 
