@@ -225,9 +225,21 @@ fn table_changes(name: &str, before: &Catalog, after: &Catalog) -> Vec<String> {
                 c.collation().unwrap_or("none"),
                 n.collation().unwrap_or("none")
             )),
+            Some(n) if n.generated != c.generated => {
+                let now = if n.generated { "now" } else { "no longer" };
+                changes.push(format!("column {name}.{} is {now} generated", c.name))
+            }
             Some(n) if n.nullable != c.nullable => {
                 let now = if n.nullable { "nullable" } else { "NOT NULL" };
                 changes.push(format!("column {name}.{} is now {now}", c.name))
+            }
+            Some(n) if n.has_default != c.has_default => {
+                let now = if n.has_default {
+                    "now has a"
+                } else {
+                    "lost its"
+                };
+                changes.push(format!("column {name}.{} {now} default", c.name))
             }
             Some(_) => {}
         }

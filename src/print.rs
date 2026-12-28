@@ -41,6 +41,8 @@ pub fn key(expr: &Expr) -> String {
         name: String::new(),
         table: None,
         columns: None,
+        origins: vec![],
+        shared: false,
         index_hints: vec![],
     };
     self::expr(expr, &vec![blank; last + 1])

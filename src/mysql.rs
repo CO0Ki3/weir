@@ -6,7 +6,7 @@ use sqlparser::ast::{self, BinaryOperator as Bin, SetExpr, TableFactor, UnaryOpe
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const DIALECT: MySqlDialect = MySqlDialect {};
 
@@ -273,6 +273,10 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 ignored: vec![],
                 ctes: vec![],
                 merged: BTreeMap::new(),
+                uses: BTreeMap::new(),
+                hidden: BTreeSet::new(),
+                common: BTreeSet::new(),
+                last_scope: vec![],
             };
             let mut write = None;
             let root = match chunk.parse() {
@@ -283,6 +287,13 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 Ok(_) => unknown_op("this kind of statement is not supported", text),
                 Err(e) => unknown_op(&format!("parse error: {e}"), text),
             };
+            for uses in lower.uses.values().filter(|u| u.len() > 1) {
+                for range in uses {
+                    lower.relations[range.clone()]
+                        .iter_mut()
+                        .for_each(|r| r.shared = true);
+                }
+            }
             Statement {
                 loc,
                 name,
@@ -306,6 +317,10 @@ pub fn lower_expression(expr: &ast::Expr, table: &str, catalog: &Catalog) -> Exp
         ignored: vec![],
         ctes: vec![],
         merged: BTreeMap::new(),
+        uses: BTreeMap::new(),
+        hidden: BTreeSet::new(),
+        common: BTreeSet::new(),
+        last_scope: vec![],
     };
     lower.relation(table.to_string(), Some(table.to_string()));
     lower.expr(expr)
@@ -354,13 +369,33 @@ struct Lower<'a> {
     scopes: Vec<Scope>,
     ignored: Vec<String>,
     /// Common table expressions in reach, innermost last.
-    ctes: Vec<ast::Cte>,
+    ctes: Vec<Cte>,
+    /// Relations that each use of a CTE created, by the text of the CTE.
+    uses: BTreeMap<String, Vec<std::ops::Range<usize>>>,
+    /// Columns that a USING join shows through the other table.
+    hidden: BTreeSet<(RelId, String)>,
+    /// Columns that stand for both sides of a USING join.
+    common: BTreeSet<(RelId, String)>,
+    /// Tables of the query lowered last, for clauses that follow it.
+    last_scope: Scope,
     /// Derived tables that were merged, with what each output column stands for.
     merged: BTreeMap<RelId, Vec<(String, Expr)>>,
 }
 
+#[derive(Clone)]
+struct Cte {
+    cte: ast::Cte,
+    recursive: bool,
+    /// Queries around the WITH clause. The CTE does not see those further in.
+    depth: usize,
+}
+
 /// CTEs that use each other twice double the plan with every step.
-const MAX_RELATIONS: usize = 1000;
+const MAX_RELATIONS: usize = 5000;
+
+/// Expression nodes that a derived table may bring when it is merged. Merging
+/// copies them to every use, which can double at each level of nesting.
+const MAX_MERGED: usize = 500;
 
 impl Lower<'_> {
     fn update(&mut self, update: &ast::Update, write: &mut Option<Write>) -> Op {
@@ -375,6 +410,14 @@ impl Lower<'_> {
             tables: self.tables(changed),
             columns,
             width: None,
+            defaulted: update
+                .assignments
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| is_default(&a.value))
+                .map(|(i, _)| i)
+                .collect(),
+            ignore: false,
         });
         Op::Project {
             input: Box::new(source),
@@ -407,6 +450,8 @@ impl Lower<'_> {
             tables: self.tables(changed),
             columns: vec![],
             width: None,
+            defaulted: vec![],
+            ignore: false,
         });
         op
     }
@@ -417,20 +462,24 @@ impl Lower<'_> {
         };
         let table = last_name(name);
         let mut width = None;
-        let mut from_query = false;
+        let mut defaulted = vec![];
         let source = match insert.source.as_deref() {
             Some(query) => match &*query.body {
                 SetExpr::Values(rows) => {
                     self.scopes.push(vec![]);
                     let first = rows.rows.first();
                     width = first.map(|r| r.len());
+                    let columns = 0..width.unwrap_or(0);
+                    let default =
+                        |i: &usize| rows.rows.iter().all(|r| r.get(*i).is_some_and(is_default));
+                    defaulted = columns.filter(default).collect();
+                    self.last_scope = vec![];
                     let values = rows.rows.iter().flat_map(|r| self.exprs(r.iter()));
                     let values = values.collect();
                     self.scopes.pop();
                     Op::Values { values }
                 }
                 _ => {
-                    from_query = true;
                     let op = self.query(query);
                     if let Op::Project { items, .. } = &op {
                         let known = items.iter().all(|i| !i.expr.has_unknown());
@@ -450,17 +499,39 @@ impl Lower<'_> {
             .map(|c| self.column(None, &last_name(c), c))
             .collect();
         let (set, mut items) = self.assignments(&insert.assignments);
+        let named = columns.len();
         columns.extend(set);
+        let set = insert.assignments.iter().enumerate();
+        defaulted.extend(
+            set.filter(|(_, a)| is_default(&a.value))
+                .map(|(i, _)| named + i),
+        );
         if let Some(ast::OnInsert::DuplicateKeyUpdate(update)) = &insert.on {
-            if from_query {
-                // The values may read the tables of the SELECT.
-                self.ignored.push("ON DUPLICATE KEY UPDATE".into());
-            } else {
-                let (updated, values) = self.assignments(update);
-                // Not given by the INSERT itself, so only checked for existence.
-                items.extend(values);
-                items.extend(updated.into_iter().map(|expr| Item { expr, name: None }));
+            // The new values can use the tables of the SELECT and the alias of
+            // the new row. The table itself comes first.
+            let mut around = std::mem::take(&mut self.last_scope);
+            if let Some(row) = &insert.insert_alias {
+                self.scopes.push(vec![]);
+                let rel = self.relation(last_name(&row.row_alias), None);
+                let aliases = row.col_aliases.as_ref().filter(|a| !a.is_empty());
+                let names = match aliases {
+                    Some(names) => Some(names.iter().map(|n| n.value.to_lowercase()).collect()),
+                    None if insert.columns.is_empty() => {
+                        let table = self.catalog.table(&table);
+                        table.map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
+                    }
+                    None => Some(insert.columns.iter().map(last_name).collect()),
+                };
+                self.relations[rel.0].columns = names;
+                around.extend(self.scopes.pop().unwrap_or_default());
             }
+            let at = self.scopes.len() - 1;
+            self.scopes.insert(at, around);
+            let (updated, values) = self.assignments(update);
+            self.scopes.remove(at);
+            // Not given by the INSERT itself, so only checked for existence.
+            items.extend(values);
+            items.extend(updated.into_iter().map(|expr| Item { expr, name: None }));
         }
         self.scopes.pop();
         *write = Some(Write {
@@ -472,6 +543,8 @@ impl Lower<'_> {
             tables: vec![table],
             columns,
             width,
+            defaulted,
+            ignore: insert.ignore,
         });
         if items.is_empty() {
             return source;
@@ -555,11 +628,16 @@ impl Lower<'_> {
     fn query(&mut self, query: &ast::Query) -> Op {
         let outer = self.ctes.len();
         if let Some(with) = &query.with {
-            self.ctes.extend(with.cte_tables.iter().cloned());
+            let depth = self.scopes.len();
+            self.ctes.extend(with.cte_tables.iter().map(|cte| Cte {
+                cte: cte.clone(),
+                recursive: with.recursive,
+                depth,
+            }));
         }
         self.scopes.push(vec![]);
         let op = self.query_in_scope(query);
-        self.scopes.pop();
+        self.last_scope = self.scopes.pop().unwrap_or_default();
         self.ctes.truncate(outer);
         op
     }
@@ -704,8 +782,10 @@ impl Lower<'_> {
     fn joins(&mut self, item: &ast::TableWithJoins, joined: bool) -> Op {
         let joined = joined || !item.joins.is_empty();
         use ast::JoinOperator as J;
+        let start = self.scopes.last().map_or(0, |s| s.len());
         let mut left = self.source(&item.relation, joined);
         for join in &item.joins {
+            let middle = self.scopes.last().map_or(0, |s| s.len());
             let right = self.source(&join.relation, joined);
             let (kind, swap, constraint) = match &join.join_operator {
                 J::Join(c) | J::Inner(c) | J::CrossJoin(c) => (JoinKind::Inner, false, c),
@@ -734,7 +814,7 @@ impl Lower<'_> {
                 ast::JoinConstraint::Using(names) => Some(Expr::And {
                     args: names
                         .iter()
-                        .map(|n| self.using(&last_name(n), &left, &right))
+                        .map(|n| self.using(&last_name(n), start, middle, swap))
                         .collect(),
                 }),
                 other => Some(unknown(
@@ -742,7 +822,11 @@ impl Lower<'_> {
                     format!("{other:?}"),
                 )),
             };
-            let (l, r) = if swap { (right, left) } else { (left, right) };
+            let (mut l, mut r) = if swap { (right, left) } else { (left, right) };
+            if let (JoinKind::Inner, Some(on)) = (kind, &on) {
+                push_down(&mut l, on);
+                push_down(&mut r, on);
+            }
             left = Op::Join {
                 kind,
                 left: Box::new(l),
@@ -753,34 +837,38 @@ impl Lower<'_> {
         left
     }
 
-    fn using(&self, name: &str, left: &Op, right: &Op) -> Expr {
-        let find = |side: &Op| {
-            let mut owners = side
-                .relations()
-                .into_iter()
-                .filter(|r| self.has_column(*r, name));
+    /// `right` is where the tables of the right side start in the scope.
+    fn using(&mut self, name: &str, start: usize, right: usize, swap: bool) -> Expr {
+        let scope = self.scopes.last().cloned().unwrap_or_default();
+        let find = |side: &[(String, RelId)]| {
+            let mut owners = side.iter().map(|(_, rel)| *rel).filter(|rel| {
+                self.has_column(*rel, name) && !self.hidden.contains(&(*rel, name.to_string()))
+            });
+            let known = side.iter().all(|(_, rel)| self.is_known(*rel));
             match (owners.next(), owners.next()) {
-                (Some(rel), None) => Some(Expr::Column(ColumnRef {
-                    rel,
-                    name: name.into(),
-                })),
+                (Some(rel), None) if known => Some(rel),
                 _ => None,
             }
         };
-        match (find(left), find(right)) {
-            (Some(l), Some(r)) => Expr::Compare {
-                op: CompareOp::Eq,
-                left: Box::new(l),
-                right: Box::new(r),
-            },
-            _ => unknown("cannot resolve USING column", name),
-        }
+        let (Some(l), Some(r)) = (find(&scope[start..right]), find(&scope[right..])) else {
+            return unknown("cannot resolve USING column", name);
+        };
+        let expr = Expr::Compare {
+            op: CompareOp::Eq,
+            left: Box::new(self.resolved(l, name)),
+            right: Box::new(self.resolved(r, name)),
+        };
+        // The side that an outer join keeps gives the value.
+        let (kept, hidden) = if swap { (r, l) } else { (l, r) };
+        self.hidden.insert((hidden, name.to_string()));
+        self.common.insert((kept, name.to_string()));
+        expr
     }
 
     fn find_cte(&self, name: &str) -> Option<usize> {
         self.ctes
             .iter()
-            .rposition(|c| c.alias.name.value.to_lowercase() == name)
+            .rposition(|c| c.cte.alias.name.value.to_lowercase() == name)
     }
 
     /// A query in FROM. `joined` says whether other tables stand next to it.
@@ -798,6 +886,11 @@ impl Lower<'_> {
         if let Some(siblings) = siblings {
             *self.scopes.last_mut().expect("inside a query") = siblings;
         }
+        self.place(body, alias, lateral, joined)
+    }
+
+    /// Makes a lowered query a source of the query around it.
+    fn place(&mut self, body: Op, alias: &ast::TableAlias, lateral: bool, joined: bool) -> Op {
         let rel = self.relation(alias.name.value.to_lowercase(), None);
         let mut names = output_names(&body);
         if !alias.columns.is_empty() {
@@ -810,6 +903,10 @@ impl Lower<'_> {
             );
         }
         self.relations[rel.0].columns = names.clone();
+        if let Op::Project { items, .. } = &body {
+            self.relations[rel.0].origins =
+                items.iter().map(|i| i.expr.as_column().cloned()).collect();
+        }
         match (body, names) {
             (Op::Project { input, items }, Some(names))
                 if !lateral && is_mergeable(&input, &items, joined) =>
@@ -851,12 +948,19 @@ impl Lower<'_> {
                 }
                 SetExpr::Query(inner) => branches.push(self.query(inner)),
                 other => {
-                    let mut single = query.clone();
-                    single.with = None;
-                    single.order_by = None;
-                    single.limit_clause = None;
-                    *single.body = other.clone();
-                    branches.push(self.query(&single));
+                    // Not a clone of `query`, which holds all the other branches.
+                    branches.push(self.query(&ast::Query {
+                        with: None,
+                        body: Box::new(other.clone()),
+                        order_by: None,
+                        limit_clause: None,
+                        fetch: None,
+                        locks: vec![],
+                        for_clause: None,
+                        settings: None,
+                        format_clause: None,
+                        pipe_operators: vec![],
+                    }));
                 }
             }
         }
@@ -910,15 +1014,21 @@ impl Lower<'_> {
             {
                 let name = last_name(name);
                 let at = self.find_cte(&name).expect("just found");
-                let cte = self.ctes[at].clone();
+                let Cte {
+                    cte,
+                    recursive,
+                    depth,
+                } = self.ctes[at].clone();
                 let mut label = cte.alias.clone();
                 if let Some(alias) = alias {
                     label.name = alias.name.clone();
                 }
                 let text = cte.query.to_string().to_lowercase();
-                let recursive = text
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .any(|w| w == name);
+                // Without RECURSIVE its own name means a table or an earlier CTE.
+                let recursive = recursive
+                    && text
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .any(|w| w == name);
                 if recursive || self.relations.len() > MAX_RELATIONS {
                     let rel = self.relation(label.name.value.to_lowercase(), None);
                     return Op::Unknown {
@@ -929,9 +1039,22 @@ impl Lower<'_> {
                 }
                 // A CTE sees only those defined before it.
                 let later = self.ctes.split_off(at);
-                let op = self.derived(&cte.query, &label, false, joined);
+                let start = self.relations.len();
+                let nearer = self.scopes.split_off(depth);
+                let body = self.query(&cte.query);
+                self.scopes.extend(nearer);
+                let op = self.place(body, &label, false, joined);
                 self.ctes.extend(later);
+                let created = start..self.relations.len();
+                self.uses.entry(cte.to_string()).or_default().push(created);
                 op
+            }
+            TableFactor::Table { name, .. }
+                if name.0.len() == 1
+                    && last_name(name) == "dual"
+                    && self.catalog.table("dual").is_none() =>
+            {
+                Op::Values { values: vec![] }
             }
             TableFactor::Table {
                 name,
@@ -995,6 +1118,8 @@ impl Lower<'_> {
             name,
             table,
             columns: None,
+            origins: vec![],
+            shared: false,
             index_hints: vec![],
         });
         self.scopes
@@ -1085,13 +1210,21 @@ impl Lower<'_> {
                 });
                 continue;
             }
+            let all = matches!(item, ast::SelectItem::Wildcard(_));
+            let mut listed: Vec<(RelId, &str)> = vec![];
             for rel in rels {
                 let columns = self.columns(rel).unwrap_or_default();
-                items.extend(columns.into_iter().map(|c| Item {
-                    expr: self.resolved(rel, c),
-                    name: Some(c.to_string()),
-                }));
+                listed.extend(columns.into_iter().map(|c| (rel, c)));
             }
+            if all {
+                // `*` lists the columns of USING once, in front.
+                listed.retain(|(rel, c)| !self.hidden.contains(&(*rel, c.to_string())));
+                listed.sort_by_key(|(rel, c)| !self.common.contains(&(*rel, c.to_string())));
+            }
+            items.extend(listed.into_iter().map(|(rel, c)| Item {
+                expr: self.resolved(rel, c),
+                name: Some(c.to_string()),
+            }));
         }
         items
     }
@@ -1145,7 +1278,9 @@ impl Lower<'_> {
         for scope in self.scopes.iter().rev() {
             let mut matches = scope.iter().filter(|(alias, rel)| match &qualifier {
                 Some(q) => alias == q,
-                None => self.has_column(*rel, &name),
+                None => {
+                    self.has_column(*rel, &name) && !self.hidden.contains(&(*rel, name.clone()))
+                }
             });
             match (matches.next(), matches.next()) {
                 (Some(_), Some(_)) => return unknown("ambiguous column", sql.to_string()),
@@ -1184,6 +1319,10 @@ impl Lower<'_> {
         match expr {
             E::Identifier(ident) if ident.value.starts_with('@') => Expr::Param {
                 name: ident.value.clone(),
+            },
+            E::Identifier(ident) if is_default(expr) => Expr::Call {
+                name: ident.value.to_lowercase(),
+                args: vec![],
             },
             E::Identifier(ident) => self.column(None, &ident.value, expr),
             E::CompoundIdentifier(parts) if parts.len() >= 2 => {
@@ -1462,7 +1601,11 @@ fn is_mergeable(input: &Op, items: &[Item], joined: bool) -> bool {
             plain
         }
     };
-    is_plain(source) && items.iter().all(simple)
+    let mut size = 0;
+    items.iter().for_each(|i| i.expr.walk(&mut |_| size += 1));
+    // Plain columns do not grow, however many there are.
+    let small = size <= MAX_MERGED || size == items.len();
+    small && is_plain(source) && items.iter().all(simple)
 }
 
 /// Copies conditions on a derived table into the queries behind it, as MySQL
@@ -1534,6 +1677,16 @@ fn push_into(query: &mut Op, predicate: &Expr, names: &[String], used: &[usize])
         input: Box::new(old),
         predicate: inner,
     };
+}
+
+/// The keyword DEFAULT in place of a value.
+fn is_default(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Identifier(i) => {
+            i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default")
+        }
+        _ => false,
+    }
 }
 
 fn find_alias(name: &str, items: &[Item]) -> Option<Expr> {
