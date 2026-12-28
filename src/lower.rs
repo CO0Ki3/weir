@@ -1,6 +1,6 @@
 //! Turns the statements of a script into logical plans.
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, TypeClass};
 use crate::plan::*;
 use crate::rules::Rules;
 use sqlparser::ast::{self, BinaryOperator as Bin, SetExpr, TableFactor, UnaryOperator};
@@ -27,6 +27,21 @@ const AGGREGATES: &[&str] = &[
     "variance",
     "json_arrayagg",
     "json_objectagg",
+    // PostgreSQL
+    "string_agg",
+    "array_agg",
+    "json_agg",
+    "jsonb_agg",
+    "json_object_agg",
+    "jsonb_object_agg",
+    "bool_and",
+    "bool_or",
+    "every",
+    "percentile_cont",
+    "percentile_disc",
+    "mode",
+    "corr",
+    "range_agg",
 ];
 
 /// One statement of a script, not yet parsed, so that a statement the parser
@@ -431,6 +446,8 @@ struct Lower<'a> {
 struct Cte {
     cte: ast::Cte,
     recursive: bool,
+    /// How often its name occurs after its definition.
+    uses: usize,
     /// Queries around the WITH clause. The CTE does not see those further in.
     depth: usize,
 }
@@ -445,9 +462,16 @@ const MAX_MERGED: usize = 500;
 impl Lower<'_> {
     fn update(&mut self, update: &ast::Update, write: &mut Option<Write>) -> Op {
         self.scopes.push(vec![]);
-        let from = std::slice::from_ref(&update.table);
-        let source = self.read(from, &update.selection, &update.order_by, &update.limit);
-        let (columns, items) = self.assignments(&update.assignments);
+        let mut from = vec![update.table.clone()];
+        if let Some(
+            ast::UpdateTableFromKind::BeforeSet(more) | ast::UpdateTableFromKind::AfterSet(more),
+        ) = &update.from
+        {
+            from.extend(more.iter().cloned());
+        }
+        let source = self.read(&from, &update.selection, &update.order_by, &update.limit);
+        let (columns, mut items) = self.assignments(&update.assignments);
+        items.extend(self.items(update.returning.as_deref().unwrap_or_default()));
         self.scopes.pop();
         let changed = columns.iter().filter_map(|c| c.as_column()).map(|c| c.rel);
         *write = Some(Write {
@@ -455,6 +479,7 @@ impl Lower<'_> {
             tables: self.tables(changed),
             columns,
             width: None,
+            conflict: vec![],
             defaulted: update
                 .assignments
                 .iter()
@@ -473,9 +498,20 @@ impl Lower<'_> {
     fn delete(&mut self, delete: &ast::Delete, write: &mut Option<Write>) -> Op {
         let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) =
             &delete.from;
-        let source = delete.using.as_ref().unwrap_or(from);
+        // MySQL repeats the target in USING, and PostgreSQL must not.
+        let mut source = delete.using.clone().unwrap_or_default();
+        if source.is_empty() || self.catalog.rules.is_postgres() {
+            source.splice(0..0, from.iter().cloned());
+        }
         self.scopes.push(vec![]);
-        let op = self.read(source, &delete.selection, &delete.order_by, &delete.limit);
+        let mut op = self.read(&source, &delete.selection, &delete.order_by, &delete.limit);
+        let items = self.items(delete.returning.as_deref().unwrap_or_default());
+        if !items.is_empty() {
+            op = Op::Project {
+                input: Box::new(op),
+                items,
+            };
+        }
         let scope = self.scopes.pop().unwrap_or_default();
         // `DELETE a FROM a JOIN b` and `DELETE FROM a USING a JOIN b` name the
         // tables to change. Otherwise there is only one.
@@ -495,6 +531,7 @@ impl Lower<'_> {
             tables: self.tables(changed),
             columns: vec![],
             width: None,
+            conflict: vec![],
             defaulted: vec![],
             ignore: false,
         });
@@ -533,7 +570,11 @@ impl Lower<'_> {
                     op
                 }
             },
-            // INSERT INTO t SET a = 1
+            // INSERT INTO t SET a = 1, or INSERT INTO t DEFAULT VALUES
+            None if insert.assignments.is_empty() => {
+                width = Some(0);
+                Op::Values { values: vec![] }
+            }
             None => Op::Values { values: vec![] },
         };
         self.scopes.push(vec![]);
@@ -551,6 +592,32 @@ impl Lower<'_> {
             set.filter(|(_, a)| is_default(&a.value))
                 .map(|(i, _)| named + i),
         );
+        let mut conflict = vec![];
+        if let Some(ast::OnInsert::OnConflict(on)) = &insert.on {
+            if let Some(ast::ConflictTarget::Columns { columns, .. }) = &on.conflict_target {
+                conflict = columns.iter().map(|c| c.value.to_lowercase()).collect();
+            }
+            if let ast::OnConflictAction::DoUpdate(update) = &on.action {
+                // EXCLUDED is the row that was meant to be inserted.
+                self.scopes.push(vec![]);
+                let rel = self.relation("excluded".into(), None);
+                let columns = self.catalog.table(&table);
+                self.relations[rel.0].columns =
+                    columns.map(|t| t.columns.iter().map(|c| c.name.clone()).collect());
+                let excluded = self.scopes.pop().unwrap_or_default();
+                let at = self.scopes.len() - 1;
+                self.scopes.insert(at, excluded);
+                let (updated, values) = self.assignments(&update.assignments);
+                items.extend(values);
+                items.extend(updated.into_iter().map(|expr| Item { expr, name: None }));
+                if let Some(selection) = &update.selection {
+                    let expr = self.expr(selection);
+                    items.push(Item { expr, name: None });
+                }
+                self.scopes.remove(at);
+            }
+        }
+        items.extend(self.items(insert.returning.as_deref().unwrap_or_default()));
         if let Some(ast::OnInsert::DuplicateKeyUpdate(update)) = &insert.on {
             // The new values can use the tables of the SELECT and the alias of
             // the new row. The table itself comes first.
@@ -588,7 +655,10 @@ impl Lower<'_> {
             tables: vec![table],
             columns,
             width,
+            conflict,
             defaulted,
+            // OVERRIDING SYSTEM VALUE is not about missing values, but it does
+            // allow what is reported for identity columns.
             ignore: insert.ignore,
         });
         if items.is_empty() {
@@ -620,7 +690,8 @@ impl Lower<'_> {
         if !order_by.is_empty() {
             let keys = order_by.iter().map(|o| SortKey {
                 expr: self.expr(&o.expr),
-                desc: matches!(o.options.sort, Some(ast::OrderBySort::Desc)),
+                desc: is_desc(&o.options),
+                nulls_first: self.nulls_first(&o.options),
             });
             op = Op::Sort {
                 keys: keys.collect(),
@@ -678,6 +749,7 @@ impl Lower<'_> {
                 cte: cte.clone(),
                 recursive: with.recursive,
                 depth,
+                uses: uses_of(cte, query),
             }));
         }
         self.scopes.push(vec![]);
@@ -758,7 +830,14 @@ impl Lower<'_> {
                     distinct: true,
                 };
             }
-            Some(_) => return unknown_op("DISTINCT ON is not MySQL", query),
+            Some(ast::Distinct::On(on)) => {
+                op = Op::Aggregate {
+                    input: Box::new(op),
+                    keys: on.iter().map(|e| self.key(e, &items, true)).collect(),
+                    aggregates: vec![],
+                    distinct: true,
+                };
+            }
         }
         if !sort.is_empty() {
             op = Op::Sort {
@@ -782,9 +861,17 @@ impl Lower<'_> {
         };
         let keys = list.iter().map(|o| SortKey {
             expr: self.key(&o.expr, items, true),
-            desc: matches!(o.options.sort, Some(ast::OrderBySort::Desc)),
+            desc: is_desc(&o.options),
+            nulls_first: self.nulls_first(&o.options),
         });
         Some(keys.collect())
+    }
+
+    /// PostgreSQL sorts NULL as the largest value and MySQL as the smallest.
+    fn nulls_first(&self, options: &ast::OrderByOptions) -> bool {
+        let desc = is_desc(options);
+        let usual = desc == self.catalog.rules.is_postgres();
+        options.nulls_first.unwrap_or(usual)
     }
 
     fn limited(&mut self, mut op: Op, query: &ast::Query) -> Op {
@@ -797,7 +884,8 @@ impl Lower<'_> {
                 (limit.as_ref(), offset.as_ref().map(|o| &o.value))
             }
         };
-        if let Some(count) = count {
+        let first = query.fetch.as_ref().and_then(|f| f.quantity.as_ref());
+        if let Some(count) = count.or(first) {
             op = Op::Limit {
                 input: Box::new(op),
                 count: self.expr(count),
@@ -910,6 +998,17 @@ impl Lower<'_> {
         expr
     }
 
+    /// PostgreSQL computes a CTE once if it is used more than once, and does
+    /// not take the conditions of either use into it.
+    fn is_fenced(&self, cte: &ast::Cte, uses: usize) -> bool {
+        self.catalog.rules.is_postgres()
+            && match cte.materialized {
+                Some(ast::CteAsMaterialized::Materialized) => true,
+                Some(ast::CteAsMaterialized::NotMaterialized) => false,
+                None => uses > 1,
+            }
+    }
+
     fn find_cte(&self, name: &str) -> Option<usize> {
         self.ctes
             .iter()
@@ -931,11 +1030,20 @@ impl Lower<'_> {
         if let Some(siblings) = siblings {
             *self.scopes.last_mut().expect("inside a query") = siblings;
         }
-        self.place(body, alias, lateral, joined)
+        self.place(body, alias, lateral, joined, false)
     }
 
     /// Makes a lowered query a source of the query around it.
-    fn place(&mut self, body: Op, alias: &ast::TableAlias, lateral: bool, joined: bool) -> Op {
+    /// `fenced` keeps it apart, as a materialized CTE is.
+    fn place(
+        &mut self,
+        body: Op,
+        alias: &ast::TableAlias,
+        lateral: bool,
+        joined: bool,
+        fenced: bool,
+    ) -> Op {
+        let postgres = self.catalog.rules.is_postgres();
         let rel = self.relation(alias.name.value.to_lowercase(), None);
         let mut names = output_names(&body);
         if !alias.columns.is_empty() {
@@ -954,7 +1062,10 @@ impl Lower<'_> {
         }
         match (body, names) {
             (Op::Project { input, items }, Some(names))
-                if !lateral && is_mergeable(&input, &items, joined) =>
+                if !lateral
+                    && !fenced
+                    && !(postgres && matches!(*input, Op::Sort { .. }))
+                    && is_mergeable(&input, &items, joined) =>
             {
                 let exprs = items.into_iter().map(|i| i.expr);
                 self.merged
@@ -969,7 +1080,8 @@ impl Lower<'_> {
                 rel,
                 queries: vec![body],
                 distinct: false,
-                materialized: true,
+                materialized: !self.catalog.rules.derived_streams,
+                fence: false,
             },
         }
     }
@@ -1018,6 +1130,7 @@ impl Lower<'_> {
                 queries: branches,
                 distinct,
                 materialized: false,
+                fence: false,
             };
         };
         let items: Vec<Item> = names
@@ -1035,6 +1148,7 @@ impl Lower<'_> {
             queries: branches,
             distinct,
             materialized: false,
+            fence: false,
         };
         let Some(sort) = self.sort_keys(query, &items) else {
             return unknown_op("ORDER BY ALL is not MySQL", query);
@@ -1063,6 +1177,7 @@ impl Lower<'_> {
                     cte,
                     recursive,
                     depth,
+                    uses,
                 } = self.ctes[at].clone();
                 let mut label = cte.alias.clone();
                 if let Some(alias) = alias {
@@ -1088,7 +1203,11 @@ impl Lower<'_> {
                 let nearer = self.scopes.split_off(depth);
                 let body = self.query(&cte.query);
                 self.scopes.extend(nearer);
-                let op = self.place(body, &label, false, joined);
+                let fenced = self.is_fenced(&cte, uses);
+                let mut op = self.place(body, &label, false, joined, fenced);
+                if let (true, Op::Derived { fence, .. }) = (fenced, &mut op) {
+                    *fence = true;
+                }
                 self.ctes.extend(later);
                 let created = start..self.relations.len();
                 self.uses.entry(cte.to_string()).or_default().push(created);
@@ -1387,7 +1506,7 @@ impl Lower<'_> {
                     args: vec![value],
                 }
             }
-            E::BinaryOp { left, op, right } => {
+            E::BinaryOp { left, op, right } if regex_operator(op).is_none() => {
                 let (l, r) = (self.expr(left), self.expr(right));
                 binary(op, l, r)
             }
@@ -1463,11 +1582,69 @@ impl Lower<'_> {
                 ..
             } => {
                 let result = Expr::Regexp {
+                    op: "regexp".into(),
                     arg: self.boxed(arg),
                     pattern: self.boxed(pattern),
                 };
                 if *negated { not(result) } else { result }
             }
+            E::ILike {
+                negated,
+                expr: arg,
+                pattern,
+                ..
+            } => {
+                let result = self.pattern("ilike", arg, pattern);
+                if *negated { not(result) } else { result }
+            }
+            E::SimilarTo {
+                negated,
+                expr: arg,
+                pattern,
+                ..
+            } => {
+                let result = self.pattern("similar to", arg, pattern);
+                if *negated { not(result) } else { result }
+            }
+            E::BinaryOp { left, op, right } if regex_operator(op).is_some() => {
+                let (name, negated) = regex_operator(op).expect("just checked");
+                let result = self.pattern(name, left, right);
+                if negated { not(result) } else { result }
+            }
+            // `a = ANY ($1)` is how many drivers pass a list.
+            E::AnyOp {
+                left,
+                compare_op: Bin::Eq,
+                right,
+                ..
+            } => self.any(left, right),
+            E::AllOp {
+                left,
+                compare_op: Bin::NotEq,
+                right,
+            } => not(self.any(left, right)),
+            E::IsNotDistinctFrom(left, right) => Expr::Compare {
+                op: CompareOp::NullSafeEq,
+                left: self.boxed(left),
+                right: self.boxed(right),
+            },
+            E::IsDistinctFrom(left, right) => not(Expr::Compare {
+                op: CompareOp::NullSafeEq,
+                left: self.boxed(left),
+                right: self.boxed(right),
+            }),
+            E::IsTrue(inner) if self.catalog.rules.is_postgres() => self.expr(inner),
+            E::Array(array) => Expr::Call {
+                name: "array".into(),
+                args: self.exprs(&array.elem),
+            },
+            E::AtTimeZone {
+                timestamp,
+                time_zone,
+            } => Expr::Call {
+                name: "at_time_zone".into(),
+                args: vec![self.expr(timestamp), self.expr(time_zone)],
+            },
             E::Exists { subquery, negated } => {
                 let result = Expr::Exists {
                     query: Box::new(self.query(subquery)),
@@ -1481,10 +1658,27 @@ impl Lower<'_> {
                 expr: arg,
                 data_type,
                 ..
-            } => Expr::Call {
-                name: format!("cast_{}", data_type.to_string().to_lowercase()),
-                args: vec![self.expr(arg)],
-            },
+            } => {
+                let arg = self.expr(arg);
+                let name = data_type.to_string().to_lowercase();
+                // PostgreSQL writes casts into index definitions that a query
+                // leaves out: a constant is still one, and text stays text.
+                let text = name == "text"
+                    || name.starts_with("character varying")
+                    || name.starts_with("varchar");
+                let same = match &arg {
+                    Expr::Literal { .. } | Expr::Param { .. } => true,
+                    Expr::Column(c) => text && self.is_text(c),
+                    _ => false,
+                };
+                if self.catalog.rules.is_postgres() && same {
+                    return arg;
+                }
+                Expr::Call {
+                    name: format!("cast_{name}"),
+                    args: vec![arg],
+                }
+            }
             E::Case {
                 operand,
                 conditions,
@@ -1547,6 +1741,40 @@ impl Lower<'_> {
         }
     }
 
+    fn is_text(&self, column: &ColumnRef) -> bool {
+        let table = self.relations[column.rel.0].table.as_deref();
+        let table = table.and_then(|t| self.catalog.table(t));
+        let column = table.and_then(|t| t.column(&column.name));
+        column.is_some_and(|c| matches!(c.class, TypeClass::String(_)))
+    }
+
+    fn pattern(&mut self, op: &str, arg: &ast::Expr, pattern: &ast::Expr) -> Expr {
+        Expr::Regexp {
+            op: op.to_string(),
+            arg: self.boxed(arg),
+            pattern: self.boxed(pattern),
+        }
+    }
+
+    /// `left = ANY (right)`, where `right` is an array or a query.
+    fn any(&mut self, left: &ast::Expr, right: &ast::Expr) -> Expr {
+        let mut right = right;
+        while let ast::Expr::Nested(inner) = right {
+            right = inner;
+        }
+        let arg = self.boxed(left);
+        match right {
+            ast::Expr::Subquery(q) => Expr::InQuery {
+                arg,
+                query: Box::new(self.query(q)),
+            },
+            other => Expr::InList {
+                arg,
+                list: vec![self.expr(other)],
+            },
+        }
+    }
+
     fn function(&mut self, f: &ast::Function) -> Expr {
         let name = last_name(&f.name);
         if f.over.is_some() {
@@ -1587,10 +1815,15 @@ impl Lower<'_> {
         if name == "regexp_like" && args.len() == 2 {
             let pattern = Box::new(args.remove(1));
             return Expr::Regexp {
+                op: "regexp".into(),
                 arg: Box::new(args.remove(0)),
                 pattern,
             };
         }
+        if let Some(filter) = &f.filter {
+            args.push(self.expr(filter));
+        }
+        args.extend(f.within_group.iter().map(|k| self.expr(&k.expr)));
         if AGGREGATES.contains(&name.as_str()) {
             Expr::Aggregate {
                 func: name,
@@ -1624,7 +1857,7 @@ fn is_mergeable(input: &Op, items: &[Item], joined: bool) -> bool {
         match op {
             Op::Scan { .. } => true,
             // A union is not merged, only a derived table inside this one.
-            Op::Derived { materialized, .. } => *materialized,
+            Op::Derived { queries, .. } => queries.len() == 1,
             Op::Filter { input, .. } => is_plain(input),
             Op::Join { left, right, .. } => is_plain(left) && is_plain(right),
             _ => false,
@@ -1666,6 +1899,7 @@ fn push_down(op: &mut Op, predicate: &Expr) {
                 push_down(right, predicate);
             }
         }
+        Op::Derived { fence: true, .. } => {}
         Op::Derived { rel, queries, .. } => {
             let names: Option<Vec<String>> = queries.first().and_then(output_names);
             let Some(names) = names else { return };
@@ -1734,12 +1968,44 @@ fn is_default(expr: &ast::Expr) -> bool {
     }
 }
 
+/// Counts the tables called like a CTE in the query it belongs to.
+fn uses_of(cte: &ast::Cte, query: &ast::Query) -> usize {
+    let name = cte.alias.name.value.to_lowercase();
+    let text = query.to_string().to_lowercase().replace('"', "");
+    let mut before = "";
+    let mut count = 0;
+    let word = |c: char| !(c.is_alphanumeric() || c == '_' || c == '$');
+    for w in text.split(word).filter(|w| !w.is_empty()) {
+        // `from a, b` lists tables too, which overcounts nothing but aliases.
+        count += usize::from(w == name && matches!(before, "from" | "join" | "lateral" | "only"));
+        before = w;
+    }
+    count
+}
+
+fn is_desc(options: &ast::OrderByOptions) -> bool {
+    matches!(options.sort, Some(ast::OrderBySort::Desc))
+}
+
 fn find_alias(name: &str, items: &[Item]) -> Option<Expr> {
     let name = name.to_lowercase();
     items
         .iter()
         .find(|i| i.name.as_deref() == Some(&name))
         .map(|i| i.expr.clone())
+}
+
+/// Name of a pattern operator of PostgreSQL, and whether it is negated.
+fn regex_operator(op: &Bin) -> Option<(&'static str, bool)> {
+    Some(match op {
+        Bin::PGRegexMatch => ("~", false),
+        Bin::PGRegexIMatch => ("~*", false),
+        Bin::PGRegexNotMatch => ("~", true),
+        Bin::PGRegexNotIMatch => ("~*", true),
+        Bin::PGILikeMatch => ("ilike", false),
+        Bin::PGNotILikeMatch => ("ilike", true),
+        _ => return None,
+    })
 }
 
 fn not(arg: Expr) -> Expr {

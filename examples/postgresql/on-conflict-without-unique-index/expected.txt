@@ -1,0 +1,12 @@
+schema changes
+  index users.idx_email (email) was dropped
+  index users.idx_email (email) was added
+
+query.sql:2 got worse
+  insert into users (email) values ('a@example.com') on conflict (email) do update set nickname = excluded.nickname
+  index users.idx_email (email) was dropped
+  index users.idx_email (email) was added
++ warning[missing-index]: ON CONFLICT needs a unique index on (email)
+  - PostgreSQL rejects this statement
+
+1 queries compared, 1 got worse

@@ -1,0 +1,24 @@
+query loc("query.sql:2") {
+  $q0 = query {
+    %0 = scan @orders as orders
+    %1 = filter %0, orders.total > 100
+    %2 = project %1, [orders.id, orders.user_id, orders.status, orders.total, orders.created_at, orders.shipped_at]
+  }
+  %3 = derived $q0 as a
+  $q1 = query {
+    %4 = scan @orders as orders#2
+    %5 = filter %4, orders#2.total > 100
+    %6 = project %5, [orders#2.id, orders#2.user_id, orders#2.status, orders#2.total, orders#2.created_at, orders#2.shipped_at]
+  }
+  %7 = derived $q1 as b
+  %8 = join inner %3, %7 on b.id = a.id
+  %9 = filter %8, a.user_id = 7
+  %10 = project %9, [a.id, b.id]
+}
+
+warning[full-scan]: no index can narrow the read of `orders`
+  - no index narrows the first read by: orders.total
+
+warning[full-scan]: no index can narrow the read of `orders#2`
+  - no index narrows the first read by: orders#2.total
+

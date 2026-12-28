@@ -186,6 +186,7 @@ impl Printer<'_> {
                 queries,
                 distinct,
                 materialized,
+                ..
             } => {
                 let mut names = vec![];
                 for query in queries {
@@ -270,7 +271,7 @@ fn format_expr(
             format!("{} between {} and {}", go(arg), go(low), go(high))
         }
         Expr::Like { arg, pattern } => format!("{} like {}", go(arg), go(pattern)),
-        Expr::Regexp { arg, pattern } => format!("{} regexp {}", go(arg), go(pattern)),
+        Expr::Regexp { op, arg, pattern } => format!("{} {op} {}", go(arg), go(pattern)),
         Expr::Call { name, args } => format!("{name}({})", join(args, ", ")),
         Expr::Aggregate { func, args, .. } if args.is_empty() => format!("{func}(*)"),
         Expr::Aggregate {

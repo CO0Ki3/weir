@@ -90,6 +90,8 @@ pub struct Write {
     pub columns: Vec<Expr>,
     /// Values per row of an INSERT, if that is known.
     pub width: Option<usize>,
+    /// Columns that ON CONFLICT names. They need a unique index.
+    pub conflict: Vec<String>,
     /// Columns that are given nothing but DEFAULT.
     pub defaulted: Vec<usize>,
     /// `INSERT IGNORE` fills in missing values.
@@ -149,6 +151,8 @@ pub enum Op {
         distinct: bool,
         /// Built in full before the first row is used.
         materialized: bool,
+        /// Conditions from outside do not get in.
+        fence: bool,
     },
     /// Rows written out in the statement. Nothing is read.
     Values {
@@ -166,6 +170,7 @@ pub enum Op {
 pub struct SortKey {
     pub expr: Expr,
     pub desc: bool,
+    pub nulls_first: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -243,7 +248,9 @@ pub enum Expr {
         arg: Box<Expr>,
         pattern: Box<Expr>,
     },
+    /// A pattern match that no B-tree serves. `op` is how the query wrote it.
     Regexp {
+        op: String,
         arg: Box<Expr>,
         pattern: Box<Expr>,
     },
@@ -309,7 +316,7 @@ impl Expr {
             Expr::Not { arg } | Expr::IsNull { arg } | Expr::InQuery { arg, .. } => vec![arg],
             Expr::InList { arg, list } => std::iter::once(&**arg).chain(list).collect(),
             Expr::Between { arg, low, high } => vec![arg, low, high],
-            Expr::Like { arg, pattern } | Expr::Regexp { arg, pattern } => vec![arg, pattern],
+            Expr::Like { arg, pattern } | Expr::Regexp { arg, pattern, .. } => vec![arg, pattern],
         }
     }
 
@@ -323,7 +330,7 @@ impl Expr {
             Expr::Not { arg } | Expr::IsNull { arg } | Expr::InQuery { arg, .. } => vec![arg],
             Expr::InList { arg, list } => std::iter::once(&mut **arg).chain(list).collect(),
             Expr::Between { arg, low, high } => vec![arg, low, high],
-            Expr::Like { arg, pattern } | Expr::Regexp { arg, pattern } => vec![arg, pattern],
+            Expr::Like { arg, pattern } | Expr::Regexp { arg, pattern, .. } => vec![arg, pattern],
         }
     }
 

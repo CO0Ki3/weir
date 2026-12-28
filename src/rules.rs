@@ -22,6 +22,14 @@ pub struct Rules {
     pub incremental_sort: bool,
     /// Removing duplicates stops once a LIMIT has enough distinct rows.
     pub distinct_stops_early: bool,
+    /// Whether an index on a text column serves `LIKE 'x%'` without having been
+    /// made for it.
+    pub like_uses_any_index: bool,
+    /// A subquery in FROM hands on its rows as they come, unless its own work
+    /// keeps it from doing so. Otherwise it is written out first.
+    pub derived_streams: bool,
+    /// An INSERT without a column list may give fewer values than columns.
+    pub short_insert: bool,
     /// What an UPDATE or DELETE locks beyond the rows it changes.
     pub scan_locks: Option<&'static str>,
     /// Why an INSERT without a required column fails.
@@ -31,6 +39,12 @@ pub struct Rules {
     pub text_index_serves: fn(own: &str, other: Option<&TypeClass>) -> bool,
 }
 
+impl Rules {
+    pub fn is_postgres(&self) -> bool {
+        self.engine == Engine::PostgreSql
+    }
+}
+
 pub static MYSQL: Rules = Rules {
     engine: Engine::MySql,
     name: "MySQL",
@@ -38,6 +52,9 @@ pub static MYSQL: Rules = Rules {
     implied_primary_key: true,
     incremental_sort: false,
     distinct_stops_early: true,
+    like_uses_any_index: true,
+    derived_streams: false,
+    short_insert: false,
     scan_locks: Some(
         "locks every row it reads until the transaction ends, not only those that match \
          (under REPEATABLE READ, the default)",
@@ -74,6 +91,10 @@ pub static POSTGRESQL: Rules = Rules {
     implied_primary_key: false,
     incremental_sort: true,
     distinct_stops_early: false,
+    // Unless the database uses the C collation, which a dump does not tell.
+    like_uses_any_index: false,
+    derived_streams: true,
+    short_insert: true,
     // Only the rows that match.
     scan_locks: None,
     required_column: "the column is NOT NULL without a default, so PostgreSQL rejects this",

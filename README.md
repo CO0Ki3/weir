@@ -5,7 +5,8 @@ Finds slow SQL queries before they are deployed.
 A weir is a low dam that measures how much water flows over it. This one reads
 the queries an application sends to its database.
 
-It reads a MySQL schema and the statements sent to it and reports problems that follow
+It reads the schema of a MySQL or PostgreSQL database and the statements sent to
+it and reports problems that follow
 from the shape of the query. It uses no row counts and needs no database.
 
 ## Comparing two schemas
@@ -28,7 +29,8 @@ queries.sql:2 got worse
 ```
 
 A schema file holds `CREATE TABLE` statements or the output of
-`mysqldump --no-data`. Without query files only the schemas are compared.
+`mysqldump --no-data`. With `--database postgresql` it is the output of
+`pg_dump --schema-only`. Without query files only the schemas are compared.
 
 Only problems that the new schema adds are listed, so existing ones do not block
 anyone. The exit code is 1 if a query got worse, 0 if none did, and 2 on errors.
@@ -114,7 +116,8 @@ warning[limit-not-bounding]: LIMIT 20 does not bound the rows read
   - all matching rows are sorted by `u.email`, `o.created_at` first: no single index spans them
 ```
 
-`examples/mysql` has one folder per kind of problem, each with its expected output.
+`examples/mysql` and `examples/postgresql` have one folder per kind of problem,
+each with its expected output.
 
 `--json` prints the plan and the diagnostics as JSON.
 
@@ -158,6 +161,8 @@ enough matches.
 
 ## Not supported yet
 
+Collecting queries from PostgreSQL, and running the GitHub Action with it.
+
 Recursive common table expressions, window functions, views, and schemas given as
 migrations. Run the migrations against an empty MySQL and dump the result instead. Two databases that share a table name cannot be
 loaded together. A partitioned table loads, but the extra cost of a lookup that
@@ -165,5 +170,6 @@ has to try every partition is not considered.
 
 ## Tests
 
-`cargo test` needs nothing else. `scripts/fuzz.py` compares the analyzer's
-claims with a real MySQL server on random queries; see its header for setup.
+`cargo test` needs nothing else. `scripts/fuzz.py` and `scripts/fuzz_postgres.py`
+compare the analyzer's claims with a real server on random queries; see their
+headers for setup.

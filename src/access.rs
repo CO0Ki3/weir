@@ -1,6 +1,6 @@
 //! Which indexes can narrow the read of each table.
 
-use crate::catalog::TypeClass;
+use crate::catalog::{Index, Method, TypeClass};
 use crate::facts::{Context, Facts, simplify_joins};
 use crate::plan::*;
 use crate::print;
@@ -53,7 +53,20 @@ enum Kind {
     /// Several exact values. The next index column stays usable.
     Many,
     Range,
+    /// LIKE with a fixed start.
+    Prefix,
+    /// Something that a GIN or GiST index may answer.
+    Search,
 }
+
+impl Kind {
+    /// Leaves the next index column usable.
+    fn is_exact(self) -> bool {
+        matches!(self, Kind::One | Kind::Many)
+    }
+}
+
+type Held = BTreeSet<(RelId, String)>;
 
 /// A condition that could seek on `column` once `sources` have been read.
 #[derive(Clone)]
@@ -112,6 +125,7 @@ pub fn of_block(root: &Op, cx: &Context) -> Block {
     for (expr, targets) in &conditions {
         let mut part = vec![];
         seeks_of(expr, &own, cx, &mut part);
+        searches_of(expr, &own, cx, &mut part);
         part.retain(|s| targets.contains(&s.column.rel));
         seeks.extend(part);
         for rel in targets {
@@ -157,8 +171,9 @@ pub fn of_block(root: &Op, cx: &Context) -> Block {
         .copied()
         .filter(|r| cx.table(*r).is_some())
         .collect();
+    let held = held(source);
     let mut reached: BTreeSet<RelId> = &(&own - &known) | &merged;
-    grow(&mut reached, &known, &seeks, cx);
+    grow(&mut reached, &known, &seeks, &held, cx);
     // Including conditions that no index could serve.
     let used: BTreeSet<ColumnRef> = conditions
         .iter()
@@ -177,7 +192,7 @@ pub fn of_block(root: &Op, cx: &Context) -> Block {
             .map(|rel| {
                 let mut after = reached.clone();
                 after.insert(rel);
-                grow(&mut after, &known, &seeks, cx);
+                grow(&mut after, &known, &seeks, &held, cx);
                 (rel, after)
             })
             .collect();
@@ -208,7 +223,7 @@ pub fn of_block(root: &Op, cx: &Context) -> Block {
 
     let tables = known.iter().map(|rel| Access {
         rel: *rel,
-        paths: paths(*rel, &seeks, cx),
+        paths: paths(*rel, &seeks, &held, cx),
     });
     Block {
         tables: tables.collect(),
@@ -269,7 +284,66 @@ fn optional(op: &Op) -> BTreeSet<RelId> {
     found
 }
 
+/// Conditions on a column with a GIN or GiST index. Which operators such an
+/// index answers depends on its operator class, so any of them may.
+fn searches_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek>) {
+    for column in expr.columns().into_iter().filter(|c| own.contains(&c.rel)) {
+        let indexes = cx.table(column.rel).into_iter().flat_map(|t| &t.indexes);
+        let search = indexes.filter(|i| i.method == Method::Search);
+        for part in search.flat_map(|i| &i.seek) {
+            // The index can be on an expression over the column.
+            let mut words = part.key.split(|c: char| !c.is_alphanumeric() && c != '_');
+            if words.any(|w| w == column.name) {
+                out.push(Seek {
+                    column: ColumnRef {
+                        rel: column.rel,
+                        name: part.key.clone(),
+                    },
+                    kind: Kind::Search,
+                    sources: BTreeSet::new(),
+                });
+            }
+        }
+    }
+}
+
+/// Texts of the conditions that hold for all rows a query wants from a table,
+/// to compare with the condition of a partial index.
+pub fn held(source: &Op) -> BTreeSet<(RelId, String)> {
+    let mut conditions = vec![];
+    conditions_of(source, &source.relations(), &mut conditions);
+    let mut found = BTreeSet::new();
+    for (expr, targets) in conditions {
+        let rels: BTreeSet<RelId> = expr.columns().iter().map(|c| c.rel).collect();
+        if let (Some(rel), 1) = (rels.first().filter(|r| targets.contains(r)), rels.len()) {
+            found.insert((*rel, print::key(expr)));
+        }
+        for rel in &targets {
+            // A comparison is never true for NULL.
+            if let Expr::Compare { op, left, right } = expr
+                && *op != CompareOp::NullSafeEq
+            {
+                for c in [left, right].into_iter().filter_map(|e| e.as_column()) {
+                    if c.rel == *rel {
+                        found.insert((*rel, format!("{} is not null", c.name)));
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// False for a partial index that may lack rows the query wants.
+pub fn has_every_row(index: &Index, rel: RelId, held: &BTreeSet<(RelId, String)>) -> bool {
+    let conditions = index.predicate.iter().flat_map(|p| p.conjuncts());
+    conditions
+        .into_iter()
+        .all(|c| held.contains(&(rel, print::key(c))))
+}
+
 fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek>) {
+    let postgres = cx.catalog.rules.is_postgres();
     let mut add = |arg: &Expr, kind, others: &[&Expr]| {
         let column = match arg {
             Expr::Column(c) => c.clone(),
@@ -306,6 +380,9 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
     match expr {
         Expr::Compare { op, left, right } => {
             let kind = match op {
+                // PostgreSQL has no index lookup for IS NOT DISTINCT FROM.
+                CompareOp::NullSafeEq if postgres => return,
+                CompareOp::Ne if postgres => return,
                 CompareOp::Eq | CompareOp::NullSafeEq => Kind::One,
                 _ => Kind::Range,
             };
@@ -320,9 +397,16 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
             // A number or date is converted to text first.
             let text = |c| matches!(cx.class(c), None | Some(TypeClass::String(_)));
             if arg.as_column().is_none_or(text) {
-                add(arg, Kind::Range, &[pattern])
+                add(arg, Kind::Prefix, &[pattern])
             }
         }
+        // A boolean column on its own.
+        Expr::Column(_) if postgres => add(expr, Kind::One, &[]),
+        Expr::Not { arg } if postgres => match &**arg {
+            Expr::Column(_) => add(arg, Kind::One, &[]),
+            Expr::IsNull { arg } => add(arg, Kind::Range, &[]),
+            _ => {}
+        },
         Expr::Not { arg } => {
             // Rarely selective, but MySQL can turn these into ranges.
             if let Expr::IsNull { arg } | Expr::InList { arg, .. } = &**arg {
@@ -389,21 +473,26 @@ fn leads(branch: &Expr, rel: RelId, own: &BTreeSet<RelId>, cx: &Context) -> bool
         .into_iter()
         .for_each(|e| seeks_of(e, own, cx, &mut seeks));
     seeks.retain(|s| s.column.rel == rel && s.sources.is_empty());
-    !paths(rel, &seeks, cx).is_empty()
+    searches_of(branch, own, cx, &mut seeks);
+    // A partial index is left out here, which only costs a mention.
+    !paths(rel, &seeks, &BTreeSet::new(), cx).is_empty()
 }
 
 /// Adds every table that an index can reach from those already read.
-fn grow(reached: &mut BTreeSet<RelId>, known: &BTreeSet<RelId>, seeks: &[Seek], cx: &Context) {
+fn grow(
+    reached: &mut BTreeSet<RelId>,
+    known: &BTreeSet<RelId>,
+    seeks: &[Seek],
+    held: &Held,
+    cx: &Context,
+) {
     loop {
         let next = (known - reached).into_iter().find(|rel| {
-            let indexes = cx.table(*rel).into_iter().flat_map(|t| &t.indexes);
-            indexes.filter_map(|i| i.seek.first()).any(|part| {
-                seeks.iter().any(|s| {
-                    s.column.rel == *rel
-                        && s.column.name == part.key
-                        && s.sources.is_subset(reached)
-                })
-            })
+            let usable: Vec<&Seek> = seeks
+                .iter()
+                .filter(|s| s.column.rel == *rel && s.sources.is_subset(reached))
+                .collect();
+            !paths_from(*rel, &usable, held, cx).is_empty()
         });
         match next {
             Some(rel) => reached.insert(rel),
@@ -414,7 +503,7 @@ fn grow(reached: &mut BTreeSet<RelId>, known: &BTreeSet<RelId>, seeks: &[Seek], 
 
 /// Every way into `rel`: from constants alone, from each table that a condition
 /// refers to, and from all of them together.
-fn paths(rel: RelId, seeks: &[Seek], cx: &Context) -> Vec<Path> {
+fn paths(rel: RelId, seeks: &[Seek], held: &Held, cx: &Context) -> Vec<Path> {
     let seeks: Vec<&Seek> = seeks.iter().filter(|s| s.column.rel == rel).collect();
     let mut starts: Vec<BTreeSet<RelId>> = vec![BTreeSet::new()];
     starts.extend(seeks.iter().map(|s| s.sources.clone()));
@@ -426,7 +515,7 @@ fn paths(rel: RelId, seeks: &[Seek], cx: &Context) -> Vec<Path> {
             .copied()
             .filter(|s| s.sources.is_subset(&start))
             .collect();
-        for path in paths_from(rel, &usable, cx) {
+        for path in paths_from(rel, &usable, held, cx) {
             if !found.contains(&path) {
                 found.push(path);
             }
@@ -435,7 +524,7 @@ fn paths(rel: RelId, seeks: &[Seek], cx: &Context) -> Vec<Path> {
     found
 }
 
-fn paths_from(rel: RelId, seeks: &[&Seek], cx: &Context) -> Vec<Path> {
+fn paths_from(rel: RelId, seeks: &[&Seek], held: &Held, cx: &Context) -> Vec<Path> {
     let Some(table) = cx.table(rel) else {
         return vec![];
     };
@@ -445,7 +534,22 @@ fn paths_from(rel: RelId, seeks: &[&Seek], cx: &Context) -> Vec<Path> {
         .flat_map(|p| p.seek.iter().map(|s| s.key.as_str()))
         .collect();
     let mut paths = vec![];
-    for index in &table.indexes {
+    let any_index = cx.catalog.rules.like_uses_any_index;
+    for index in table.indexes.iter().filter(|i| has_every_row(i, rel, held)) {
+        // Whether this part of the index can serve that condition.
+        let serves = |at: usize, seek: &Seek| match (index.method, seek.kind) {
+            (Method::Search, kind) => kind == Kind::Search,
+            (_, Kind::Search) => false,
+            (Method::Hash, kind) => kind == Kind::One,
+            (Method::Ordered, Kind::Prefix) => {
+                let c_collation = cx
+                    .class(&seek.column)
+                    .is_some_and(|c| matches!(c, TypeClass::String(c) if c == "c" || c == "posix"));
+                any_index || c_collation || index.seek.get(at).is_some_and(|s| s.pattern)
+            }
+            (Method::Ordered, Kind::Range) => index.seek.get(at).is_none_or(|s| !s.pattern),
+            (Method::Ordered, _) => true,
+        };
         let declared: Vec<&str> = index.seek.iter().map(|s| s.key.as_str()).collect();
         let implied = cx.catalog.rules.implied_primary_key;
         let hidden = primary.iter().filter(|k| implied && !declared.contains(k));
@@ -456,11 +560,12 @@ fn paths_from(rel: RelId, seeks: &[&Seek], cx: &Context) -> Vec<Path> {
         };
         let mut exact = index.unique && index.complete;
         for (i, key) in declared.iter().chain(hidden).enumerate() {
-            let hits: Vec<&&Seek> = seeks.iter().filter(|s| s.column.name == **key).collect();
+            let hits = seeks.iter().filter(|s| s.column.name == **key);
+            let hits: Vec<&&Seek> = hits.filter(|s| serves(i, s)).collect();
             // Prefer the condition that depends on the fewest tables.
             let Some(best) = hits
                 .iter()
-                .min_by_key(|s| (s.kind == Kind::Range, s.sources.len()))
+                .min_by_key(|s| (!s.kind.is_exact(), s.sources.len()))
             else {
                 break;
             };
@@ -468,7 +573,7 @@ fn paths_from(rel: RelId, seeks: &[&Seek], cx: &Context) -> Vec<Path> {
             path.needs.extend(best.sources.iter().copied());
             exact &= best.kind == Kind::One;
             path.point |= exact && i + 1 == declared.len();
-            if best.kind == Kind::Range {
+            if !best.kind.is_exact() {
                 break;
             }
         }

@@ -8,9 +8,12 @@ usage: weir check --schema <schema.sql> [--json] <query.sql>...
        weir diff --before <schema.sql> --after <schema.sql>
                  --before-queries <query.sql> --after-queries <query.sql> [--strict] [--json|--mermaid]
        weir collect <general.log>...
-       weir map --schema <schema.sql> [--database mysql|postgresql] [--mermaid] [query.sql]...
+       weir map --schema <schema.sql> [--mermaid] [query.sql]...
 
-A schema file holds CREATE TABLE statements or the output of mysqldump --no-data.
+Every command takes --database mysql (the default) or postgresql.
+
+A schema file holds CREATE TABLE statements or the output of mysqldump --no-data
+or pg_dump --schema-only.
 Queries given to map add the relations that their joins suggest.
 
 collect prints the distinct statements in a MySQL general log.
@@ -69,7 +72,7 @@ fn run() -> Result<ExitCode, String> {
             ("diff", "--strict") => parsed.strict = true,
             ("check" | "diff", "--json") => parsed.json = true,
             ("diff" | "map", "--mermaid") => parsed.mermaid = true,
-            ("map", "--database") => {
+            (_, "--database") => {
                 parsed.postgres = match value()?.as_str() {
                     "mysql" => false,
                     "postgresql" => true,
@@ -102,9 +105,14 @@ fn read(path: &str) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
 }
 
-fn load(path: Option<String>, flag: &str) -> Result<Catalog, String> {
+fn load(path: Option<String>, flag: &str, postgres: bool) -> Result<Catalog, String> {
     let path = path.ok_or(format!("{flag} is required\n{USAGE}"))?;
-    Catalog::parse(&read(&path)?).map_err(|e| format!("{path}: {e}"))
+    let parse = if postgres {
+        Catalog::parse_postgres
+    } else {
+        Catalog::parse
+    };
+    parse(&read(&path)?).map_err(|e| format!("{path}: {e}"))
 }
 
 fn lower(file: &str, catalog: &Catalog) -> Result<Vec<Statement>, String> {
@@ -120,7 +128,7 @@ fn print_json(value: &impl serde::Serialize) -> Result<(), String> {
 }
 
 fn check(args: Args) -> Result<ExitCode, String> {
-    let catalog = load(args.schema, "--schema")?;
+    let catalog = load(args.schema, "--schema", args.postgres)?;
     let mut report = vec![];
     for file in &args.files {
         for statement in lower(file, &catalog)? {
@@ -148,14 +156,7 @@ fn lower_all(files: &[String], catalog: &Catalog) -> Result<Vec<Statement>, Stri
 }
 
 fn draw(args: Args) -> Result<ExitCode, String> {
-    let catalog = if args.postgres {
-        let path = args
-            .schema
-            .ok_or(format!("--schema is required\n{USAGE}"))?;
-        Catalog::parse_postgres(&read(&path)?).map_err(|e| format!("{path}: {e}"))?
-    } else {
-        load(args.schema, "--schema")?
-    };
+    let catalog = load(args.schema, "--schema", args.postgres)?;
     let map = Map::new(&catalog, &lower_all(&args.files, &catalog)?);
     if args.mermaid {
         print!("{}", map.mermaid());
@@ -193,8 +194,8 @@ fn one_line(sql: &str) -> String {
 }
 
 fn compare(args: Args) -> Result<ExitCode, String> {
-    let before = load(args.before, "--before")?;
-    let after = load(args.after, "--after")?;
+    let before = load(args.before, "--before", args.postgres)?;
+    let after = load(args.after, "--after", args.postgres)?;
     let schema = diff::schema_changes(&before, &after);
     let separate = match (&args.before_queries, &args.after_queries) {
         (Some(old), Some(new)) if args.files.is_empty() => Some((old, new)),

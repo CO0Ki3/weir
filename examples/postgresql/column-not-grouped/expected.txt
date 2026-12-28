@@ -1,0 +1,13 @@
+query loc("query.sql:2") {
+  %0 = scan @users as users
+  %1 = aggregate %0, keys [users.email], [count(*)]
+  %2 = project %1, [users.email, users.nickname, count(*)]
+}
+
+warning[redundant-aggregate]: GROUP BY does nothing: every group has exactly one row
+  - proved from the unique keys and the join conditions
+  - without it, max(x), min(x) and sum(x) are just x
+
+warning[arbitrary-value]: `users.nickname` is neither grouped nor fixed by a grouped primary key
+  - PostgreSQL rejects this query
+

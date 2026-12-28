@@ -103,6 +103,14 @@ struct Reporter<'a> {
     visited: Vec<BTreeSet<RelId>>,
 }
 
+struct Arrival<'a> {
+    order: Order,
+    sort: &'a [SortKey],
+    aggregates: Vec<(&'a Vec<Expr>, bool)>,
+    source: &'a Op,
+    facts: Facts,
+}
+
 /// Whether rows can arrive in the needed order without sorting them all first.
 enum Order {
     Index {
@@ -163,10 +171,8 @@ impl Reporter<'_> {
             .iter()
             .map(|c| c.as_column().map(|c| c.name.as_str()));
         // `INSERT INTO t () VALUES ()` gives nothing at all.
-        let implied = every
-            .iter()
-            .map(|c| Some(*c))
-            .filter(|_| write.width != Some(0));
+        let count = write.width.unwrap_or(every.len());
+        let implied = every.iter().map(|c| Some(*c)).take(count);
         let given: Vec<Option<&str>> = named.chain(implied).collect();
         for (i, name) in given.iter().enumerate() {
             let Some(name) = name else { continue };
@@ -196,12 +202,29 @@ impl Reporter<'_> {
             0 => table.columns.len(),
             named => named,
         };
-        if let Some(width) = write.width.filter(|w| *w != expected && *w > 0) {
+        // Without a column list the rest gets its default.
+        let short = self.cx.catalog.rules.short_insert && write.columns.is_empty();
+        let fits = |w: usize| w == expected || (short && w < expected);
+        if let Some(width) = write.width.filter(|w| !fits(*w) && *w > 0) {
             let message = format!("{kind} gives {width} values for {expected} columns");
             let notes = vec![format!("{} rejects this statement", self.database())];
             self.add(Severity::Warning, "missing-value", message, notes);
         }
-        if write.ignore || (write.columns.is_empty() && write.width != Some(0)) {
+        if !write.conflict.is_empty() {
+            let wanted: BTreeSet<&String> = write.conflict.iter().collect();
+            let matches = |i: &crate::catalog::Index| {
+                i.unique && i.seek.iter().map(|s| &s.key).collect::<BTreeSet<_>>() == wanted
+            };
+            if !table.indexes.iter().any(matches) {
+                let columns = write.conflict.join(", ");
+                let message = format!("ON CONFLICT needs a unique index on ({columns})");
+                let notes = vec![format!("{} rejects this statement", self.database())];
+                self.add(Severity::Warning, "missing-index", message, notes);
+            }
+        }
+        let short = short && write.width.is_some_and(|w| w < expected);
+        let complete = write.columns.is_empty() && write.width != Some(0) && !short;
+        if write.ignore || complete {
             return;
         }
         for c in table.columns.iter().filter(|c| c.is_required()) {
@@ -439,22 +462,25 @@ impl Reporter<'_> {
         let columns: Columns = keys.iter().filter_map(|k| k.as_column().cloned()).collect();
         let clause = if distinct { "DISTINCT" } else { "GROUP BY" };
 
-        if !keys.is_empty() && facts.is_unique(&columns, input, &self.cx) {
-            if self.cx.is_shared(input) {
-                return;
-            }
+        let postgres = self.cx.catalog.rules.is_postgres();
+        let redundant = !keys.is_empty() && facts.is_unique(&columns, input, &self.cx);
+        if redundant && !self.cx.is_shared(input) {
             let message = format!("{clause} does nothing: every group has exactly one row");
             let mut notes = vec!["proved from the unique keys and the join conditions".into()];
             if !distinct {
                 notes.push("without it, max(x), min(x) and sum(x) are just x".into());
             }
             self.add(Severity::Warning, "redundant-aggregate", message, notes);
+        }
+        // PostgreSQL wants every column grouped even then.
+        if distinct || (redundant && !postgres) {
             return;
         }
-        if distinct {
-            return;
-        }
-        let fixed = facts.closure(&columns);
+        let fixed = if postgres {
+            self.fixed_by_primary_keys(&columns, input)
+        } else {
+            facts.closure(&columns)
+        };
         let mut loose = BTreeSet::new();
         op.walk(&mut |op| {
             if let Op::Project { .. } | Op::Sort { .. } = op {
@@ -466,11 +492,19 @@ impl Reporter<'_> {
         // Columns of an enclosing query are constant here.
         let own = input.relations();
         for c in loose.into_iter().filter(|c| own.contains(&c.rel)) {
-            let message = format!(
-                "`{}` is not determined by {clause}, so its value is arbitrary",
-                print::column(&c, self.cx.relations)
-            );
-            let notes = vec!["ONLY_FULL_GROUP_BY rejects this query".into()];
+            let name = print::column(&c, self.cx.relations);
+            let (message, note) = if postgres {
+                (
+                    format!("`{name}` is neither grouped nor fixed by a grouped primary key"),
+                    "PostgreSQL rejects this query",
+                )
+            } else {
+                (
+                    format!("`{name}` is not determined by {clause}, so its value is arbitrary"),
+                    "ONLY_FULL_GROUP_BY rejects this query",
+                )
+            };
+            let notes = vec![note.into()];
             self.add(Severity::Warning, "arbitrary-value", message, notes);
         }
     }
@@ -484,6 +518,32 @@ impl Reporter<'_> {
         }
     }
 
+    /// PostgreSQL looks at primary keys only, one table at a time.
+    fn fixed_by_primary_keys(&self, grouped: &Columns, input: &Op) -> Columns {
+        let mut fixed = grouped.clone();
+        for rel in input.relations() {
+            let Some(table) = self.cx.table(rel) else {
+                continue;
+            };
+            let has = |name: &str| {
+                grouped.contains(&ColumnRef {
+                    rel,
+                    name: name.to_string(),
+                })
+            };
+            if table
+                .primary()
+                .is_some_and(|p| p.parts.iter().all(|c| has(&c.column)))
+            {
+                fixed.extend(table.columns.iter().map(|c| ColumnRef {
+                    rel,
+                    name: c.name.clone(),
+                }));
+            }
+        }
+        fixed
+    }
+
     fn limit(&mut self, op: &Op) {
         let mut op = op;
         // Two for INSERT ... SELECT ... ON DUPLICATE KEY UPDATE.
@@ -493,50 +553,14 @@ impl Reporter<'_> {
         let Op::Limit { input, count, .. } = op else {
             return;
         };
-        let (sort, below): (&[SortKey], &Op) = match &**input {
-            Op::Sort { input, keys } => (keys, input),
-            other => (&[], other),
-        };
-        let mut source = below;
-        let mut aggregates = vec![];
-        loop {
-            match source {
-                Op::Aggregate {
-                    input,
-                    keys,
-                    distinct,
-                    ..
-                } => {
-                    aggregates.push((keys, *distinct));
-                    source = input;
-                }
-                // HAVING, or a WHERE below everything else.
-                Op::Filter { input, .. } if has_aggregate(input) => source = input,
-                _ => break,
-            }
-        }
-        let facts = Facts::of(source, &self.cx);
         let limit = format!("LIMIT {}", self.show(count));
-
-        let order = match aggregates.as_slice() {
-            [] => self.order(source, &facts, sort, None),
-            // Rows keep their order while duplicates are removed.
-            [(_, true)] if self.cx.catalog.rules.distinct_stops_early => {
-                self.order(source, &facts, sort, None)
-            }
-            [(keys, _)] if keys.is_empty() => {
-                Order::Blocked("an aggregate without GROUP BY reads every matching row".into())
-            }
-            [(keys, _)] if is_single_group(keys, &facts) => {
-                Order::Blocked("there is only one group, and it takes every matching row".into())
-            }
-            [(keys, _)] => self.order(source, &facts, sort, Some(keys)),
-            _ => Order::Blocked("GROUP BY and DISTINCT both have to finish first".into()),
-        };
-        let order = match (order, self.built_in_full(source)) {
-            (Order::Free | Order::Index { .. }, Some(reason)) => Order::Blocked(reason),
-            (order, _) => order,
-        };
+        let Arrival {
+            order,
+            sort,
+            aggregates,
+            source,
+            facts,
+        } = self.arrival(input);
         let reason = match order {
             Order::Free | Order::Index { .. } => return,
             Order::Undecided(reason) => {
@@ -576,6 +600,64 @@ impl Reporter<'_> {
         self.add(Severity::Warning, "limit-not-bounding", message, notes);
     }
 
+    /// How the rows of a query without its LIMIT come in.
+    fn arrival<'b>(&self, input: &'b Op) -> Arrival<'b> {
+        let (sort, below): (&[SortKey], &Op) = match input {
+            Op::Sort { input, keys } => (keys, input),
+            other => (&[], other),
+        };
+        let mut source = below;
+        let mut aggregates = vec![];
+        loop {
+            match source {
+                Op::Aggregate {
+                    input,
+                    keys,
+                    distinct,
+                    ..
+                } => {
+                    aggregates.push((keys, *distinct));
+                    source = input;
+                }
+                // HAVING, or a WHERE below everything else.
+                Op::Filter { input, .. } if has_aggregate(input) => source = input,
+                _ => break,
+            }
+        }
+        let facts = Facts::of(source, &self.cx);
+
+        let order = match aggregates.as_slice() {
+            [] => self.order(source, &facts, sort, None),
+            // Rows keep their order while duplicates are removed.
+            [(_, true)] if self.cx.catalog.rules.distinct_stops_early => {
+                self.order(source, &facts, sort, None)
+            }
+            // Sorted by the distinct columns first, duplicates are neighbors.
+            [(keys, true)] if starts_with_all(sort, keys) => self.order(source, &facts, sort, None),
+            [(keys, _)] if keys.is_empty() => {
+                Order::Blocked("an aggregate without GROUP BY reads every matching row".into())
+            }
+            // The first match is the only distinct row.
+            [(keys, true)] if is_single_group(keys, &facts) => Order::Free,
+            [(keys, _)] if is_single_group(keys, &facts) => {
+                Order::Blocked("there is only one group, and it takes every matching row".into())
+            }
+            [(keys, _)] => self.order(source, &facts, sort, Some(keys)),
+            _ => Order::Blocked("GROUP BY and DISTINCT both have to finish first".into()),
+        };
+        let order = match (order, self.built_in_full(source)) {
+            (Order::Free | Order::Index { .. }, Some(reason)) => Order::Blocked(reason),
+            (order, _) => order,
+        };
+        Arrival {
+            order,
+            sort,
+            aggregates,
+            source,
+            facts,
+        }
+    }
+
     /// Why the first row of `source` has to wait for a derived table.
     fn built_in_full(&self, source: &Op) -> Option<String> {
         let mut reason = None;
@@ -583,12 +665,34 @@ impl Reporter<'_> {
             let Op::Derived {
                 rel,
                 queries,
-                materialized: true,
+                materialized,
+                distinct,
                 ..
             } = op
             else {
                 return;
             };
+            if !materialized {
+                // The branches of a UNION, or a subquery that streams.
+                if *distinct && !self.cx.catalog.rules.distinct_stops_early {
+                    reason = Some("UNION reads everything to remove duplicates".into());
+                }
+                if self.cx.catalog.rules.derived_streams {
+                    for query in queries {
+                        let mut inner = query;
+                        while let Op::Project { input, .. } = inner {
+                            inner = input;
+                        }
+                        // A LIMIT inside is judged on its own.
+                        if !matches!(inner, Op::Limit { .. })
+                            && let Order::Blocked(why) = self.arrival(inner).order
+                        {
+                            reason = Some(format!("in `{}`, {why}", self.name(*rel)));
+                        }
+                    }
+                }
+                return;
+            }
             let limited = |q: &Op| match q {
                 Op::Project { input, .. } => matches!(**input, Op::Limit { .. }),
                 other => matches!(other, Op::Limit { .. }),
@@ -621,7 +725,7 @@ impl Reporter<'_> {
                 || (earlier.iter().all(|e| e.rel != c.rel) && facts.closure(earlier).contains(c))
         };
         let mut sorted = Columns::new();
-        let mut needed: Vec<(ColumnRef, bool)> = vec![];
+        let mut needed: Vec<(ColumnRef, Direction)> = vec![];
         for key in sort {
             if key.expr.has_unknown() {
                 return Order::Undecided(format!("`{}` is not understood", self.show(&key.expr)));
@@ -630,11 +734,15 @@ impl Reporter<'_> {
                 if key.expr.columns().is_empty() && !has_aggregate_expr(&key.expr) {
                     continue;
                 }
+                // An index on the same expression can give this order.
+                if !has_aggregate_expr(&key.expr) && self.has_expression_index(&key.expr) {
+                    return Order::Free;
+                }
                 let text = self.show(&key.expr);
                 return Order::Blocked(format!("every row is needed to sort by `{text}`"));
             };
             if !settled(c, &sorted) {
-                needed.push((c.clone(), key.desc));
+                needed.push((c.clone(), (key.desc, key.nulls_first)));
                 sorted.insert(c.clone());
             }
         }
@@ -689,6 +797,7 @@ impl Reporter<'_> {
             let name = self.name(c.rel);
             return Order::Undecided(format!("the indexes of `{name}` are not known"));
         }
+        let held = access::held(source);
         for rel in source.relations() {
             // A NULL-extended table cannot be the first one read.
             if facts.optional.contains(&rel) {
@@ -697,7 +806,8 @@ impl Reporter<'_> {
             let Some(table) = self.cx.table(rel) else {
                 continue;
             };
-            for index in &table.indexes {
+            let ordered = table.indexes.iter().filter(|i| i.method.is_ordered());
+            for index in ordered.filter(|i| access::has_every_row(i, rel, &held)) {
                 let mut parts = index.parts.clone();
                 if self.cx.catalog.rules.implied_primary_key && index.complete && !index.primary {
                     parts.extend(table.primary().into_iter().flat_map(|p| p.parts.clone()));
@@ -708,10 +818,11 @@ impl Reporter<'_> {
                             rel,
                             name: p.column,
                         },
-                        p.desc,
+                        (p.desc, p.nulls_first),
                     )
                 });
-                if yields(parts, &needed, &grouped, &constants, facts) {
+                let incremental = self.cx.catalog.rules.incremental_sort;
+                if yields(parts, &needed, &grouped, &constants, facts, incremental) {
                     return Order::Index {
                         rel,
                         index: index.name.clone(),
@@ -741,38 +852,53 @@ impl Reporter<'_> {
     }
 }
 
+/// Descending, and NULL first.
+type Direction = (bool, bool);
+
+/// Whether an index with `parts` gives the order. With `incremental`, it is
+/// enough that the first key comes in order: the rest is sorted in batches.
 fn yields(
-    parts: impl Iterator<Item = (ColumnRef, bool)>,
-    needed: &[(ColumnRef, bool)],
+    parts: impl Iterator<Item = (ColumnRef, Direction)>,
+    needed: &[(ColumnRef, Direction)],
     grouped: &Columns,
     constants: &Columns,
     facts: &Facts,
+    incremental: bool,
 ) -> bool {
     let mut needed = needed.iter().peekable();
     let mut grouped = grouped.clone();
     let mut backwards = None;
-    for (part, part_desc) in parts {
+    let mut started = false;
+    for (part, direction) in parts {
         if needed.peek().is_none() && grouped.is_empty() {
             return true;
         }
         let same = facts.equivalents(&part);
-        if let Some((c, desc)) = needed.peek()
+        if let Some((c, wanted)) = needed.peek()
             && same.contains(c)
         {
-            let flip = *desc != part_desc;
-            if *backwards.get_or_insert(flip) != flip {
-                return false;
+            // Reading backwards turns both around.
+            let flip = wanted.0 != direction.0;
+            let fits = (wanted.1 != direction.1) == flip;
+            if !fits || *backwards.get_or_insert(flip) != flip {
+                break;
             }
             needed.next();
+            started = true;
         } else if constants.contains(&part) {
             continue;
-        } else if needed.peek().is_none() && !same.is_disjoint(&grouped) {
+        } else if needed.peek().is_none()
+            && !same.is_disjoint(&grouped)
+            // PostgreSQL groups in the usual order only.
+            && (!incremental || direction.0 == direction.1)
+        {
             grouped = &grouped - &same;
+            started = true;
         } else {
-            return false;
+            break;
         }
     }
-    needed.peek().is_none() && grouped.is_empty()
+    (incremental && started) || (needed.peek().is_none() && grouped.is_empty())
 }
 
 /// Columns that a predicate restricts in a way an index range could use.
@@ -833,7 +959,15 @@ fn ungroup(key: &SortKey) -> SortKey {
     SortKey {
         expr,
         desc: key.desc,
+        nulls_first: key.nulls_first,
     }
+}
+
+/// True if the first sort keys are exactly these columns.
+fn starts_with_all(sort: &[SortKey], keys: &[Expr]) -> bool {
+    let keys: BTreeSet<Option<&ColumnRef>> = keys.iter().map(Expr::as_column).collect();
+    let first = sort.iter().take(keys.len()).map(|k| k.expr.as_column());
+    !keys.contains(&None) && first.collect::<BTreeSet<_>>() == keys
 }
 
 /// True if every grouping key is pinned to one value.
