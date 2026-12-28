@@ -8,6 +8,7 @@ use crate::lower::{MATCH, MATCH_BOOLEAN, ROW};
 use crate::plan::*;
 use crate::print;
 use crate::rules::{Other, Rules, WIDE};
+use crate::suggest::Suggestion;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -32,6 +33,8 @@ pub struct Diagnostic {
     /// Why it does not matter, if someone said so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ignored: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<Suggestion>,
 }
 
 /// Every kind of problem.
@@ -70,6 +73,9 @@ impl fmt::Display for Diagnostic {
         writeln!(f, "{severity}[{}]: {}", self.code, self.message)?;
         for note in &self.notes {
             writeln!(f, "  - {note}")?;
+        }
+        if let Some(suggestion) = &self.suggestion {
+            writeln!(f, "  - {suggestion}")?;
         }
         Ok(())
     }
@@ -111,6 +117,7 @@ pub fn full_scan(scan: &access::Scan, statement: &Statement, rules: &Rules) -> D
             .cloned()
             .collect(),
         ignored: None,
+        suggestion: None,
     }
 }
 
@@ -196,6 +203,7 @@ impl Reporter<'_> {
                 notes,
                 tables: about,
                 ignored: None,
+                suggestion: None,
             });
         }
     }

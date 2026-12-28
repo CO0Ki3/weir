@@ -8,5 +8,6 @@ query.sql:2 got worse
   index orders.idx_user (user_id) was added
 + warning[limit-not-bounding]: LIMIT 20 does not bound the rows read
   - all matching rows are sorted by `orders.created_at` first: no index gives it
+  - an index on orders (user_id, created_at) would avoid this and may replace idx_user
 
 1 queries compared, 1 got worse

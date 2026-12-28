@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use weir::plan::Statement;
 use weir::rules::{MYSQL, Rules};
+use weir::suggest::Suggester;
 use weir::{
     analyze, catalog::Catalog, collect, diff, ignore::Ignores, lower, map, map::Map, mybatis, print,
 };
@@ -253,11 +254,13 @@ fn check(args: Args) -> Result<ExitCode, String> {
     let rules = args.database.unwrap_or(&MYSQL);
     let catalog = load(args.schema.clone(), "--schema", rules)?;
     let ignores = ignores(&args, &catalog)?;
+    let mut suggester = Suggester::new(&catalog);
     let mut report = vec![];
     for file in &args.files {
         for statement in lower(file, &catalog)? {
             let mut diagnostics = analyze::analyze(&statement, &catalog);
             ignores.mark(&statement, &mut diagnostics);
+            suggester.fill(&statement, &mut diagnostics);
             if args.json {
                 report.push(serde_json::json!({
                     "statement": statement,
@@ -355,6 +358,7 @@ fn compare(args: Args) -> Result<ExitCode, String> {
     let before = load(args.before.clone(), "--before", rules)?;
     let after = load(args.after.clone(), "--after", rules)?;
     let ignores = ignores(&args, &after)?;
+    let mut suggester = Suggester::new(&after);
     let schema = diff::schema_changes(&before, &after);
     let separate = match (&args.before_queries, &args.after_queries) {
         (Some(old), Some(new)) if args.files.is_empty() => Some((old, new)),
@@ -381,20 +385,22 @@ fn compare(args: Args) -> Result<ExitCode, String> {
             None => diff::Match::Same(&old[i]),
             Some(_) => diff::find(statement, &old),
         };
-        let change = match found {
+        let mut change = match found {
             diff::Match::Same(o) => diff::compare((o, &before), side, &ignores),
             diff::Match::Renewed(o) => diff::compare_rewritten((o, &before), side, &ignores),
             diff::Match::Added => {
                 let problems = diff::problems(side, &ignores).into_iter();
-                let (harmless, problems): (Vec<_>, Vec<_>) =
+                let (harmless, mut problems): (Vec<_>, Vec<_>) =
                     problems.partition(|d| d.ignored.is_some());
                 ignored.extend(harmless.into_iter().map(|d| (statement, d)));
                 if !problems.is_empty() {
+                    suggester.fill(statement, &mut problems);
                     added.push((statement, problems));
                 }
                 continue;
             }
         };
+        suggester.fill(statement, &mut change.worse);
         ignored.extend(change.ignored.iter().map(|d| (statement, d.clone())));
         if !change.worse.is_empty() || !change.better.is_empty() {
             queries.push((statement, change));

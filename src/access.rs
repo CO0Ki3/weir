@@ -51,16 +51,22 @@ pub struct Scan {
 pub struct Block {
     pub tables: Vec<Access>,
     pub scans: Vec<Scan>,
+    /// Conditions that an index could serve, whether or not there is one.
+    pub seeks: Vec<Seek>,
+    /// Columns in conditions on a single table.
+    pub restricted: BTreeSet<ColumnRef>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
     One,
     /// Several exact values. The next index column stays usable.
     Many,
     /// IS NULL, which not every index can answer.
     Null,
     Range,
+    /// All but a few values, such as `<>`, NOT IN and IS NOT NULL.
+    Rest,
     /// LIKE with a fixed start.
     Prefix,
     /// Something that a GIN or GiST index may answer.
@@ -75,12 +81,12 @@ impl Kind {
 }
 
 /// A condition that could seek on `column` once `sources` have been read.
-#[derive(Clone)]
-struct Seek {
+#[derive(Debug, Clone)]
+pub struct Seek {
     /// A column, or an expression in the form of `print::key` as its name.
-    column: ColumnRef,
-    kind: Kind,
-    sources: BTreeSet<RelId>,
+    pub column: ColumnRef,
+    pub kind: Kind,
+    pub sources: BTreeSet<RelId>,
 }
 
 /// Access to every table of a statement, subqueries included.
@@ -266,6 +272,8 @@ pub fn of_block(root: &Op, cx: &Context) -> Block {
     Block {
         tables: tables.collect(),
         scans,
+        seeks,
+        restricted,
     }
 }
 
@@ -618,6 +626,7 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
                 CompareOp::NullSafeEq if postgres => return,
                 CompareOp::Ne if postgres || cx.catalog.rules.is_sqlite() => return,
                 CompareOp::Eq | CompareOp::NullSafeEq => Kind::One,
+                CompareOp::Ne => Kind::Rest,
                 _ => Kind::Range,
             };
             add(left, kind, &[right]);
@@ -667,13 +676,13 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
         Expr::Column(_) if postgres => add(expr, Kind::One, &[]),
         Expr::Not { arg } if postgres => match &**arg {
             Expr::Column(_) => add(arg, Kind::One, &[]),
-            Expr::IsNull { arg } => add(arg, Kind::Range, &[]),
+            Expr::IsNull { arg } => add(arg, Kind::Rest, &[]),
             _ => {}
         },
         Expr::Not { arg } => {
             // Rarely selective, but MySQL can turn these into ranges.
             if let Expr::IsNull { arg } | Expr::InList { arg, .. } = &**arg {
-                add(arg, Kind::Range, &[]);
+                add(arg, Kind::Rest, &[]);
             }
         }
         Expr::Or { args } => {
@@ -859,7 +868,9 @@ fn paths_from(rel: RelId, seeks: &[&Seek], held: &Held, cx: &Context) -> Vec<Pat
                                 || seeks.iter().find(other).is_some())
                     })
             }
-            (Method::Ordered, Kind::Range) => index.seek.get(at).is_none_or(|s| !s.pattern),
+            (Method::Ordered, Kind::Range | Kind::Rest) => {
+                index.seek.get(at).is_none_or(|s| !s.pattern)
+            }
             (Method::Ordered, _) => true,
         };
         let declared: Vec<&str> = index.seek.iter().map(|s| s.key.as_str()).collect();

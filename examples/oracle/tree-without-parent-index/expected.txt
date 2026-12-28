@@ -6,5 +6,6 @@ query.sql:2 got worse
   index categories.idx_parent (parent_id) was dropped
 + warning[full-scan]: no index can narrow the read of `categories#2`
   - no index narrows the first read by: categories#2.parent_id
+  - an index on categories (parent_id) would avoid this
 
 1 queries compared, 1 got worse

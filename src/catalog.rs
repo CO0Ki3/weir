@@ -273,6 +273,13 @@ impl Catalog {
         self.tables.get(name)
     }
 
+    /// Replaces the indexes of a table, to try others.
+    pub fn set_indexes(&mut self, table: &str, indexes: Vec<Index>) {
+        if let Some(table) = self.tables.get_mut(table) {
+            table.indexes = indexes;
+        }
+    }
+
     /// Tables and views go by their last name. Only a view that shares it with
     /// one of another schema goes by both parts.
     pub fn add_view(&mut self, name: String, view: View) {

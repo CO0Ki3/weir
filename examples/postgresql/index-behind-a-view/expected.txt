@@ -6,5 +6,6 @@ query.sql:2 got worse
   index orders.idx_user (user_id) was dropped
 + warning[full-scan]: no index can narrow the read of `orders`
   - no index narrows the first read by: orders.status, orders.user_id
+  - an index on orders (user_id, status) would avoid this
 
 1 queries compared, 1 got worse

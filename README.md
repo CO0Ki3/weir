@@ -179,6 +179,26 @@ its expected output.
 
 `--json` prints the plan and the diagnostics as JSON.
 
+### Suggested indexes
+
+`check` and `diff` suggest an index where one avoids the problem:
+
+```
+warning[limit-not-bounding]: LIMIT 20 does not bound the rows read
+  - all matching rows are sorted by `orders.created_at` first: no index gives it
+  - an index on orders (user_id, created_at) would avoid this and may replace idx_user
+```
+
+Weir adds the index to the schema and analyzes the query again, and only suggests it if
+the problem is gone and no other one appears. It does not know your data, so weigh it:
+
+- An index on a column with few values, such as a status that most rows share, helps little.
+- Every index makes writes slower. One that serves several queries is worth more.
+- An index that may be replaced can still serve other queries, so check them first.
+
+Nothing is suggested where a condition would be checked row by row in the order of the
+index, since that can take longer than a sort.
+
 ## Ignoring a problem
 
 Weir does not know how large a table is, and one that is small today can grow, so it

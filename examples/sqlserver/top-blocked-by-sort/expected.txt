@@ -7,4 +7,5 @@ query loc("query.sql:2") {
 
 warning[limit-not-bounding]: LIMIT 20 does not bound the rows read
   - all matching rows are sorted by `orders.status`, `orders.created_at` first: no index gives it
+  - an index on orders (status, created_at) would avoid this
 

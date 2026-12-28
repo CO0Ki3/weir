@@ -15,4 +15,5 @@ warning[correlated-subquery]: subquery runs again for each `u.id`
 
 warning[full-scan]: no index can narrow the read of `p`
   - no index narrows the first read by: p.user_id
+  - an index on payments (user_id) would avoid this
 

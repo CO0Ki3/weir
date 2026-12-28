@@ -3,7 +3,8 @@
 //! `catalog` reads the schema, `lower` turns statements into the logical plan in `plan`,
 //! `facts` derives keys and functional dependencies, `access` finds usable indexes,
 //! `analyze` reports diagnostics, `diff` compares them across two schemas, and
-//! `ignore` holds those that people know not to matter.
+//! `ignore` holds those that people know not to matter. `suggest` finds indexes
+//! that solve one.
 
 pub mod access;
 pub mod analyze;
@@ -20,3 +21,4 @@ pub mod plan;
 pub mod postgres;
 pub mod print;
 pub mod rules;
+pub mod suggest;

@@ -6,4 +6,5 @@ query loc("query.sql:2") {
 
 warning[full-scan]: no index can narrow the read of `orders`
   - no index narrows the first read by: orders.user_id
+  - an index on orders (user_id) would avoid this
 

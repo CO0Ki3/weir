@@ -6,5 +6,6 @@ query.sql:2 got worse
   index orders.idx_created (created_at) was dropped
 + warning[limit-not-bounding]: LIMIT 40 does not bound the rows read
   - in `o`, all matching rows are sorted by `orders.created_at` first: no index gives it
+  - an index on orders (created_at) would avoid this
 
 1 queries compared, 1 got worse

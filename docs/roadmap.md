@@ -31,6 +31,7 @@ the SQL that reached it.
 | Views | Done |
 | ROLLUP, CUBE and GROUPING SETS | Done |
 | Ignore problems of a table or a query | Done, with `weir.toml` |
+| Suggest an index that avoids a problem | Done, for full scans, sorts and correlated subqueries |
 | Row counts from production | Not designed |
 
 ## Schema map

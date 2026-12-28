@@ -3,7 +3,8 @@
 
 A claim that would change a query's result if acted on counts as wrong and fails
 the run. Disagreements about whether a LIMIT stops early are only counted, since
-the plans tried here are a sample.
+the plans tried here are a sample. Suggested indexes are created on MySQL, and have to
+show up in a plan without the problem.
 
 usage: scripts/fuzz.py [--database mysql|mariadb] [--container NAME] [--count N] [--seed N]
 
@@ -198,6 +199,16 @@ def main():
         for table, name in q["rels"]:
             for index in INDEXES[table]:
                 ask("plan", f"explain format=tree select /*+ JOIN_PREFIX({name}) INDEX({name} {index}) */ {q['head']} from {q['source']}{q['tail']} limit 3")
+        # All that are suggested for this query, as one can depend on another.
+        q["advice"] = [d for d in r["diagnostics"] if "suggestion" in d]
+        advice = {(d["suggestion"]["table"], ", ".join(d["suggestion"]["columns"])) for d in q["advice"]}
+        advice = [(f"advice{n}", *a) for n, a in enumerate(sorted(advice))]
+        batch += [f"create index {index} on {table} ({columns});" for index, table, columns in advice]
+        for index, table, _ in advice:
+            for name in [name for t, name in q["rels"] if t == table]:
+                for first in [name for _, name in q["rels"]]:
+                    ask("advised", f"explain format=tree select /*+ JOIN_PREFIX({first}) INDEX({name} {index}) */ {q['head']} from {q['source']}{q['tail']} limit 3")
+        batch += [f"drop index {index} on {table};" for index, table, _ in advice]
     out, err = mysql(args.container, "\n".join(batch), database)
 
     answers = [collections.defaultdict(list) for _ in queries]
@@ -214,15 +225,35 @@ def main():
         if not a["plan"] or not all(a["plan"]):
             wrong.append(("MySQL rejected the query", q))
             continue
+        narrowed = lambda plan, name: re.search(
+            rf"\t{name}\t(ref|eq_ref|range|const|ref_or_null|index_merge)\t" if mariadb
+            else rf"(lookup|range scan) on {name} using", plan)
         for names in q["scans"]:
             claims["full-scan"] += 1
-            narrowed = lambda plan, name: re.search(
-                rf"\t{name}\t(ref|eq_ref|range|const|ref_or_null|index_merge)\t" if mariadb
-                else rf"(lookup|range scan) on {name} using", plan)
             if any(all(narrowed(plan, n) for n in names) for plan in a["plan"]):
                 missed["full-scan, but MySQL used an index"] += 1
                 if args.show_missed:
                     print("SCAN", names, q["sql"])
+        for d in q.get("advice", []):
+            # Hints do not reach into derived tables, whose aliases start with another letter.
+            names = re.findall(r"`(\w+)`", d["message"])
+            if not a["advised"] or q["opaque"] or re.search(r"\(select d|\bvt\d", q["source"]):
+                continue
+            # Nothing is read at all, so no index is either.
+            if any("Zero rows" in plan or "Rows fetched before" in plan for plan in a["advised"]):
+                continue
+            if d["code"] == "full-scan":
+                claims["suggestion for full-scan"] += 1
+                works = any(narrowed(plan, n) or "index merge" in plan for plan in a["advised"] for n in names)
+            elif d["code"] == "limit-not-bounding":
+                claims["suggestion for limit"] += 1
+                works = any("Limit table size" in plan or not re.search(r"Sort|temporary|Materialize", plan) for plan in a["advised"])
+            else:
+                continue
+            if not works:
+                missed[f"suggestion for {d['code']} not used"] += 1
+                if args.show_missed:
+                    print("ADVICE", d["code"], d["suggestion"], q["sql"], a["advised"][0], sep="\n  ")
         if q["group"]:
             single = int(a["size"][0]) <= 1
             if "redundant-aggregate" in codes:

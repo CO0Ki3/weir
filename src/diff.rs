@@ -414,6 +414,7 @@ fn lost_paths(
                     .cloned()
                     .collect(),
                 ignored: None,
+                suggestion: None,
             });
         }
     }
