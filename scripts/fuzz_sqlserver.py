@@ -21,6 +21,19 @@ create table t2 (id int not null primary key nonclustered, t1_id int not null, a
 create unique clustered index uta on t2 (t1_id, a, id); create index ks on t2 (s);
 create table t3 (x int not null, y int not null, v int, primary key (x, y));
 create index kv on t3 (v, y desc); create index part on t3 (y) where v = 3;
+GO
+create view vt1 as select d.* from t1 d where d.id < 150;
+GO
+create view wt1 as select distinct d.* from t1 d;
+GO
+create view vt2 as select d.* from t2 d where d.id < 150;
+GO
+create view wt2 as select distinct d.* from t2 d;
+GO
+create view vt3 as select d.* from t3 d where d.x < 150;
+GO
+create view wt3 as select distinct d.* from t3 d;
+GO
 """
 INT = {"t1": ["id", "a", "b"], "t2": ["id", "t1_id", "a"], "t3": ["x", "y", "v"]}
 TEXT = {"t1": ["s"], "t2": ["s"], "t3": []}
@@ -57,6 +70,8 @@ def generate(rng):
 
     def table(i):
         name, kind = rels[i][0], rng.random()
+        if rng.random() < 0.08:
+            return f"{rng.choice('vvw')}{name} r{i}"
         if kind < 0.08:
             return f"(select d{i}.* from {name} d{i} where d{i}.{rng.choice(INT[name])} = {rng.randrange(6)}) r{i}"
         if kind < 0.12:

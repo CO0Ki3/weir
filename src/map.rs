@@ -12,6 +12,9 @@ use std::fmt::Write;
 pub struct Map {
     pub tables: BTreeMap<String, TableMap>,
     pub relations: Vec<Relationship>,
+    /// Definitions of views.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub views: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,6 +96,11 @@ impl Map {
         }
         Map {
             tables: tables.collect(),
+            views: catalog
+                .views
+                .iter()
+                .map(|(name, view)| (name.clone(), view.text.clone()))
+                .collect(),
             relations: relations.into_iter().collect(),
         }
     }

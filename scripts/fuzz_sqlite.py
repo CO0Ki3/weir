@@ -15,6 +15,12 @@ create table t2 (id int not null primary key, t1_id int not null, a int, s text 
 create index ks on t2 (s); create index low on t2 (lower(s));
 create table t3 (x int not null, y int not null, v int, primary key (x, y)) without rowid;
 create index kv on t3 (v, y desc); create index part on t3 (y) where v = 3;
+create view vt1 as select d.* from t1 d where d.id < 150;
+create view wt1 as select distinct d.* from t1 d;
+create view vt2 as select d.* from t2 d where d.id < 150;
+create view wt2 as select distinct d.* from t2 d;
+create view vt3 as select d.* from t3 d where d.x < 150;
+create view wt3 as select distinct d.* from t3 d;
 """
 INT = {"t1": ["id", "a", "b"], "t2": ["id", "t1_id", "a"], "t3": ["x", "y", "v"]}
 TEXT = {"t1": ["s"], "t2": ["s"], "t3": []}
@@ -49,6 +55,8 @@ def generate(rng):
 
     def table(i):
         name, kind = rels[i][0], rng.random()
+        if rng.random() < 0.08:
+            return f"{rng.choice('vvw')}{name} r{i}"
         if kind < 0.08:
             return f"(select d{i}.* from {name} d{i} where d{i}.{rng.choice(INT[name])} = {rng.randrange(6)}) r{i}"
         if kind < 0.12:
@@ -148,7 +156,7 @@ def main():
                 claims["redundant-aggregate"] += 1
                 if one(f"select coalesce(max(n), 0) from (select count(*) n {grouped}) z") > 1:
                     wrong.append(("redundant-aggregate, but a group has several rows", q))
-            elif "arbitrary-value" not in codes and "(select distinct" not in q["source"]:
+            elif "arbitrary-value" not in codes and not re.search(r"\(select distinct|\bwt\d", q["source"]):
                 claims["value is determined"] += 1
                 values = f"count(distinct {q['extra']}) + max({q['extra']} is null)"
                 if one(f"select coalesce(max(n), 0) from (select {values} n {grouped}) z") > 1:

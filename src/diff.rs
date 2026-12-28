@@ -2,7 +2,7 @@
 
 use crate::access::{self, Block, Path};
 use crate::analyze::{Diagnostic, Severity, analyze, full_scan};
-use crate::catalog::{Catalog, Index, Table};
+use crate::catalog::{Catalog, Index, Table, View};
 use crate::facts::Context;
 use crate::plan::{RelId, Statement};
 use serde::Serialize;
@@ -36,6 +36,12 @@ pub fn schema_changes(before: &Catalog, after: &Catalog) -> Vec<TableChange> {
         table: name.clone(),
         changes: table_changes(name, before, after),
     });
+    let views: BTreeSet<&String> = before.views.keys().chain(after.views.keys()).collect();
+    let views = views.into_iter().map(|name| TableChange {
+        table: name.clone(),
+        changes: view_changes(name, before, after).into_iter().collect(),
+    });
+    let changes = changes.chain(views);
     changes.filter(|c| !c.changes.is_empty()).collect()
 }
 
@@ -44,9 +50,50 @@ type Side<'a> = (&'a Statement, &'a Catalog);
 /// Problems that a schema change can add without making the query slower.
 const ADVICE: &[&str] = &["redundant-aggregate", "outer-join-nullified"];
 
+fn view_changes(name: &str, before: &Catalog, after: &Catalog) -> Option<String> {
+    let what = match (before.views.get(name), after.views.get(name)) {
+        (Some(old), Some(new)) if old.stored != new.stored => return None,
+        (Some(old), Some(new)) => {
+            let columns = |v: &View| {
+                v.columns
+                    .iter()
+                    .map(|c| c.value.clone())
+                    .collect::<Vec<_>>()
+            };
+            let same = old.text == new.text
+                && columns(old) == columns(new)
+                && old.separate == new.separate;
+            (!same).then_some("changed")?
+        }
+        // Stored ones are listed among the tables.
+        (Some(v), None) => (!v.stored).then_some("dropped")?,
+        (None, Some(v)) => (!v.stored).then_some("added")?,
+        (None, None) => return None,
+    };
+    Some(format!("view {name} was {what}"))
+}
+
 /// `before` and `after` are the same query lowered against each schema. Lowering
 /// numbers relations in the order of the text, so their ids match.
 pub fn compare(before: Side, after: Side) -> Change {
+    let views: BTreeSet<&String> = before.0.views.iter().chain(&after.0.views).collect();
+    let views = views.into_iter();
+    let views: Vec<String> = views
+        .filter_map(|v| view_changes(v, before.1, after.1))
+        .collect();
+    // Another definition brings other relations.
+    let tables = |s: &Statement| {
+        s.relations
+            .iter()
+            .map(|r| r.table.clone())
+            .collect::<Vec<_>>()
+    };
+    if tables(before.0) != tables(after.0) {
+        return Change {
+            schema: views,
+            ..compare_rewritten(before, after)
+        };
+    }
     let old = analyze(before.0, before.1);
     let new = analyze(after.0, after.1);
     let (old_blocks, new_blocks) = (blocks(before), blocks(after));
@@ -62,6 +109,7 @@ pub fn compare(before: Side, after: Side) -> Change {
     let schema = tables
         .into_iter()
         .flat_map(|t| table_changes(t, before.1, after.1))
+        .chain(views)
         .collect();
     Change {
         worse,

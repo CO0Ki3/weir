@@ -1,6 +1,6 @@
 //! Turns the statements of a script into logical plans.
 
-use crate::catalog::{Catalog, TypeClass, classify};
+use crate::catalog::{Catalog, Column, Table, TypeClass, View, classify};
 use crate::origin;
 use crate::plan::*;
 use crate::rules::{Engine, Rules, WIDE};
@@ -174,6 +174,63 @@ impl Chunk {
             .words()
             .take_while(|(i, w)| w != "AS" && w != "TABLE" && paren.is_none_or(|p| *i < p));
         self.starts_with(&["CREATE"]) && head.any(|(_, w)| w == "VIEW")
+    }
+
+    /// The name and the query of a `CREATE VIEW`.
+    pub fn view(&self) -> Option<(String, View)> {
+        let name = self.name_after("VIEW")?;
+        let depths = self.depths();
+        let words: Vec<(usize, String)> = self.words().filter(|(i, _)| depths[*i] == 0).collect();
+        let at = words.iter().position(|(_, w)| w == "VIEW")?;
+        let start = words[at..].iter().find(|(_, w)| w == "AS")?.0;
+        let head = &self.tokens[words[at].0..start];
+        // A list right after the name, not `WITH (security_barrier = true)`.
+        let options = head.iter().position(
+            |t| matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("with")),
+        );
+        let list = &head[..options.unwrap_or(head.len())];
+        let list = list.iter().skip_while(|t| t.token != Token::LParen);
+        let columns = list.filter_map(|t| match &t.token {
+            Token::Word(w) => Some(w.to_ident(t.span)),
+            _ => None,
+        });
+        // WITH CHECK OPTION and WITH NO DATA come last.
+        let is = |i: usize, options: &[&str]| {
+            words
+                .get(i)
+                .is_some_and(|(_, w)| options.contains(&w.as_str()))
+        };
+        let end = (at..words.len()).find(|i| {
+            words[*i].0 > start
+                && is(*i, &["WITH"])
+                && (is(i + 1, &["CHECK"]) && is(i + 2, &["OPTION"])
+                    || is(i + 1, &["CASCADED", "LOCAL"]) && is(i + 2, &["CHECK"])
+                    || is(i + 1, &["NO"]) && is(i + 2, &["DATA"])
+                    || is(i + 1, &["DATA"]) && i + 2 == words.len())
+        });
+        let end = end.map_or(self.tokens.len(), |i| words[i].0);
+        let mut body = Chunk {
+            line: self.line,
+            tokens: self.tokens[start + 1..end].to_vec(),
+            rules: self.rules,
+        };
+        if self.rules.is_sqlite() {
+            body.simplify_sqlite();
+        }
+        let text = body.text();
+        let query = match body.parse() {
+            Ok(ast::Statement::Query(query)) => Some(query),
+            _ => None,
+        };
+        let before = |word: &str| words[..at].iter().any(|(_, w)| w == word);
+        let view = View {
+            text: query.as_ref().map_or(text, |q| q.to_string()),
+            query,
+            columns: columns.collect(),
+            stored: before("MATERIALIZED"),
+            separate: before("TEMPTABLE"),
+        };
+        Some((name, view))
     }
 
     /// Nesting depth in front of every token.
@@ -771,6 +828,8 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 hidden: BTreeSet::new(),
                 common: BTreeSet::new(),
                 windows: vec![],
+                views: vec![],
+                open_views: vec![],
                 last_scope: vec![],
             };
             let mut write = None;
@@ -783,12 +842,11 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 Ok(_) => unknown_op("this kind of statement is not supported", text),
                 Err(e) => unknown_op(&format!("parse error: {e}"), text),
             };
-            for uses in lower.uses.values().filter(|u| u.len() > 1) {
-                for range in uses {
-                    lower.relations[range.clone()]
-                        .iter_mut()
-                        .for_each(|r| r.shared = true);
-                }
+            let repeated = lower.uses.values().filter(|u| u.len() > 1);
+            let views = lower.views.iter().map(|(_, range)| range);
+            for range in repeated.flatten().chain(views) {
+                let shared = &mut lower.relations[range.clone()];
+                shared.iter_mut().for_each(|r| r.shared = true);
             }
             Statement {
                 loc,
@@ -798,6 +856,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 origins,
                 params,
                 relations: lower.relations,
+                views: lower.views.into_iter().map(|(name, _)| name).collect(),
                 root,
                 write,
                 ignored: lower.ignored,
@@ -806,12 +865,54 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
         .collect())
 }
 
+/// The table that a view with rows of its own amounts to.
+pub fn stored_view(name: &str, catalog: &Catalog) -> Option<Table> {
+    let mut lower = new_lower(catalog);
+    let view = catalog.views.get(name)?;
+    let body = lower.view_body(name, view)?;
+    let Op::Project { items, .. } = &body else {
+        return None;
+    };
+    let names = match view.columns.as_slice() {
+        [] => output_names(&body)?,
+        list => list.iter().map(|c| c.value.to_lowercase()).collect(),
+    };
+    let columns = names.into_iter().zip(items).map(|(name, item)| {
+        let source = item.expr.as_column().and_then(|c| {
+            let table = lower.relations[c.rel.0].table.as_deref()?;
+            catalog.table(table)?.column(&c.name)
+        });
+        Column {
+            name,
+            data_type: source.map_or("unknown".into(), |c| c.data_type.clone()),
+            class: source.map_or(TypeClass::Other, |c| c.class.clone()),
+            // An outer join or an aggregate can bring NULL.
+            nullable: true,
+            has_default: false,
+            generated: false,
+            identity: false,
+        }
+    });
+    Some(Table {
+        columns: columns.collect(),
+        heap: true,
+        ..Table::default()
+    })
+}
+
 /// Lowers an expression over a single table, such as an index part.
 pub fn lower_expression(expr: &ast::Expr, table: &str, catalog: &Catalog) -> Expr {
-    let mut lower = Lower {
+    let mut lower = new_lower(catalog);
+    lower.scopes.push(vec![]);
+    lower.relation(table.to_string(), Some(table.to_string()));
+    lower.expr(expr)
+}
+
+fn new_lower(catalog: &Catalog) -> Lower<'_> {
+    Lower {
         catalog,
         relations: vec![],
-        scopes: vec![vec![]],
+        scopes: vec![],
         ignored: vec![],
         params: BTreeMap::new(),
         ctes: vec![],
@@ -820,10 +921,10 @@ pub fn lower_expression(expr: &ast::Expr, table: &str, catalog: &Catalog) -> Exp
         hidden: BTreeSet::new(),
         common: BTreeSet::new(),
         windows: vec![],
+        views: vec![],
+        open_views: vec![],
         last_scope: vec![],
-    };
-    lower.relation(table.to_string(), Some(table.to_string()));
-    lower.expr(expr)
+    }
 }
 
 /// `VALUES (?, ?), (?, ?)` is the same statement as `VALUES (?, ?)`.
@@ -878,6 +979,10 @@ struct Lower<'a> {
     hidden: BTreeSet<(RelId, String)>,
     /// Columns that stand for both sides of a USING join.
     common: BTreeSet<(RelId, String)>,
+    /// Views that were expanded, with the relations each brought.
+    views: Vec<(String, std::ops::Range<usize>)>,
+    /// Views being expanded right now, to stop if one leads to itself.
+    open_views: Vec<String>,
     /// `WINDOW w AS (...)` of the query being lowered.
     windows: Vec<ast::NamedWindowDefinition>,
     /// Tables of the query lowered last, for clauses that follow it.
@@ -1017,7 +1122,20 @@ impl Lower<'_> {
         let ast::TableObject::TableName(name) = &insert.table else {
             return unknown_op("INSERT target is not supported", insert);
         };
-        let table = last_name(name);
+        let mut table = last_name(name);
+        let mut names: Vec<String> = insert.columns.iter().map(last_name).collect();
+        if let Some((behind, columns)) = self.behind(&table) {
+            if names.is_empty() {
+                names = columns.iter().map(|(name, _)| name.clone()).collect();
+            }
+            for name in &mut names {
+                let mut same = columns.iter().filter(|(outer, _)| outer == name);
+                if let Some((_, inner)) = same.next() {
+                    name.clone_from(inner);
+                }
+            }
+            table = behind;
+        }
         let mut width = None;
         let mut defaulted = vec![];
         let source = match insert.source.as_deref() {
@@ -1054,11 +1172,7 @@ impl Lower<'_> {
         };
         self.scopes.push(vec![]);
         self.relation(table.clone(), Some(table.clone()));
-        let mut columns: Vec<Expr> = insert
-            .columns
-            .iter()
-            .map(|c| self.column(None, &last_name(c), c))
-            .collect();
+        let mut columns: Vec<Expr> = names.iter().map(|c| self.column(None, c, c)).collect();
         let (set, mut items) = self.assignments(&insert.assignments);
         let named = columns.len();
         columns.extend(set);
@@ -1318,7 +1432,14 @@ impl Lower<'_> {
     }
 
     fn tables(&self, rels: impl Iterator<Item = RelId>) -> Vec<String> {
-        let names = rels.filter_map(|r| self.relations[r.0].table.clone());
+        let names = rels.filter_map(|r| {
+            // A view that was merged stands for the table behind it.
+            let behind = self.merged.get(&r).and_then(|columns| {
+                let mut columns = columns.iter().filter_map(|(_, e)| e.as_column());
+                columns.next().map(|c| c.rel)
+            });
+            self.relations[behind.unwrap_or(r).0].table.clone()
+        });
         let names: std::collections::BTreeSet<String> = names.collect();
         names.into_iter().collect()
     }
@@ -1700,6 +1821,83 @@ impl Lower<'_> {
         }
     }
 
+    /// The query of a view, which sees nothing of the query around it.
+    fn view_body(&mut self, name: &str, view: &View) -> Option<Op> {
+        let query = view.query.as_deref()?;
+        let within = self.relations.len() > MAX_RELATIONS;
+        if within || self.open_views.iter().any(|v| v == name) {
+            return None;
+        }
+        self.open_views.push(name.to_string());
+        let scopes = std::mem::take(&mut self.scopes);
+        let ctes = std::mem::take(&mut self.ctes);
+        let body = self.query(query);
+        self.scopes = scopes;
+        self.ctes = ctes;
+        self.open_views.pop();
+        Some(body)
+    }
+
+    fn view(
+        &mut self,
+        name: &str,
+        view: &View,
+        alias: Option<&ast::TableAlias>,
+        joined: bool,
+    ) -> Op {
+        let mut label = alias.cloned().unwrap_or(ast::TableAlias {
+            explicit: false,
+            name: ast::Ident::new(name),
+            columns: vec![],
+            at: None,
+        });
+        if label.columns.is_empty() {
+            let columns = view.columns.iter().map(|name| ast::TableAliasColumnDef {
+                name: name.clone(),
+                data_type: None,
+            });
+            label.columns = columns.collect();
+        }
+        let start = self.relations.len();
+        let at = self.views.len();
+        let Some(body) = self.view_body(name, view) else {
+            let rel = self.relation(label.name.value.to_lowercase(), None);
+            return Op::Unknown {
+                reason: format!("the definition of view `{name}` is not understood"),
+                sql: view.text.clone(),
+                rel: Some(rel),
+            };
+        };
+        let op = self.place(body, &label, false, joined, view.separate);
+        self.views
+            .insert(at, (name.to_string(), start..self.relations.len()));
+        op
+    }
+
+    /// The table that an INSERT into a view reaches, and which of its columns
+    /// each column of the view is.
+    fn behind(&self, name: &str) -> Option<(String, Vec<(String, String)>)> {
+        let view = self.catalog.views.get(name)?;
+        if self.catalog.table(name).is_some() || self.catalog.redirected.contains(name) {
+            return None;
+        }
+        let mut lower = new_lower(self.catalog);
+        lower.scopes.push(vec![]);
+        lower.view(name, view, None, false);
+        let (_, columns) = lower.merged.last_key_value()?;
+        let columns: Vec<(String, &ColumnRef)> = columns
+            .iter()
+            .map(|(name, e)| Some((name.clone(), e.as_column()?)))
+            .collect::<Option<_>>()?;
+        let rel = columns.first()?.1.rel;
+        if columns.iter().any(|(_, c)| c.rel != rel) {
+            return None;
+        }
+        let table = lower.relations[rel.0].table.clone()?;
+        let columns = columns.into_iter().map(|(name, c)| (name, c.name.clone()));
+        Some((table, columns.collect()))
+    }
+
     fn find_cte(&self, name: &str) -> Option<usize> {
         self.ctes
             .iter()
@@ -1939,6 +2137,12 @@ impl Lower<'_> {
                     })
                     .filter(|n| n.parse::<u32>().is_err())
                     .collect();
+                let known = last_name(name);
+                if self.catalog.table(&known).is_none()
+                    && let Some(view) = self.catalog.views.get(&known)
+                {
+                    return self.view(&known, view, alias.as_ref(), joined);
+                }
                 if !partitions.is_empty() {
                     let names: Vec<_> = partitions.iter().map(|p| p.to_string()).collect();
                     self.ignored

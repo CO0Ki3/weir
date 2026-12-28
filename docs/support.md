@@ -104,5 +104,11 @@ A condition from outside enters such a subquery only if it is on a column of
 PARTITION BY. SQLite also wants all windows to have the same partition and no UNION
 around them, and MariaDB no GROUP BY below them.
 
+All five expand a view where it is used, as if its query stood there, and push
+conditions into it up to a LIMIT or a window. What keeps its rows is treated as a
+table with its own indexes: a materialized view of PostgreSQL and an indexed view of
+SQL Server. The planner of SQL Server may still go to the tables behind an indexed
+view, which depends on the edition.
+
 An answer for one is often wrong for the other, so these rules are kept in one
 place per database, and each has to be confirmed on a real server.

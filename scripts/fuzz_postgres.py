@@ -20,6 +20,12 @@ create table t2 (id int primary key, t1_id int not null, a int, s text not null,
 create index ks on t2 (s); create index kn on t2 (a desc nulls last, id);
 create table t3 (x int not null, y int not null, v int, primary key (x, y));
 create index kv on t3 (v, y desc); create index part on t3 (y) where v = 3;
+create view vt1 as select d.* from t1 d where d.id < 150;
+create view wt1 as select distinct d.* from t1 d;
+create view vt2 as select d.* from t2 d where d.id < 150;
+create view wt2 as select distinct d.* from t2 d;
+create view vt3 as select d.* from t3 d where d.x < 150;
+create view wt3 as select distinct d.* from t3 d;
 """
 INT = {"t1": ["id", "a", "b"], "t2": ["id", "t1_id", "a"], "t3": ["x", "y", "v"]}
 TEXT = {"t1": ["s"], "t2": ["s"], "t3": []}
@@ -65,6 +71,8 @@ def generate(rng):
 
     def table(i):
         name, kind = rels[i][0], rng.random()
+        if rng.random() < 0.08:
+            return f"{rng.choice('vvw')}{name} r{i}"
         if kind < 0.08:
             return f"(select d{i}.* from {name} d{i} where d{i}.{rng.choice(INT[name])} = {rng.randrange(6)}) r{i}"
         if kind < 0.12:
@@ -206,7 +214,7 @@ def main():
         ungrouped = any("must appear in the GROUP BY" in p for p in plans)
         if ungrouped != ("arbitrary-value" in codes):
             # The keys of a derived table are not looked at.
-            if "(select" not in q["source"]:
+            if not re.search(r"\(select|\b[vw]t\d", q["source"]):
                 wrong.append((f"grouping: PostgreSQL {'rejects' if ungrouped else 'accepts'} it", q))
             continue
         claims["grouping verdict"] += 1

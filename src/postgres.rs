@@ -5,7 +5,7 @@
 use crate::catalog::{
     Catalog, Index, IndexPart, Method, SeekPart, Table, plain_column, read_foreign_key, read_table,
 };
-use crate::lower::{Chunk, last_name, lower_expression, split_definitions};
+use crate::lower::{self, Chunk, last_name, lower_expression, split_definitions};
 use crate::print;
 use crate::rules::{POSTGRESQL, Rules};
 use sqlparser::ast::{self, AlterColumnOperation, AlterTableOperation, Statement, TableConstraint};
@@ -91,7 +91,21 @@ impl Catalog {
 fn note(chunk: &Chunk, catalog: &mut Catalog) {
     let after = |word: &str| chunk.name_after(word);
     if chunk.is_create_view() {
-        catalog.views.extend(after("VIEW"));
+        let Some((name, view)) = chunk.view() else {
+            return;
+        };
+        let stored = view.stored;
+        catalog.views.insert(name.clone(), view);
+        if stored {
+            store(&name, catalog);
+        }
+    } else if chunk.has_words(&["INSTEAD", "OF"]) && chunk.has_word("TRIGGER") {
+        if let Some(name) = after("ON") {
+            if let Some(table) = catalog.table_mut(&name) {
+                table.filled_by_trigger = true;
+            }
+            catalog.redirected.insert(name);
+        }
     } else if chunk.starts_with(&["CREATE", "AGGREGATE"]) {
         catalog.aggregates.extend(after("AGGREGATE"));
     } else if chunk.starts_with(&["CREATE", "FUNCTION"]) {
@@ -109,6 +123,13 @@ fn note(chunk: &Chunk, catalog: &mut Catalog) {
         && let Some(table) = after("ON").and_then(|t| catalog.table_mut(&t))
     {
         table.filled_by_trigger = true;
+    }
+}
+
+/// Makes a table of a view that keeps its rows.
+fn store(name: &str, catalog: &mut Catalog) {
+    if let Some(table) = lower::stored_view(name, catalog) {
+        catalog.insert(name.to_string(), table);
     }
 }
 
@@ -163,7 +184,7 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
         // Views can have column defaults.
         if chunk
             .name_after("TABLE")
-            .is_some_and(|t| catalog.views.contains(&t))
+            .is_some_and(|t| catalog.views.contains_key(&t))
         {
             return Ok(());
         }
@@ -218,7 +239,10 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
             let name = last_name(&create.table_name);
             let mut index = read_index(&create, &name, catalog);
             index.clustered = clustered;
-            // On a materialized view, which is not read.
+            // The first index of a view of SQL Server makes it keep its rows.
+            if catalog.table(&name).is_none() && catalog.views.contains_key(&name) {
+                store(&name, catalog);
+            }
             if let Some(table) = catalog.table_mut(&name) {
                 add_index(table, index)?;
             }

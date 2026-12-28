@@ -21,6 +21,12 @@ SCHEMA = """
 create table t1 (id int not null, a int not null, b int, s varchar(5), primary key (id), unique key ub (b), key ka (a));
 create table t2 (id int not null, t1_id int not null, a int, s varchar(5) not null, primary key (id), unique key uta (t1_id, a), key ks (s));
 create table t3 (x int not null, y int not null, v int, primary key (x, y), key kv (v, y desc));
+create view vt1 as select d.* from t1 d where d.id < 150;
+create view wt1 as select distinct d.* from t1 d;
+create view vt2 as select d.* from t2 d where d.id < 150;
+create view wt2 as select distinct d.* from t2 d;
+create view vt3 as select d.* from t3 d where d.x < 150;
+create view wt3 as select distinct d.* from t3 d;
 """
 COLUMNS = {"t1": ["id", "a", "b", "s"], "t2": ["id", "t1_id", "a", "s"], "t3": ["x", "y", "v"]}
 INDEXES = {"t1": ["PRIMARY", "ub", "ka"], "t2": ["PRIMARY", "uta", "ks"], "t3": ["PRIMARY", "kv"]}
@@ -57,6 +63,8 @@ def generate(rng):
     # called d0 where the outer query says r0.
     def table(i):
         name, kind = rels[i][0], rng.random()
+        if rng.random() < 0.08:
+            return f"{rng.choice('vvw')}{name} r{i}"
         inner = f"select d{i}.* from {name} d{i}"
         if kind < 0.1:
             return f"({inner}) r{i}"
@@ -154,7 +162,7 @@ def main():
         q["codes"] = {d["code"] for d in r["diagnostics"]
                       if d["severity"] != "unknown" and not d["message"].startswith("DISTINCT")}
         # The keys of a derived table that is not merged are not worked out, so nothing is claimed.
-        q["opaque"] = "distinct" in q["source"] or "union" in q["source"]
+        q["opaque"] = "distinct" in q["source"] or " wt" in q["source"] or "union" in q["source"]
         q["unknown"] = [d["message"] for d in r["diagnostics"] if d["severity"] == "unknown"]
         ask = lambda tag, sql: batch.append(f"select '#{i} {tag}'; {sql};")
         if q["group"]:

@@ -177,6 +177,20 @@ impl Table {
     }
 }
 
+/// A query that the schema gives a name.
+#[derive(Debug, Clone)]
+pub struct View {
+    /// `None` if the parser does not know its text.
+    pub query: Option<Box<ast::Query>>,
+    /// Names from `CREATE VIEW v (a, b)`, if it lists any.
+    pub columns: Vec<ast::Ident>,
+    /// Stored as a table, with indexes of its own.
+    pub stored: bool,
+    /// `ALGORITHM=TEMPTABLE`: computed before the query around it.
+    pub separate: bool,
+    pub text: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Catalog {
     pub rules: &'static Rules,
@@ -186,7 +200,9 @@ pub struct Catalog {
     pub set_returning: BTreeSet<String>,
     /// Domains that bring a default.
     pub defaulting: BTreeSet<String>,
-    pub views: BTreeSet<String>,
+    pub views: BTreeMap<String, View>,
+    /// Views whose writes a trigger carries out.
+    pub redirected: BTreeSet<String>,
     /// Virtual tables of SQLite.
     pub virtual_tables: BTreeSet<String>,
 }
@@ -231,7 +247,8 @@ impl Catalog {
             aggregates: BTreeSet::new(),
             set_returning: BTreeSet::new(),
             defaulting: BTreeSet::new(),
-            views: BTreeSet::new(),
+            views: BTreeMap::new(),
+            redirected: BTreeSet::new(),
             virtual_tables: BTreeSet::new(),
         }
     }
@@ -291,8 +308,12 @@ impl Catalog {
         let mut catalog = Catalog::new(rules);
         for mut chunk in split_statements(sql, rules)? {
             let at = chunk.line;
-            // Session settings and views do not change any table. A query on a
-            // view is reported as reading an unknown table.
+            // mysqldump writes a placeholder for each view first. The last one counts.
+            if chunk.is_create_view() {
+                catalog.views.extend(chunk.view());
+                continue;
+            }
+            // Session settings do not change any table.
             if chunk.starts_with(&["SET"])
                 || chunk.starts_with(&["USE"])
                 || chunk.starts_with(&["LOCK"])
@@ -303,7 +324,6 @@ impl Catalog {
                 || chunk.starts_with(&["DROP", "SEQUENCE"])
                 || chunk.starts_with(&["DROP", "VIEW"])
                 || chunk.starts_with(&["CREATE", "DATABASE"])
-                || chunk.is_create_view()
             {
                 continue;
             }

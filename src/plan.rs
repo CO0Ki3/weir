@@ -19,7 +19,7 @@ pub struct Relation {
     pub columns: Option<Vec<String>>,
     /// The columns that `columns` pass on unchanged, where they do.
     pub origins: Vec<Option<ColumnRef>>,
-    /// Inside a CTE that is used more than once. What holds for one use need
+    /// Inside a view, or a CTE that is used more than once. What holds for one use need
     /// not hold for the text they share.
     pub shared: bool,
     /// Indexes named in `USE`, `FORCE` or `IGNORE INDEX`.
@@ -54,6 +54,9 @@ pub struct Statement {
     pub origins: Vec<String>,
     /// Indexed by `RelId`; covers nested queries too.
     pub relations: Vec<Relation>,
+    /// Views that the statement reads, in order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<String>,
     /// For a write, the rows it reads. The assigned values are its projection.
     pub root: Op,
     pub write: Option<Write>,

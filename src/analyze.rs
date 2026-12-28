@@ -246,7 +246,11 @@ impl Reporter<'_> {
             .and_then(|name| Some((name, catalog.table(name)?)))
         else {
             let name = write.tables.first().map_or("?", |n| n.as_str());
-            let message = format!("table `{name}` is not in the schema");
+            let message = if catalog.views.contains_key(name) {
+                format!("what a write to view `{name}` does is not known")
+            } else {
+                format!("table `{name}` is not in the schema")
+            };
             self.add(Severity::Unknown, "not-understood", message, vec![]);
             return;
         };

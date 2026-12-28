@@ -28,6 +28,7 @@ the SQL that reached it.
 | Analyze UPDATE, DELETE and INSERT | Done |
 | Derived tables, UNION and common table expressions | Done, except recursive ones |
 | Window functions | Done |
+| Views | Done |
 | Row counts from production | Not designed |
 
 ## Schema map
