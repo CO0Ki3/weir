@@ -1,0 +1,85 @@
+# Support plan
+
+The goal is to cover the databases and ORMs that most teams use.
+
+## What support means
+
+An ORM needs no code in Weir, because its queries are read from the database log.
+A database does: a dialect, a schema dump, a log format, and planning rules. So
+the two are tracked differently.
+
+| Level | Database | ORM or migration tool |
+|---|---|---|
+| Expected | - | Works in theory, since it talks to a supported database |
+| Verified | The fuzzer finds no wrong claim on a real server | CI runs a real application from migration to report |
+
+Only verified combinations are listed as supported.
+
+## Databases
+
+| Order | Database | Schema from | Queries from | State |
+|---|---|---|---|---|
+| - | MySQL 8 | `mysqldump` | general log | Verified on 8.4 |
+| 1 | PostgreSQL | `pg_dump` | JSON log | In progress, #14 |
+| 2 | MariaDB | `mysqldump` | general log | #17 |
+| 3 | SQL Server | undecided | Extended Events | #19 |
+| 4 | SQLite | `sqlite_schema` | undecided, it has no log | #18 |
+| Later | Oracle | | | |
+
+PostgreSQL comes first because developer surveys put it ahead of every other
+database. MariaDB is next because it costs little after MySQL. Databases without
+SQL, such as MongoDB, are out of scope: the analysis depends on relational plans.
+
+## ORMs
+
+| Order | Stack | State |
+|---|---|---|
+| - | Hibernate with Liquibase, on MySQL | Verified |
+| 1 | Hibernate with Liquibase, on PostgreSQL | With #14 |
+| 2 | Drizzle, Prisma, TypeORM | #20 |
+| 3 | SQLAlchemy with Alembic, Django | #21 |
+| 4 | EF Core, Active Record, Eloquent, GORM | #22 |
+
+Within Node.js and Python the order follows weekly downloads, read from the npm
+and PyPI statistics on 2026-12-28. Downloads include CI runs, so they only rank
+packages roughly and do not compare across languages.
+
+| Package | Downloads in a week |
+|---|---|
+| sqlalchemy | 107 million |
+| alembic | 57 million |
+| drizzle-orm | 57 million |
+| kysely | 34 million |
+| prisma | 26 million |
+| django | 12 million |
+| typeorm | 6 million |
+| knex | 6 million |
+| sequelize | 4 million |
+
+## Why a database needs its own rules
+
+Measured on MySQL 8.4 and PostgreSQL 17:
+
+| Question | MySQL | PostgreSQL |
+|---|---|---|
+| `ORDER BY a, s LIMIT 5` with an index on `a` | Sorts every row | Stops early with an incremental sort |
+| `SELECT DISTINCT k LIMIT 3` | Stops at 3 distinct rows | Reads every row |
+| `UNION` with `LIMIT 3` | Stops at 3 distinct rows | Reads every row |
+| Secondary index ends with the primary key | Yes | No |
+| `LIKE 'x%'` with a plain index | Uses it | Does not, unless the collation is C |
+| `a = 1 OR b = 2` with an index on each | `index_merge` | `BitmapOr` |
+| Text column compared with a number | Converts every row | Rejects the query |
+| Selected column fixed by a unique key other than the primary key | Accepted | Rejected |
+| CTE used twice | Merged into each use | Built once, without the conditions of either use |
+
+An answer for one is often wrong for the other, so these rules are kept in one
+place per database, and each has to be confirmed on a real server.
+
+## Steps for PostgreSQL
+
+1. Move the MySQL rules out of the analysis, with no change in behavior.
+2. Read `pg_dump --schema-only`, including partial, covering, and GIN indexes.
+3. Lower PostgreSQL statements and add its rules.
+4. Collect queries from the JSON log.
+5. Run the fuzzer against PostgreSQL.
+6. Run the Hibernate and Liquibase example on PostgreSQL in CI.
