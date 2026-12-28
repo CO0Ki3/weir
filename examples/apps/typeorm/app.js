@@ -50,6 +50,8 @@ const user = await users.save({ email: "a@example.com" });
 await orders.save([1, 2].map(() => ({ user, status: "PAID", createdAt: new Date() })));
 await users.findOneBy({ email: "a@example.com" });
 await orders.find({ where: { user: { id: user.id } }, order: { createdAt: "DESC" }, take: 20 });
+// MySQL sorts the query above either way, since it ends with `id ASC`.
+if (mysql) await orders.createQueryBuilder("o").where("o.user_id = :id", { id: user.id }).orderBy("o.created_at", "DESC").limit(20).getMany();
 await users.find({ where: { id: user.id }, relations: { orders: true }, take: 10 });
 await orders.findBy({ id: In([1, 2, 3]) });
 await orders.update({ id: 1 }, { status: "SHIPPED" });

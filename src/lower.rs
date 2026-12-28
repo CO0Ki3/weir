@@ -763,7 +763,7 @@ impl Chunk {
                 out.push(word);
             }
         }
-        out.join(" ")
+        without_database(out).join(" ")
     }
 
     /// The text without comments in front of it.
@@ -980,6 +980,37 @@ fn new_lower(catalog: &Catalog) -> Lower<'_> {
         recursions: vec![],
         last_scope: vec![],
     }
+}
+
+/// Removes the database in front of table names. Some clients write it, and the
+/// two sides of a comparison often have databases of different names.
+fn without_database(words: Vec<String>) -> Vec<String> {
+    let at = |i: usize| words.get(i).map_or("", |w| w.as_str());
+    let mut names = BTreeSet::new();
+    for i in 0..words.len() {
+        let clause = matches!(at(i), "from" | "join" | "into" | "update");
+        // Not `extract(year from o.created_at)`.
+        let clause = clause && !(i >= 2 && at(i - 2) == "(");
+        if clause && at(i + 2) == "." {
+            names.insert(at(i + 1).to_string());
+        }
+        // `shop.orders.id`
+        let joined = |i: usize| i < words.len() && at(i) == ".";
+        if joined(i + 1) && joined(i + 3) && (i == 0 || !joined(i - 1)) {
+            names.insert(at(i).to_string());
+        }
+    }
+    let mut out = vec![];
+    let mut i = 0;
+    while i < words.len() {
+        if names.contains(&words[i]) && at(i + 1) == "." && (i == 0 || at(i - 1) != ".") {
+            i += 2;
+            continue;
+        }
+        out.push(words[i].clone());
+        i += 1;
+    }
+    out
 }
 
 /// `VALUES (?, ?), (?, ?)` is the same statement as `VALUES (?, ?)`.

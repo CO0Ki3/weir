@@ -172,3 +172,40 @@ fn nesting_and_long_unions_stay_small() {
     let union = vec!["select id from users where id = 1"; 1000].join(" union all ");
     assert!(codes(&union).is_empty());
 }
+
+#[test]
+fn the_database_in_front_of_a_name_does_not_matter() {
+    let print = |sql: &str| {
+        let catalog = weir::catalog::Catalog::default();
+        let statements = weir::lower::lower_script(sql, "q.sql", &catalog).unwrap();
+        statements[0].fingerprint.clone()
+    };
+    for (a, b) in [
+        (
+            "select `base`.`o`.`id` from `base`.`o` left join `base`.`u` as j on (`j`.`id`) = (`base`.`o`.`uid`)",
+            "select `new`.`o`.`id` from `new`.`o` left join `new`.`u` as j on (`j`.`id`) = (`new`.`o`.`uid`)",
+        ),
+        (
+            "insert into base.o (a) values (1)",
+            "insert into o (a) values (2)",
+        ),
+        ("update base.o set a = 1", "update new.o set a = 1"),
+        (
+            "select x.a from base.o x, base.u y",
+            "select x.a from new.o x, new.u y",
+        ),
+    ] {
+        assert_eq!(print(a), print(b));
+    }
+    // An alias is not a database.
+    let year = |t: &str| {
+        print(&format!(
+            "select 1 from o join u on o.id = u.id where extract(year from {t}.made) = 1"
+        ))
+    };
+    assert_ne!(year("o"), year("u"));
+    assert_ne!(
+        print("select o.a from o join u"),
+        print("select u.a from o join u")
+    );
+}

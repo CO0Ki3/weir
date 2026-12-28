@@ -32,18 +32,23 @@ SQL, such as MongoDB, are out of scope: the analysis depends on relational plans
 
 ## ORMs
 
-| Order | Stack | State |
-|---|---|---|
-| - | Hibernate with Liquibase, on MySQL | Verified |
-| 1 | Hibernate with Liquibase, on PostgreSQL | Verified |
-| 2 | Drizzle, Prisma, TypeORM, each with its own migrations, on PostgreSQL | Verified |
-| 3 | SQLAlchemy with Alembic, Django, on PostgreSQL | Verified |
-| 3 | SQLAlchemy with Alembic, on SQLite | Verified |
-| 4 | EF Core, Active Record, Eloquent, each with its own migrations, on PostgreSQL | Verified |
-| 4 | EF Core with its migrations, on SQL Server | Verified |
-| 5 | GORM with goose, on PostgreSQL | Verified |
+| Stack | MySQL | MariaDB | PostgreSQL | SQL Server | SQLite |
+|---|---|---|---|---|---|
+| Hibernate with Liquibase | Yes | Yes | Yes | | |
+| Drizzle | Yes | | Yes | | |
+| Prisma | Yes | Yes | Yes | | |
+| TypeORM | Yes | | Yes | | |
+| SQLAlchemy with Alembic | Yes | Yes | Yes | | Yes |
+| Django | Yes | Yes | Yes | | |
+| EF Core | | | Yes | Yes | |
+| Active Record | Yes | | Yes | | |
+| Eloquent | Yes | Yes | Yes | | |
+| GORM with goose | Yes | | Yes | | |
 
-Within Node.js and Python the order follows weekly downloads, read from the npm
+Each "Yes" is an application in `examples/apps` that CI migrates, runs and compares.
+Where no other tool is named, the migrations are those of the ORM itself.
+
+Those of Node.js and Python were chosen by weekly downloads, read from the npm
 and PyPI statistics on 2026-12-28. Downloads include CI runs, so they only rank
 packages roughly and do not compare across languages.
 
