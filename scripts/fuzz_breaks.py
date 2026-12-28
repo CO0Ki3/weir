@@ -20,7 +20,8 @@ parser.add_argument("--seed", type=int, default=random.randrange(10**6))
 args = parser.parse_args()
 DATABASE, SEED = args.database, args.seed
 CONTAINER = args.container or {"mysql": "weir-mysql", "mariadb": "weir-mariadb", "postgresql": "weir-pg"}[DATABASE]
-WEIR = pathlib.Path(__file__).resolve().parent.parent / "target/release/weir"
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+WEIR = ROOT / "target/debug/weir"
 POSTGRES = DATABASE == "postgresql"
 QUERIES = 60
 ROUNDS = max(1, args.count // QUERIES)
@@ -181,6 +182,7 @@ def reported(before, after, queries):
 
 
 def main():
+    subprocess.run(["cargo", "build", "--quiet"], cwd=ROOT, check=True)
     befores = [schema() for _ in range(ROUNDS)]
     afters = [change(b) for b in befores]
     queries = [[query(b) for _ in range(QUERIES)] for b in befores]
