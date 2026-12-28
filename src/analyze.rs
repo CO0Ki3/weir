@@ -1,6 +1,7 @@
 //! Diagnostics over the logical plan and the schema. No row counts are involved:
 //! everything reported here follows from the shape of the query.
 
+use crate::access;
 use crate::catalog::Catalog;
 use crate::facts::{Columns, Context, Facts, simplify_joins};
 use crate::plan::*;
@@ -100,6 +101,7 @@ impl Reporter<'_> {
         let (op, nullified) = simplify_joins(root, &self.cx);
         self.limit(&op);
         self.aggregate(&op);
+        self.full_scans(&op);
         for n in nullified {
             let message = format!(
                 "LEFT JOIN on `{}` behaves as an INNER JOIN",
@@ -138,11 +140,7 @@ impl Reporter<'_> {
             Expr::Scalar { query } => self.correlated(query),
             Expr::Or { args } if filters => self.or(expr, args),
             Expr::Like { arg, pattern } if filters && arg.as_column().is_some() => {
-                if let Expr::Literal { value, .. } = &**pattern
-                    && value
-                        .trim_start_matches(['\'', '"'])
-                        .starts_with(['%', '_'])
-                {
+                if pattern.starts_with_wildcard() {
                     self.pattern(expr, arg, "a pattern that starts with a wildcard");
                 }
             }
@@ -209,10 +207,13 @@ impl Reporter<'_> {
         };
         let rels: BTreeSet<RelId> = expr.columns().iter().map(|c| c.rel).collect();
         let mergeable = rels.len() == 1 && branches.iter().all(|b| b.iter().any(leads));
-        let note = if mergeable {
-            "each branch has its own index, so index_merge is the best available plan"
+        let (severity, note) = if mergeable {
+            let note = "each branch has its own index, so index_merge is the best available plan";
+            (Severity::Info, note)
         } else {
-            "not every branch has an index, so this only filters rows after they are read"
+            let note =
+                "not every branch has an index, so this only filters rows after they are read";
+            (Severity::Warning, note)
         };
         let columns: Vec<String> = branches
             .iter()
@@ -229,12 +230,7 @@ impl Reporter<'_> {
             })
             .collect();
         let message = format!("OR over different columns: {}", columns.join(" | "));
-        self.add(
-            Severity::Warning,
-            "or-across-columns",
-            message,
-            vec![note.into()],
-        );
+        self.add(severity, "or-across-columns", message, vec![note.into()]);
     }
 
     fn correlated(&mut self, query: &Op) {
@@ -243,14 +239,7 @@ impl Reporter<'_> {
             return;
         }
         let (query, _) = simplify_joins(query, &self.cx);
-        let mut source = &query;
-        while let Op::Project { input, .. }
-        | Op::Limit { input, .. }
-        | Op::Sort { input, .. }
-        | Op::Aggregate { input, .. } = source
-        {
-            source = input;
-        }
+        let source = query.source();
         let facts = Facts::of(source, &self.cx);
         let fixed = facts.closure(&outer);
         let index = source.relations().into_iter().find_map(|rel| {
@@ -330,6 +319,27 @@ impl Reporter<'_> {
             );
             let notes = vec!["ONLY_FULL_GROUP_BY rejects this query".into()];
             self.add(Severity::Warning, "arbitrary-value", message, notes);
+        }
+    }
+
+    fn full_scans(&mut self, op: &Op) {
+        for scan in access::of_block(op, &self.cx).scans {
+            let names: Vec<_> = scan
+                .rels
+                .iter()
+                .map(|r| format!("`{}`", self.name(*r)))
+                .collect();
+            let message = match names.as_slice() {
+                [name] => format!("no index can narrow the read of {name}"),
+                _ => format!("one of {} has to be read in full", names.join(", ")),
+            };
+            let columns: Vec<_> = scan
+                .columns
+                .iter()
+                .map(|c| print::column(c, self.cx.relations))
+                .collect();
+            let note = format!("no index narrows the first read by: {}", columns.join(", "));
+            self.add(Severity::Warning, "full-scan", message, vec![note]);
         }
     }
 
@@ -598,16 +608,8 @@ fn indexable_columns(predicate: &Expr) -> Columns {
             _ => Columns::new(),
         },
         Expr::InList { arg, .. } | Expr::Between { arg, .. } | Expr::IsNull { arg } => one(arg),
-        Expr::Like { arg, pattern } => match &**pattern {
-            Expr::Literal { value, .. }
-                if value
-                    .trim_start_matches(['\'', '"'])
-                    .starts_with(['%', '_']) =>
-            {
-                Columns::new()
-            }
-            _ => one(arg),
-        },
+        Expr::Like { pattern, .. } if pattern.starts_with_wildcard() => Columns::new(),
+        Expr::Like { arg, .. } => one(arg),
         Expr::And { args } => args.iter().flat_map(indexable_columns).collect(),
         Expr::Or { args } => args
             .iter()

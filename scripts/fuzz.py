@@ -115,6 +115,8 @@ def main():
             ask("size", f"select coalesce(max(n), 0) from (select count(*) n from {q['source']} group by {keys}) z")
             ask("values", f"select coalesce(max(n), 0) from (select count(distinct {q['extra']}) + max({q['extra']} is null) n from {q['source']} group by {keys}) z")
             ask("groups", f"select count(*) from (select 1 from {q['source']} group by {keys}) z")
+        scans = [re.findall(r"`(\w+)`", d["message"]) for d in r["diagnostics"] if d["code"] == "full-scan"]
+        q["scans"] = [names for names in scans if "q" not in names]
         inner = q["source"]
         for d in r["diagnostics"]:
             if d["code"] == "outer-join-nullified":
@@ -142,6 +144,13 @@ def main():
         if not a["plan"] or not all(a["plan"]):
             wrong.append(("MySQL rejected the query", q))
             continue
+        for names in q["scans"]:
+            claims["full-scan"] += 1
+            narrowed = lambda plan, name: re.search(rf"(lookup|range scan) on {name} using", plan)
+            if any(all(narrowed(plan, n) for n in names) for plan in a["plan"]):
+                missed["full-scan, but MySQL used an index"] += 1
+                if args.show_missed:
+                    print("SCAN", names, q["sql"])
         if q["group"]:
             single = int(a["size"][0]) <= 1
             if "redundant-aggregate" in codes:
