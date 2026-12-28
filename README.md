@@ -72,6 +72,25 @@ statement, which most drivers can do through a trace hook.
 and ORM. It misses
 queries that no test runs.
 
+### Queries that run once per row
+
+Loading a list and then one more query for each entry, known as N+1, makes a page slow
+although every single query is fast. `collect` notes how often a query ran in a row on
+one connection, with at most three others in between, and `check` and `diff` report it
+from three times on:
+
+```
+warning[repeated-query]: runs 40 times in a row
+  - each time with other values; a join or IN (...) can read all of them at once
+```
+
+`diff` says that a query got worse if it runs at least twice as often in a row as
+before. The end of a transaction ends a row, so that tests of the same page do not add
+up. Give your tests a list with three entries or more, or there is nothing to see. For
+Oracle this does not work, since its audit log repeats statements by itself. For SQLite,
+add the key `session` to each line if there are several connections, and `values` if the
+values are not in the text.
+
 A log does not say which code sent a query, but many libraries can add that as a
 comment. Reports then show the place, such as `from app/models/order.rb:31`. Both
 of these are understood, with any of the keys:
@@ -242,6 +261,7 @@ Ignored problems do not fail the check, and stay in the report with their reason
 | `missing-index` | An index hint or `ON CONFLICT` refers to an index that does not exist |
 | `converted-column` | A comparison with another type that keeps the index of the column from being used |
 | `type-mismatch` | PostgreSQL has no operator between the types compared |
+| `repeated-query` | A query that a log shows several times in a row, such as once for each row of another |
 | `redundant-aggregate` | `GROUP BY` or `DISTINCT` where every group has one row |
 | `arbitrary-value` | A selected column that `GROUP BY` does not determine |
 | `outer-join-nullified` | `LEFT JOIN` whose unmatched rows are filtered out later |

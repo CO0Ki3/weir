@@ -46,19 +46,63 @@ pub struct Collected {
 }
 
 /// A statement as the log has it.
+#[derive(Default)]
 struct Logged {
     sql: String,
     /// Declared types, such as `@p0 nvarchar(4000), @p1 int`.
     params: String,
+    /// The connection it came over, if the log says so.
+    session: String,
+    /// Values that are not in the text.
+    values: String,
+    /// Fetches more rows of a statement that was logged before.
+    continues: bool,
 }
 
 impl From<String> for Logged {
     fn from(sql: String) -> Self {
         Logged {
             sql,
-            params: String::new(),
+            ..Logged::default()
         }
     }
+}
+
+/// How many other statements can stand between two runs of one. Loading an entry
+/// can take several.
+const BETWEEN: usize = 3;
+
+/// Follows one connection to see which queries run again and again.
+#[derive(Default)]
+struct Session {
+    position: usize,
+    /// For each query: where it ran last, how often in a row, and with which values.
+    runs: BTreeMap<String, (usize, usize, BTreeSet<String>)>,
+}
+
+impl Session {
+    /// Counts a run and returns how many there are in a row, and whether the
+    /// values differ.
+    fn count(&mut self, query: &str, values: String) -> (usize, bool) {
+        self.position += 1;
+        let run = self.runs.entry(query.to_string()).or_default();
+        if run.1 == 0 || self.position - run.0 > BETWEEN + 1 {
+            *run = (0, 0, BTreeSet::new());
+        }
+        run.0 = self.position;
+        run.1 += 1;
+        run.2.insert(values);
+        (run.1, run.2.len() > 1)
+    }
+}
+
+/// What is known about a query after all its runs.
+#[derive(Default)]
+struct Seen {
+    origins: BTreeSet<String>,
+    sql: String,
+    /// The most runs in a row, and whether their values differed.
+    runs: (usize, bool),
 }
 
 pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
@@ -70,13 +114,30 @@ pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
     };
     let internal = |names: &[String]| is_internal(names, rules);
     let mut found = Collected::default();
-    let mut distinct: BTreeMap<String, (BTreeSet<String>, String)> = BTreeMap::new();
-    for Logged { sql, params } in logs.iter().flat_map(|log| read(log)) {
+    let mut distinct: BTreeMap<String, Seen> = BTreeMap::new();
+    // Several logs can use the same number for a connection.
+    let logs = logs.iter().enumerate();
+    let logged = logs.flat_map(|(i, log)| read(log).into_iter().map(move |l| (i, l)));
+    let mut sessions: BTreeMap<(usize, String), Session> = BTreeMap::new();
+    for (log, logged) in logged {
+        let Logged {
+            sql,
+            params,
+            session,
+            values,
+            continues,
+        } = logged;
+        let session = sessions.entry((log, session)).or_default();
         let Ok(chunks) = split_statements(&sql, rules) else {
             found.unreadable += 1;
             continue;
         };
         for chunk in chunks {
+            // Another transaction is another piece of work, such as the next test.
+            let ends = [["COMMIT"], ["ROLLBACK"], ["BEGIN"], ["START"]];
+            if ends.iter().any(|e| chunk.starts_with(e)) {
+                *session = Session::default();
+            }
             let kinds = [
                 "SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE",
             ];
@@ -91,19 +152,36 @@ pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
                 } else {
                     format!("-- params: {params}\n")
                 };
-                let entry = distinct
-                    .entry(chunk.fingerprint() + &typed)
-                    .or_insert_with(|| (BTreeSet::new(), typed + &chunk.untagged()));
-                entry.0.extend(chunk.origins());
+                let key = chunk.fingerprint() + &typed;
+                let counts = chunk.starts_with(&["SELECT"]) || chunk.starts_with(&["WITH"]);
+                // Oracle lists a statement once for each table that it reads.
+                let runs = match continues || rules.is_oracle() {
+                    true => (1, false),
+                    false => session.count(&key, chunk.untagged() + &values),
+                };
+                let seen = distinct.entry(key).or_insert_with(|| Seen {
+                    sql: typed + &chunk.untagged(),
+                    ..Seen::default()
+                });
+                seen.origins.extend(chunk.origins());
+                if counts {
+                    seen.runs = seen.runs.max(runs);
+                }
             }
         }
     }
-    let write = |(origins, sql): (BTreeSet<String>, String)| {
+    let write = |seen: Seen| {
         // A line break would end the comment.
-        let lines = origins
+        let lines = seen
+            .origins
             .iter()
             .map(|o| format!("-- from: {}\n", o.replace(['\n', '\r'], " ")));
-        lines.collect::<String>() + &sql
+        let runs = match seen.runs {
+            (0 | 1, _) => String::new(),
+            (n, true) => format!("-- runs: {n}\n"),
+            (n, false) => format!("-- runs: {n} same\n"),
+        };
+        lines.collect::<String>() + &runs + &seen.sql
     };
     found.queries = distinct.into_values().map(write).collect();
     found
@@ -175,13 +253,24 @@ fn postgres_statements(log: &str) -> Vec<Logged> {
         };
         let text = |key: &str| entry.get(key).and_then(|v| v.as_str()).unwrap_or_default();
         let message = text("message");
+        let session = text("session_id").to_string();
         if let Some(sql) = message.strip_prefix("statement: ") {
-            found.push(sql.to_string().into());
+            found.push(Logged {
+                sql: sql.to_string(),
+                session,
+                ..Logged::default()
+            });
         } else if let Some((_, sql)) = message
             .strip_prefix("execute ")
             .and_then(|m| m.split_once(": "))
         {
-            found.push(with_patterns(sql, text("detail")).into());
+            found.push(Logged {
+                sql: with_patterns(sql, text("detail")),
+                session,
+                values: text("detail").to_string(),
+                continues: message.starts_with("execute fetch from "),
+                ..Logged::default()
+            });
         }
     }
     found
@@ -194,7 +283,14 @@ fn plain_statements(log: &str) -> Vec<Logged> {
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok());
     entries
-        .filter_map(|e| Some(e.get("sql")?.as_str()?.to_string().into()))
+        .filter_map(|e| {
+            Some(Logged {
+                sql: e.get("sql")?.as_str()?.to_string(),
+                session: e.get("session").map(|s| s.to_string()).unwrap_or_default(),
+                values: e.get("values").map(|v| v.to_string()).unwrap_or_default(),
+                ..Logged::default()
+            })
+        })
         .collect()
 }
 
@@ -210,6 +306,8 @@ fn sqlserver_statements(log: &str) -> Vec<Logged> {
             .get("sql")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
+        let session = entry.get("session").map(|s| s.to_string());
+        let session = session.unwrap_or_default();
         let lower = text.to_lowercase();
         let call = |name: &str| lower.find(name).map(|at| literals(&text[at..], 2));
         let declares = |s: &&String| s.trim_start().starts_with('@');
@@ -220,6 +318,9 @@ fn sqlserver_statements(log: &str) -> Vec<Logged> {
             found.push(Logged {
                 sql: with_values(sql, text),
                 params,
+                session,
+                values: text.to_string(),
+                ..Logged::default()
             });
         } else if let Some(parts) = call("sp_prepexec").or_else(|| call("sp_prepare")) {
             // The other way round, and the types can be missing.
@@ -228,9 +329,15 @@ fn sqlserver_statements(log: &str) -> Vec<Logged> {
             found.extend(sql.cloned().map(|sql| Logged {
                 sql,
                 params: params.unwrap_or_default(),
+                session: session.clone(),
+                values: text.to_string(),
+                ..Logged::default()
             }));
         } else {
-            found.push(text.to_string().into());
+            found.push(Logged {
+                session,
+                ..text.to_string().into()
+            });
         }
     }
     found
@@ -325,30 +432,33 @@ fn parameter<'a>(detail: &'a str, name: &str) -> Option<&'a str> {
 /// Statements in a general log. An entry is `time<TAB>id command<TAB>text`, and
 /// the text may go on over several lines.
 fn statements(log: &str) -> Vec<Logged> {
-    let mut found: Vec<String> = vec![];
+    let mut found: Vec<Logged> = vec![];
     let mut open = false;
     for line in log.lines() {
         match entry(line) {
             // A prepared statement is logged again with its values on execution.
-            Some(("Query" | "Execute", text)) => {
-                found.push(text.to_string());
+            Some((id, "Query" | "Execute", text)) => {
+                found.push(Logged {
+                    session: id.to_string(),
+                    ..text.to_string().into()
+                });
                 open = true;
             }
             Some(_) => open = false,
             None if open => {
-                let last = found.last_mut().expect("an open entry");
+                let last = &mut found.last_mut().expect("an open entry").sql;
                 last.push('\n');
                 last.push_str(line);
             }
             None => {}
         }
     }
-    found.into_iter().map(Logged::from).collect()
+    found
 }
 
-/// Splits an entry into command and text. MySQL writes `2026-12-28T01:00:00Z` in
+/// Splits an entry into connection, command and text. MySQL writes `2026-12-28T01:00:00Z` in
 /// front, MariaDB `261228  1:00:00`, or nothing if the second is the same.
-fn entry(line: &str) -> Option<(&str, &str)> {
+fn entry(line: &str) -> Option<(&str, &str, &str)> {
     let (time, rest) = line.split_once('\t')?;
     let bytes = time.as_bytes();
     let digits = |range: std::ops::Range<usize>| {
@@ -386,5 +496,5 @@ fn entry(line: &str) -> Option<(&str, &str)> {
         "Set option",
         "Reset connection",
     ];
-    (!time.is_empty() || known.contains(&command)).then_some((command, text))
+    (!time.is_empty() || known.contains(&command)).then_some((id, command, text))
 }

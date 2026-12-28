@@ -70,7 +70,7 @@ pub fn schema_changes(before: &Catalog, after: &Catalog) -> Vec<TableChange> {
     changes.filter(|c| !c.changes.is_empty()).collect()
 }
 
-type Side<'a> = (&'a Statement, &'a Catalog);
+pub type Side<'a> = (&'a Statement, &'a Catalog);
 
 /// Problems that a schema change can add without making the query slower.
 const ADVICE: &[&str] = &["redundant-aggregate", "outer-join-nullified"];
@@ -132,6 +132,8 @@ pub fn compare(before: Side, after: Side, ignores: &Ignores) -> Change {
     let plain = |d: &Diagnostic| d.message.clone();
     worse.extend(missing_from(&new, &old, &plain, &plain, &excuses));
     better.extend(missing_from(&old, &new, &plain, &plain, &remains));
+    worse.extend(more_runs(&new, before.0, after.0));
+    better.extend(more_runs(&old, after.0, before.0));
     worse.extend(lost_paths(&old_blocks, &new_blocks, before.0, &Some));
 
     let read = before.0.relations.iter().filter_map(|r| r.table.as_ref());
@@ -198,6 +200,8 @@ fn compare_by_table(before: Side, after: Side, views: Vec<String>, ignores: &Ign
         }
     }
     let pair = |rel: RelId| pairs.get(&rel).copied();
+    worse.extend(more_runs(&new, before.0, after.0));
+    better.extend(more_runs(&old, after.0, before.0));
     worse.extend(lost_paths(&old_blocks, &new_blocks, before.0, &pair));
 
     let names = before.0.relations.iter().chain(&after.0.relations);
@@ -318,7 +322,8 @@ fn missing_from(
     let key = |d: &Diagnostic, text: &dyn Fn(&Diagnostic) -> String| (d.code, d.severity, text(d));
     a.iter()
         .enumerate()
-        .filter(|(_, d)| d.severity != Severity::Info && d.code != "full-scan")
+        .filter(|(_, d)| d.severity != Severity::Info)
+        .filter(|(_, d)| !["full-scan", "repeated-query"].contains(&d.code))
         .filter(|(_, d)| !ADVICE.contains(&d.code))
         .filter(|(i, d)| {
             let own = key(d, text_a);
@@ -351,6 +356,19 @@ fn new_scans(
         })
         .map(|(_, d)| d)
         .collect()
+}
+
+/// The repetition in `found` if there is clearly more of it than in `before`. How
+/// often a query runs can vary a little with the order of tests.
+fn more_runs(found: &[Diagnostic], before: &Statement, after: &Statement) -> Vec<Diagnostic> {
+    let count = |s: &Statement| s.runs.map_or(1, |r| r.count);
+    let (old, new) = (count(before), count(after));
+    let mut found: Vec<Diagnostic> = found.to_vec();
+    found.retain(|d| d.code == "repeated-query" && new >= 2 * old);
+    for d in &mut found {
+        d.notes.push(format!("it was {old} before"));
+    }
+    found
 }
 
 /// Index seeks the old schema allowed and the new one does not. Row counts

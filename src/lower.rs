@@ -1172,6 +1172,20 @@ impl Chunk {
         self.comments().filter_map(read).collect()
     }
 
+    /// From the `-- runs: 12` line that `weir collect` writes.
+    fn runs(&self) -> Option<Runs> {
+        let mut lines = self
+            .comments()
+            .filter_map(|c| c.trim().strip_prefix("runs:"));
+        let (count, rest) = lines
+            .next()
+            .map(|l| l.trim().split_once(' ').unwrap_or((l.trim(), "")))?;
+        Some(Runs {
+            count: count.parse().ok()?,
+            same: rest == "same",
+        })
+    }
+
     fn declared(&self) -> &str {
         let list = self
             .comments()
@@ -1235,7 +1249,8 @@ impl Chunk {
                 | Token::DoubleQuotedString(s)
                 | Token::NationalStringLiteral(s) => {
                     // Whether a pattern starts with a wildcard decides if an index helps.
-                    let pattern = out.last().is_some_and(|w| w == "like");
+                    let joined = ["like", "concat", "("].map(String::from);
+                    let pattern = out.last().is_some_and(|w| w == "like") || out.ends_with(&joined);
                     if pattern && s.starts_with(['%', '_']) {
                         "?%"
                     } else {
@@ -1363,6 +1378,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
             let (name, fingerprint) = (chunk.name(), chunk.fingerprint());
             let sql = chunk.without_heading();
             let origins = chunk.origins();
+            let runs = chunk.runs();
             let params = chunk.declared().to_lowercase().replace(' ', "");
             let added = chunk.added_columns();
             let mut lower = Lower {
@@ -1407,6 +1423,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 fingerprint,
                 sql,
                 origins,
+                runs,
                 params,
                 relations: lower.relations,
                 views: lower.views.into_iter().map(|(name, _)| name).collect(),

@@ -52,6 +52,9 @@ pub struct Statement {
     /// Places in the code that send this query, where a comment says so.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub origins: Vec<String>,
+    /// How often it ran in a row on one connection, if a log said so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runs: Option<Runs>,
     /// Indexed by `RelId`; covers nested queries too.
     pub relations: Vec<Relation>,
     /// Views that the statement reads, in order.
@@ -62,6 +65,13 @@ pub struct Statement {
     pub write: Option<Write>,
     /// Clauses that were read but are not represented, such as locks and hints.
     pub ignored: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Runs {
+    pub count: usize,
+    /// With the same values each time.
+    pub same: bool,
 }
 
 impl Statement {
@@ -410,6 +420,10 @@ pub enum Expr {
     },
 }
 
+fn joins_text(function: &str) -> bool {
+    ["concat", "||", "+"].contains(&function.to_lowercase().as_str())
+}
+
 impl Expr {
     pub fn as_column(&self) -> Option<&ColumnRef> {
         match self {
@@ -418,13 +432,27 @@ impl Expr {
         }
     }
 
-    /// True for a literal LIKE pattern such as `'%kim'`.
+    /// True for a LIKE pattern such as `'%kim'` or `concat('%', ?)`.
     pub fn starts_with_wildcard(&self) -> bool {
         match self {
             Expr::Literal { value, .. } => value
                 .trim_start_matches(['\'', '"'])
                 .starts_with(['%', '_']),
+            Expr::Call { name, args } if joins_text(name) => {
+                args.first().is_some_and(Expr::starts_with_wildcard)
+            }
             _ => false,
+        }
+    }
+
+    /// True if a LIKE pattern is only known when the query runs.
+    pub fn starts_unknown(&self) -> bool {
+        match self {
+            Expr::Literal { .. } => false,
+            Expr::Call { name, args } if joins_text(name) => {
+                args.first().is_none_or(Expr::starts_unknown)
+            }
+            _ => true,
         }
     }
 

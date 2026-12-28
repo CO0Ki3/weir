@@ -363,3 +363,34 @@ fn what_a_subquery_finds_comes_last() {
         ["items (sku)", "products (price)"]
     );
 }
+
+/// MyBatis mappers are full of these.
+#[test]
+fn patterns_put_together() {
+    for (database, pattern) in [
+        ("mysql", "concat('%', ?, '%')"),
+        ("mysql", "concat(concat('%', ?), '%')"),
+        ("mysql", "'%x'"),
+        ("mysql", "?"),
+        ("postgresql", "'%' || $1 || '%'"),
+        ("sqlserver", "'%' + @p1 + '%'"),
+        ("sqlite", "'%' || ? || '%'"),
+        ("oracle", "'%' || :1 || '%'"),
+    ] {
+        let sql = format!("select id from orders where status like {pattern}");
+        assert_eq!(on(database, &sql), [""; 0], "{database} {pattern}");
+    }
+    assert_eq!(
+        suggested("select id from orders where status like concat('x', ?)"),
+        ["orders (status)"]
+    );
+    let codes: Vec<&str> = all(
+        "mysql",
+        "select id from orders where status like concat('%', ?, '%')",
+        "",
+    )
+    .iter()
+    .map(|d| d.code)
+    .collect();
+    assert!(codes.contains(&"unindexable-pattern"), "{codes:?}");
+}

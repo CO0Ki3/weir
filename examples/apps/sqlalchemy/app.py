@@ -65,6 +65,8 @@ with Session(create_engine(url)) as db:
     user = User(email=email, orders=[Order(status="PAID", created_at=now) for _ in range(2)])
     db.add(user)
     db.commit()
+    db.add_all([User(email=f"{name}@example.com") for name in "bcd"])
+    db.commit()
     db.execute(upsert(email))
     db.scalars(select(User).where(User.email == email)).all()
     db.scalars(select(Order).where(Order.user_id == user.id).order_by(Order.created_at.desc()).limit(20)).all()
@@ -75,4 +77,7 @@ with Session(create_engine(url)) as db:
     db.delete(db.get(Order, 2))
     db.commit()
     if side == "branch":
+        # One more query for each user, where the other side has selectinload.
+        for user in db.scalars(select(User)).all():
+            len(user.orders)
         db.scalar(select(func.count()).select_from(Order).where(Order.status.contains("AI")))

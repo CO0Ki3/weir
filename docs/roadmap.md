@@ -32,6 +32,7 @@ the SQL that reached it.
 | ROLLUP, CUBE and GROUPING SETS | Done |
 | Ignore problems of a table or a query | Done, with `weir.toml` |
 | Suggest an index that avoids a problem | Done, for full scans, sorts and correlated subqueries |
+| Find queries that run once per row (N+1) | Done, except for Oracle |
 | Row counts from production | Not designed |
 
 ## Schema map

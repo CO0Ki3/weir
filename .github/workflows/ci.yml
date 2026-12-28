@@ -155,6 +155,9 @@ jobs:
           "$RUNNER_TEMP/weir/release/weir" check --database sqlserver --schema base.sql queries.sql | grep -q converted-column
       - if: contains(fromJSON('["activerecord", "hibernate-liquibase"]'), matrix.app)
         run: grep -qE "from (app.rb|App.java):" "$RUNNER_TEMP/weir-report.txt"
+      # The branch also loads the orders of each user one by one.
+      - if: matrix.app == 'sqlalchemy' && matrix.database != 'oracle'
+        run: grep -qF "warning[repeated-query]: runs 4 times in a row" "$RUNNER_TEMP/weir-report.txt"
       # The mappers alone lead to the same finding, without a log.
       - if: matrix.app == 'mybatis'
         run: |

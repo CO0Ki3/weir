@@ -9,8 +9,8 @@ GO
 -- A file of its own for each start, so that runs do not mix.
 declare @sql nvarchar(max) = concat('create event session weir on server
     -- What drivers send with parameters, and what they send without.
-    add event sqlserver.rpc_completed (action (sqlserver.database_name)),
-    add event sqlserver.sql_batch_completed (action (sqlserver.database_name))
+    add event sqlserver.rpc_completed (action (sqlserver.database_name, sqlserver.session_id)),
+    add event sqlserver.sql_batch_completed (action (sqlserver.database_name, sqlserver.session_id))
     add target package0.event_file (set filename = ''weir_', format(sysutcdatetime(), 'yyyyMMddHHmmssfff'), '.xel'', max_file_size = 256)
     with (max_dispatch_latency = 1 seconds, event_retention_mode = no_event_loss);');
 exec (@sql);

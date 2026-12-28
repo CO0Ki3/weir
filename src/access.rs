@@ -71,11 +71,17 @@ pub enum Kind {
     Rest,
     /// LIKE with a fixed start.
     Prefix,
+    /// LIKE with a start that is not known.
+    Pattern,
     /// Something that a GIN or GiST index may answer.
     Search,
 }
 
 impl Kind {
+    fn is_pattern(self) -> bool {
+        matches!(self, Kind::Prefix | Kind::Pattern)
+    }
+
     /// Leaves the next index column usable.
     fn is_exact(self) -> bool {
         matches!(self, Kind::One | Kind::Many | Kind::Found | Kind::Null)
@@ -725,7 +731,11 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
             // A number or date is converted to text first.
             let text = |c| matches!(cx.class(c), None | Some(TypeClass::String(_)));
             if arg.as_column().is_none_or(text) {
-                add(arg, Kind::Prefix, &[pattern])
+                let kind = match pattern.starts_unknown() {
+                    true => Kind::Pattern,
+                    false => Kind::Prefix,
+                };
+                add(arg, kind, &[pattern])
             }
         }
         // A boolean column on its own.
@@ -901,8 +911,8 @@ fn paths_from(rel: RelId, seeks: &[&Seek], held: &Held, cx: &Context) -> Vec<Pat
             (Method::Search, kind) => kind == Kind::Search,
             (_, Kind::Search) => false,
             (Method::Hash, kind) => kind == Kind::One,
-            (Method::Block, kind) => kind != Kind::Prefix,
-            (Method::Ordered, Kind::Prefix) => {
+            (Method::Block, kind) => !kind.is_pattern(),
+            (Method::Ordered, Kind::Prefix | Kind::Pattern) => {
                 let fitting = cx.catalog.rules.like_collations;
                 let c_collation = cx.class(&seek.column).is_some_and(
                     |c| matches!(c, TypeClass::String(c) if fitting.contains(&c.as_str())),
@@ -942,7 +952,7 @@ fn paths_from(rel: RelId, seeks: &[&Seek], held: &Held, cx: &Context) -> Vec<Pat
         for (i, key) in declared.iter().chain(hidden).enumerate() {
             let like = index.seek.get(i).and_then(|s| s.like.as_ref());
             let hits = seeks.iter().filter(|s| {
-                s.column.name == **key || (s.kind == Kind::Prefix && Some(&s.column.name) == like)
+                s.column.name == **key || (s.kind.is_pattern() && Some(&s.column.name) == like)
             });
             let hits: Vec<&&Seek> = hits.filter(|s| serves(i, s)).collect();
             // Prefer the condition that depends on the fewest tables.

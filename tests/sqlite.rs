@@ -129,7 +129,7 @@ fn trace_lines() {
 not json"#;
     assert_eq!(
         collect(&[log.to_string()], &SQLITE).queries,
-        ["SELECT id FROM t WHERE a = 1"]
+        ["-- runs: 2\nSELECT id FROM t WHERE a = 1"]
     );
 }
 

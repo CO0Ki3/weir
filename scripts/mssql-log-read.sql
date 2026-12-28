@@ -12,7 +12,8 @@ declare @files nvarchar(300) = (
     join sys.server_event_session_fields f on f.event_session_id = s.event_session_id
     where s.name = 'weir' and f.name = 'filename');
 
-select (select e.x.value('(event/data[@name="statement" or @name="batch_text"]/value)[1]', 'nvarchar(max)') as sql
+select (select e.x.value('(event/data[@name="statement" or @name="batch_text"]/value)[1]', 'nvarchar(max)') as sql,
+               e.x.value('(event/action[@name="session_id"]/value)[1]', 'int') as session
         for json path, without_array_wrapper)
 from (
     select cast(event_data as xml) as x, file_name, file_offset

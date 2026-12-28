@@ -27,7 +27,7 @@ fn keeps_each_application_query_once() {
         found.queries,
         [
             "insert into users values (1, 'a')",
-            "select id from orders\nwhere user_id = 1",
+            "-- runs: 2\nselect id from orders\nwhere user_id = 1",
             "select id from users where email = 'a;b'",
         ]
     );
@@ -114,7 +114,7 @@ fn postgres_log() {
         found.queries,
         [
             "select id from t\nwhere s = 'a;b'",
-            "select id from t where s like 'x%' and id = $2",
+            "-- runs: 2\nselect id from t where s like 'x%' and id = $2",
             "select id from t where s like '%it''s' and id = $2",
         ]
     );
@@ -156,7 +156,7 @@ fn places_in_the_code_are_kept() {
     assert_eq!(
         queries,
         [
-            "-- from: a.rb:1\n-- from: b.rb:2\nselect id from t where a = 1",
+            "-- from: a.rb:1\n-- from: b.rb:2\n-- runs: 3\nselect id from t where a = 1",
             "/* my note */ select id from u where a = 3"
         ]
     );

@@ -37,6 +37,9 @@ pub struct Diagnostic {
     pub suggestion: Option<Suggestion>,
 }
 
+/// Test data is small, so a few runs are already telling.
+pub const REPEATED: usize = 3;
+
 /// Every kind of problem.
 pub const CODES: &[&str] = &[
     "arbitrary-value",
@@ -54,6 +57,7 @@ pub const CODES: &[&str] = &[
     "outer-join-nullified",
     "read-only-view",
     "redundant-aggregate",
+    "repeated-query",
     "type-mismatch",
     "unindexable-pattern",
     "wrapped-column",
@@ -138,6 +142,7 @@ pub fn analyze(statement: &Statement, catalog: &Catalog) -> Vec<Diagnostic> {
     if let Some(write) = &statement.write {
         out.write(write);
     }
+    out.repeated();
     for text in &statement.ignored {
         let message = format!("`{text}` was read but has no effect on this analysis");
         out.add(
@@ -206,6 +211,27 @@ impl Reporter<'_> {
                 suggestion: None,
             });
         }
+    }
+
+    /// Once for each row of another query, as a rule.
+    fn repeated(&mut self) {
+        let Some(runs) = self.statement.runs.filter(|r| r.count >= REPEATED) else {
+            return;
+        };
+        let message = format!("runs {} times in a row", runs.count);
+        let note = if runs.same {
+            "the values are the same each time, so the first result can be kept"
+        } else {
+            "each time with other values; a join or IN (...) can read all of them at once"
+        };
+        let tables = self.tables.iter().flatten().cloned().collect();
+        self.add(
+            Severity::Warning,
+            "repeated-query",
+            tables,
+            message,
+            vec![note.into()],
+        );
     }
 
     fn behind(&self, rels: impl IntoIterator<Item = RelId>) -> BTreeSet<String> {
