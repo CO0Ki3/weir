@@ -17,6 +17,19 @@ elif [ -f "$app/requirements.txt" ]; then
   python3 -m venv "$env"
   "$env/bin/pip" install -q -r "$app/requirements.txt"
   run() { (cd "$app" && "$env/bin/python" app.py "$database://$2@$1/$3" "$3"); }
+elif [ -f "$app/go.mod" ]; then
+  binary=$(mktemp)
+  (cd "$app" && go build -o "$binary" .)
+  run() { "$binary" "$database://$2@$1/$3" "$3"; }
+elif [ -f "$app/Gemfile" ]; then
+  (cd "$app" && bundle install --quiet)
+  run() { (cd "$app" && bundle exec ruby app.rb "$database://$2@$1/$3" "$3"); }
+elif [ -f "$app/composer.json" ]; then
+  composer install --quiet --no-interaction --working-dir "$app"
+  run() { php "$app/app.php" "$database://$2@$1/$3" "$3"; }
+elif ls "$app"/*.csproj > /dev/null 2>&1; then
+  dotnet build "$app" -v quiet --nologo
+  run() { dotnet run --no-build --project "$app" -- "$database://$2@$1/$3" "$3"; }
 else
   npm ci --prefix "$app" --no-audit --no-fund
   run() { npm start --silent --prefix "$app" -- "$database://$2@$1/$3" "$3"; }

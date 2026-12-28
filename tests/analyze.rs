@@ -219,3 +219,26 @@ fn distinct_stops_early_and_group_by_does_not() {
         ["limit-not-bounding"]
     );
 }
+
+#[test]
+fn exists_can_look_up_the_outer_table() {
+    // Checked on MySQL 8.4, MariaDB 11.4 and PostgreSQL 17.
+    let exists = "exists (select 1 from users u where u.id = o.user_id and u.email = 'a')";
+    assert!(
+        codes(&format!(
+            "select o.id from orders o where {exists} and o.amount = 1"
+        ))
+        .is_empty()
+    );
+    assert_eq!(
+        codes(&format!(
+            "select o.id from orders o where not {exists} and o.amount = 1"
+        )),
+        ["full-scan"]
+    );
+    let other = "exists (select 1 from users u where u.id = o.amount and u.email = 'a')";
+    assert_eq!(
+        codes(&format!("select o.id from orders o where {other}")),
+        ["full-scan"]
+    );
+}

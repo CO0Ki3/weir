@@ -78,6 +78,8 @@ def generate(rng):
             on.append(condition(rels[: i + 1]))
         source += f" {rng.choice(['join', 'left join'])} {table(i)} on {' and '.join(on)}"
     where = [condition(rels) for _ in range(rng.choice([0, 1, 1, 2]))]
+    if rng.random() < 0.15:
+        where.append(f"{rng.choice(['', '', 'not '])}exists (select 1 from t2 e where e.t1_id = {pick(rels, INT)} and e.id = {rng.randrange(6)})")
     if where:
         source += " where " + " and ".join(where)
     group = sorted({either(rels) for _ in range(rng.choice([0, 1, 1, 2]))})
@@ -165,7 +167,7 @@ def main():
             ask("outer", f"select count(*) from {q['source']}")
             ask("inner", f"select count(*) from {inner}")
         scans = [re.findall(r"`(\w+)`", d["message"]) for d in known if d["code"] == "full-scan"]
-        q["scans"] = scans
+        q["scans"] = [names for names in scans if "e" not in names]
         for setting in SETTINGS:
             ask("plan", f"explain (costs off) {q['sql']}", setting)
     out = psql(args.container, "\n".join(batch), database)

@@ -82,6 +82,8 @@ def generate(rng):
             continue
         source += f" {kinds[-1]} {table(i)} on {' and '.join(on)}"
     where = [condition(rels) for _ in range(rng.choice([0, 1, 1, 2]))]
+    if rng.random() < 0.1:
+        where.append(f"{rng.choice(['', '', 'not '])}exists (select 1 from t2 e where e.t1_id = {column(rels)} and e.id = {rng.randrange(6)})")
     if where:
         source += " where " + " and ".join(where)
     group = sorted({column(rels) for _ in range(rng.choice([0, 1, 1, 2]))})

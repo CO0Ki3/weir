@@ -53,6 +53,10 @@ jobs:
           - { app: typeorm, database: postgresql }
           - { app: sqlalchemy, database: postgresql }
           - { app: django, database: postgresql }
+          - { app: gorm, database: postgresql }
+          - { app: activerecord, database: postgresql }
+          - { app: eloquent, database: postgresql }
+          - { app: efcore, database: postgresql }
     steps:
       - uses: actions/checkout@v4
       - if: matrix.app == 'hibernate-liquibase'
@@ -69,6 +73,26 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
+      - if: matrix.app == 'gorm'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: examples/apps/gorm/go.mod
+          cache-dependency-path: examples/apps/gorm/go.sum
+      - if: matrix.app == 'activerecord'
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+          working-directory: examples/apps/activerecord
+      - if: matrix.app == 'eloquent'
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          extensions: pdo_pgsql
+      - if: matrix.app == 'efcore'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0"
       - run: scripts/example-app.sh ${{ matrix.app }} ${{ matrix.database }}
       - id: weir
         uses: ./

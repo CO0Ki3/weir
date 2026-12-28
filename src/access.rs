@@ -580,6 +580,24 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
         Expr::IsNull { arg } => add(arg, Kind::Many, &[]),
         Expr::InList { arg, list } => add(arg, Kind::Many, &list.iter().collect::<Vec<_>>()),
         Expr::InQuery { arg, .. } => add(arg, Kind::Many, &[]),
+        // Turned into a join, which can start inside: the rows found there say
+        // what to look up here. NOT EXISTS has to look at every row.
+        Expr::Exists { query } => {
+            let source = query.source();
+            let mut inside = vec![];
+            conditions_of(source, &source.relations(), &mut inside);
+            for (condition, _) in inside {
+                if let Expr::Compare {
+                    op: CompareOp::Eq,
+                    left,
+                    right,
+                } = condition
+                {
+                    add(left, Kind::Many, &[right]);
+                    add(right, Kind::Many, &[left]);
+                }
+            }
+        }
         Expr::Between { arg, low, high } => add(arg, Kind::Range, &[low, high]),
         Expr::Like { arg, pattern } if !pattern.starts_with_wildcard() => {
             // A number or date is converted to text first.

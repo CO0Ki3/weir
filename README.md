@@ -100,7 +100,7 @@ leave it out.
 
 `.github/workflows/ci.yml` runs the applications in `examples/apps` this way.
 They use Hibernate with Liquibase, Drizzle, Prisma, TypeORM, SQLAlchemy with
-Alembic, and Django.
+Alembic, Django, EF Core, Active Record, Eloquent, and GORM with goose.
 
 ## Mapping a database
 

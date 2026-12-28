@@ -1,0 +1,8 @@
+{
+    "name": "weir/eloquent-example",
+    "require": {
+        "illuminate/database": "^12.0",
+        "illuminate/events": "^12.0",
+        "illuminate/filesystem": "^12.0"
+    }
+}
