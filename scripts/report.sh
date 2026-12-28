@@ -3,9 +3,16 @@
 set -euo pipefail
 
 work=$(mktemp -d)
-"$WEIR" collect "$BEFORE_LOG" > "$work/before-queries.sql"
-"$WEIR" collect "$AFTER_LOG" > "$work/after-queries.sql"
-args=(--before "$BEFORE_SCHEMA" --after "$AFTER_SCHEMA"
+"$WEIR" collect --database "$DATABASE" "$BEFORE_LOG" > "$work/before-queries.sql"
+"$WEIR" collect --database "$DATABASE" "$AFTER_LOG" > "$work/after-queries.sql"
+for side in before after; do
+  # Nothing to compare would look like nothing got worse.
+  if ! [ -s "$work/$side-queries.sql" ]; then
+    echo "::error::no queries in the $side log, check that the server logs every statement"
+    exit 2
+  fi
+done
+args=(--database "$DATABASE" --before "$BEFORE_SCHEMA" --after "$AFTER_SCHEMA"
   --before-queries "$work/before-queries.sql" --after-queries "$work/after-queries.sql")
 if [ "$STRICT" = true ]; then args+=(--strict); fi
 

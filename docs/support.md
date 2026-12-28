@@ -20,7 +20,7 @@ Only verified combinations are listed as supported.
 | Order | Database | Schema from | Queries from | State |
 |---|---|---|---|---|
 | - | MySQL 8 | `mysqldump` | general log | Verified on 8.4 |
-| 1 | PostgreSQL | `pg_dump` | JSON log | In progress, #14 |
+| 1 | PostgreSQL 15 or later | `pg_dump` | JSON log | Verified on 17 |
 | 2 | MariaDB | `mysqldump` | general log | #17 |
 | 3 | SQL Server | undecided | Extended Events | #19 |
 | 4 | SQLite | `sqlite_schema` | undecided, it has no log | #18 |
@@ -35,7 +35,7 @@ SQL, such as MongoDB, are out of scope: the analysis depends on relational plans
 | Order | Stack | State |
 |---|---|---|
 | - | Hibernate with Liquibase, on MySQL | Verified |
-| 1 | Hibernate with Liquibase, on PostgreSQL | With #14 |
+| 1 | Hibernate with Liquibase, on PostgreSQL | Verified |
 | 2 | Drizzle, Prisma, TypeORM | #20 |
 | 3 | SQLAlchemy with Alembic, Django | #21 |
 | 4 | EF Core, Active Record, Eloquent, GORM | #22 |
@@ -74,12 +74,3 @@ Measured on MySQL 8.4 and PostgreSQL 17:
 
 An answer for one is often wrong for the other, so these rules are kept in one
 place per database, and each has to be confirmed on a real server.
-
-## Steps for PostgreSQL
-
-1. Move the MySQL rules out of the analysis, with no change in behavior.
-2. Read `pg_dump --schema-only`, including partial, covering, and GIN indexes.
-3. Lower PostgreSQL statements and add its rules.
-4. Collect queries from the JSON log.
-5. Run the fuzzer against PostgreSQL.
-6. Run the Hibernate and Liquibase example on PostgreSQL in CI.

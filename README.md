@@ -55,8 +55,10 @@ renders in comments.
 weir collect general.log > queries.sql
 ```
 
-Turn on the general log of the MySQL server that the tests use, and this extracts
-every distinct statement from it. That works for any language and ORM. It misses
+Turn on the log of the server that the tests use, and this extracts every distinct
+statement from it. For MySQL that is the general log. For PostgreSQL 15 or later it
+is the JSON log with `log_statement = all`, read with `--database postgresql`.
+This works for any language and ORM. It misses
 queries that no test runs, and it does not know which line of code sent a query.
 
 `examples/apps/hibernate-liquibase` is an application to try it with.
@@ -77,21 +79,27 @@ the pull request, then hand over the four files:
     docker exec db mysqldump --no-data "$side" > "$side.sql"
 ```
 
+For PostgreSQL, `scripts/example-app.sh` shows the same steps.
+
 ```yaml
 - uses: CO0Ki3/weir@master
   with:
+    database: mysql  # or postgresql
     before-schema: base.sql
     after-schema: branch.sql
     before-log: base.log
     after-log: branch.log
 ```
 
+An empty log fails the check, since nothing would look worse.
+
 The report goes to the job summary and to one comment that later pushes update.
 The comment needs `pull-requests: write` and is skipped for forks. It contains
-the SQL of your tests, including the values in it. Set `comment: "false"` to
+the SQL of your tests, including the values that the log shows in it. Set `comment: "false"` to
 leave it out.
 
-`.github/workflows/ci.yml` runs the Hibernate and Liquibase example this way.
+`.github/workflows/ci.yml` runs the Hibernate and Liquibase example this way on
+both databases.
 
 ## Mapping a database
 
@@ -160,8 +168,6 @@ enough matches.
   by `id, name` even when `id` is unique, for example.
 
 ## Not supported yet
-
-Collecting queries from PostgreSQL, and running the GitHub Action with it.
 
 Recursive common table expressions, window functions, views, and schemas given as
 migrations. Run the migrations against an empty MySQL and dump the result instead. Two databases that share a table name cannot be

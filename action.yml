@@ -1,17 +1,20 @@
 name: Weir
 description: Finds SQL queries that a pull request makes slower
 inputs:
+  database:
+    description: mysql or postgresql
+    default: mysql
   before-schema:
-    description: Schema of the base commit, from mysqldump --no-data
+    description: Schema of the base commit, from mysqldump --no-data or pg_dump --schema-only
     required: true
   after-schema:
     description: Schema of the pull request
     required: true
   before-log:
-    description: MySQL general log of the tests on the base commit
+    description: MySQL general log or PostgreSQL JSON log of the tests on the base commit
     required: true
   after-log:
-    description: MySQL general log of the tests on the pull request
+    description: The same log of the tests on the pull request
     required: true
   strict:
     description: Also fail if a new query has problems
@@ -29,6 +32,7 @@ runs:
       run: cargo build --release --quiet --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" --target-dir "$RUNNER_TEMP/weir"
     - shell: bash
       env:
+        DATABASE: ${{ inputs.database }}
         BEFORE_SCHEMA: ${{ inputs.before-schema }}
         AFTER_SCHEMA: ${{ inputs.after-schema }}
         BEFORE_LOG: ${{ inputs.before-log }}

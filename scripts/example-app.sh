@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Migrates and runs the example application on a throwaway server, once for
+# each side, and leaves the four files that the action takes.
+#
+# usage: scripts/example-app.sh mysql|postgresql
+set -euo pipefail
+
+app=examples/apps/hibernate-liquibase
+mvn -q -B -f "$app" compile
+
+run() { mvn -q -B -f "$app" exec:java "-Dexec.args=$1 $2 $3"; }
+wait_for() { for _ in $(seq 60); do "$@" > /dev/null 2>&1 && return; sleep 1; done; echo "server did not start" >&2; exit 1; }
+
+case "$1" in
+  mysql)
+    docker run -d --rm --name db -p 3306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=1 -e MYSQL_ROOT_HOST=% mysql:8.4
+    wait_for docker exec db mysql -h127.0.0.1 -e "select 1"
+    for side in base branch; do
+      docker exec db mysql -e "create database $side; set global general_log_file = '/var/lib/mysql/$side.log'; set global general_log = on"
+      run "jdbc:mysql://127.0.0.1:3306/$side" root "$side"
+      docker exec db mysql -e "set global general_log = off"
+      docker exec db cat "/var/lib/mysql/$side.log" > "$side.log"
+      docker exec db mysqldump --no-data "$side" > "$side.sql"
+    done
+    ;;
+  postgresql)
+    docker run -d --rm --name db -p 5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17 \
+      -c logging_collector=on -c log_destination=jsonlog -c log_directory=/tmp/log -c log_filename=all
+    wait_for docker exec db psql -U postgres -h 127.0.0.1 -c "select 1"
+    for side in base branch; do
+      docker exec db psql -U postgres -q -c "create database $side" -c "alter database $side set log_statement = 'all'"
+      run "jdbc:postgresql://127.0.0.1:5432/$side" postgres "$side"
+      # One log for all databases. Every entry names its own.
+      docker exec db cat /tmp/log/all.json | grep "\"dbname\":\"$side\"" > "$side.log"
+      docker exec db pg_dump -U postgres --schema-only "$side" > "$side.sql"
+    done
+    ;;
+  *) echo "usage: $0 mysql|postgresql" >&2; exit 2 ;;
+esac

@@ -11,7 +11,7 @@ import liquibase.database.jvm.JdbcConnection;
 import liquibase.resource.ClassLoaderResourceAccessor;
 import org.hibernate.cfg.Configuration;
 
-/** Stands in for the test suite of an application. Usage: App jdbc-url base|branch */
+/** Stands in for the test suite of an application. Usage: App jdbc-url user base|branch */
 public class App {
     @Entity(name = "User") @Table(name = "users")
     public static class User {
@@ -28,15 +28,15 @@ public class App {
     }
 
     public static void main(String[] args) throws Exception {
-        String url = args[0], side = args[1];
-        try (var connection = DriverManager.getConnection(url, "root", "")) {
+        String url = args[0], login = args[1], side = args[2];
+        try (var connection = DriverManager.getConnection(url, login, "")) {
             var database = DatabaseFactory.getInstance()
                     .findCorrectDatabaseImplementation(new JdbcConnection(connection));
             new Liquibase("changelog.yaml", new ClassLoaderResourceAccessor(), database).update(new Contexts(side));
         }
         var config = new Configuration().addAnnotatedClass(User.class).addAnnotatedClass(Order.class)
                 .setProperty("hibernate.connection.url", url)
-                .setProperty("hibernate.connection.username", "root")
+                .setProperty("hibernate.connection.username", login)
                 .setProperty("hibernate.connection.password", "");
         try (var factory = config.buildSessionFactory()) {
             factory.inTransaction(s -> {
