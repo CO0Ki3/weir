@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Checks the analyzer's claims against a real MySQL server using random queries.
+
+A claim that would change a query's result if acted on counts as wrong and fails
+the run. Disagreements about whether a LIMIT stops early are only counted, since
+the plans tried here are a sample.
+
+usage: scripts/fuzz.py [--container NAME] [--count N] [--seed N]
+
+Needs a running MySQL 8 container that accepts root without a password:
+  docker run -d --rm --name weir-mysql -e MYSQL_ALLOW_EMPTY_PASSWORD=1 mysql:8.4
+
+The database `weir_fuzz_SEED` in that container is dropped and recreated, so runs
+with different seeds can share a server.
+"""
+import argparse, collections, json, pathlib, random, re, subprocess, sys, tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCHEMA = """
+create table t1 (id int not null, a int not null, b int, s varchar(5), primary key (id), unique key ub (b), key ka (a));
+create table t2 (id int not null, t1_id int not null, a int, s varchar(5) not null, primary key (id), unique key uta (t1_id, a), key ks (s));
+create table t3 (x int not null, y int not null, v int, primary key (x, y), key kv (v, y desc));
+"""
+COLUMNS = {"t1": ["id", "a", "b", "s"], "t2": ["id", "t1_id", "a", "s"], "t3": ["x", "y", "v"]}
+INDEXES = {"t1": ["PRIMARY", "ub", "ka"], "t2": ["PRIMARY", "uta", "ks"], "t3": ["PRIMARY", "kv"]}
+
+
+def rows(rng):
+    maybe = lambda v: "null" if rng.random() < 0.3 else v
+    text = lambda: rng.choice(["'a'", "'A'", "'b'", "'1'", "'01'"])
+    out = [f"insert into t1 values ({i},{rng.randrange(6)},{maybe(i)},{maybe(text())});" for i in range(40)]
+    out += [f"insert ignore into t2 values ({i},{rng.randrange(20)},{maybe(rng.randrange(6))},{text()});" for i in range(80)]
+    out += [f"insert into t3 values ({x},{y},{maybe(rng.randrange(6))});" for x in range(12) for y in range(6)]
+    return "\n".join(out + ["analyze table t1, t2, t3;"])
+
+
+def generate(rng):
+    rels = [(rng.choice(list(COLUMNS)), f"r{i}") for i in range(rng.choice([1, 2, 2, 3]))]
+    column = lambda pool: (lambda r: f"{r[1]}.{rng.choice(COLUMNS[r[0]])}")(rng.choice(pool))
+
+    def condition(pool):
+        c, kind = column(pool), rng.random()
+        if kind < 0.45:
+            return f"{c} = {rng.randrange(6)}"
+        if kind < 0.55:
+            return f"{c} = 'a'"
+        if kind < 0.7:
+            return f"{c} is not null"
+        if kind < 0.8:
+            return f"{c} is null"
+        if kind < 0.9:
+            return f"({c} = {rng.randrange(6)} or {column(pool)} > 2)"
+        return f"{c} in (1, 2, 3)"
+
+    source, kinds = f"{rels[0][0]} r0", []
+    for i in range(1, len(rels)):
+        on = [f"{column(rels[i:i+1])} = {column(rels[:i])}" for _ in range(rng.choice([1, 1, 2]))]
+        if rng.random() < 0.3:
+            on.append(condition(rels[: i + 1]))
+        if rng.random() < 0.15:
+            on.append(f"{column(rels[i:i+1])} = (select max(q.id) from t2 q where q.t1_id = {column(rels[:i])})")
+        kinds.append(rng.choice(["join", "left join"]))
+        source += f" {kinds[-1]} {rels[i][0]} r{i} on {' and '.join(on)}"
+    where = [condition(rels) for _ in range(rng.choice([0, 1, 1, 2]))]
+    if where:
+        source += " where " + " and ".join(where)
+    group = sorted({column(rels) for _ in range(rng.choice([0, 1, 1, 2]))})
+    order = [f"{column(rels)}{rng.choice(['', ' desc'])}" for _ in range(rng.choice([0, 1, 1, 2]))]
+    extra = column(rels)
+    head = ", ".join(group + [extra, "count(*)"]) if group else extra
+    tail = (f" group by {', '.join(group)}" if group else "") + (f" order by {', '.join(order)}" if order else "")
+    return dict(source=source, group=group, extra=extra, order=order, rels=rels,
+                sql=f"select {head} from {source}{tail} limit 3", head=head, tail=tail)
+
+
+def mysql(container, sql, database=""):
+    command = ["docker", "exec", "-i", container, "mysql", "-N", "--raw", "--force"]
+    done = subprocess.run(command + ([database] if database else []), input=sql, text=True, capture_output=True)
+    return done.stdout, done.stderr
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--container", default="weir-mysql")
+    parser.add_argument("--count", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--show-missed", action="store_true")
+    args = parser.parse_args()
+    rng = random.Random(args.seed)
+    database = f"weir_fuzz_{args.seed}"
+    queries = [generate(rng) for _ in range(args.count)]
+
+    subprocess.run(["cargo", "build", "--quiet"], cwd=ROOT, check=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        (tmp / "schema.sql").write_text(SCHEMA)
+        (tmp / "queries.sql").write_text(";\n".join(q["sql"] for q in queries))
+        report = json.loads(subprocess.run(
+            [ROOT / "target/debug/weir", "--schema", tmp / "schema.sql", "--json", tmp / "queries.sql"],
+            check=True, capture_output=True, text=True).stdout)
+    assert len(report) == len(queries)
+
+    out, err = mysql(args.container, f"drop database if exists {database}; create database {database};")
+    out, err = mysql(args.container, SCHEMA + rows(rng), database)
+    if "ERROR" in err:
+        sys.exit(err)
+
+    batch = ["set sql_mode = '';"]
+    for i, (q, r) in enumerate(zip(queries, report)):
+        q["codes"] = {d["code"] for d in r["diagnostics"] if d["severity"] != "unknown"}
+        q["unknown"] = [d["message"] for d in r["diagnostics"] if d["severity"] == "unknown"]
+        ask = lambda tag, sql: batch.append(f"select '#{i} {tag}'; {sql};")
+        if q["group"]:
+            keys = ", ".join(q["group"])
+            ask("size", f"select coalesce(max(n), 0) from (select count(*) n from {q['source']} group by {keys}) z")
+            ask("values", f"select coalesce(max(n), 0) from (select count(distinct {q['extra']}) + max({q['extra']} is null) n from {q['source']} group by {keys}) z")
+            ask("groups", f"select count(*) from (select 1 from {q['source']} group by {keys}) z")
+        inner = q["source"]
+        for d in r["diagnostics"]:
+            if d["code"] == "outer-join-nullified":
+                name = re.search(r"`(\w+)`", d["message"]).group(1)
+                inner = re.sub(rf"left join (\w+ {name} )", r"join \1", inner)
+        if inner != q["source"]:
+            ask("outer", f"select count(*) from {q['source']}")
+            ask("inner", f"select count(*) from {inner}")
+        for table, name in q["rels"]:
+            for index in INDEXES[table]:
+                ask("plan", f"explain format=tree select /*+ JOIN_PREFIX({name}) INDEX({name} {index}) */ {q['head']} from {q['source']}{q['tail']} limit 3")
+    out, err = mysql(args.container, "\n".join(batch), database)
+
+    answers = [collections.defaultdict(list) for _ in queries]
+    for part in re.split(r"^#", out, flags=re.M)[1:]:
+        head, _, body = part.partition("\n")
+        number, tag = head.split(" ")
+        answers[int(number)][tag].append(body.strip())
+
+    wrong, missed, claims = [], collections.Counter(), collections.Counter()
+    for q, a in zip(queries, answers):
+        codes = q["codes"]
+        if q["unknown"]:
+            wrong.append(("not understood: " + "; ".join(q["unknown"]), q))
+        if not a["plan"] or not all(a["plan"]):
+            wrong.append(("MySQL rejected the query", q))
+            continue
+        if q["group"]:
+            single = int(a["size"][0]) <= 1
+            if "redundant-aggregate" in codes:
+                claims["redundant-aggregate"] += 1
+                if not single:
+                    wrong.append(("redundant-aggregate, but a group has several rows", q))
+            elif "arbitrary-value" not in codes:
+                claims["value is determined"] += 1
+                if int(a["values"][0]) > 1:
+                    wrong.append(("no arbitrary-value, but a group has several values", q))
+        if a["outer"]:
+            claims["outer-join-nullified"] += 1
+            if a["outer"] != a["inner"]:
+                wrong.append(("outer-join-nullified, but the row counts differ", q))
+        streams = any(not re.search(r"Sort|temporary", plan, re.I) for plan in a["plan"])
+        # An empty or one-row input needs no sort whatever the indexes are.
+        trivial = any(re.search(r"Zero rows|Rows fetched before execution", plan) for plan in a["plan"])
+        if q["group"] and int(a["groups"][0]) <= 1:
+            continue  # One group needs no sort, yet still reads every row.
+        if "limit-not-bounding" in codes:
+            claims["limit-not-bounding"] += 1
+            if streams and not trivial:
+                missed["warned, but MySQL found a streaming plan"] += 1
+                if args.show_missed:
+                    print("STRICT", q["sql"])
+        elif not streams:
+            missed["no warning, but every tried plan sorts"] += 1
+            if args.show_missed:
+                print("MISSED", q["sql"])
+        else:
+            claims["limit can stop early"] += 1
+
+    for reason, q in wrong[:15]:
+        print(f"WRONG {reason}\n  {q['sql']}")
+    print(f"{len(queries)} queries, {len(wrong)} wrong")
+    print("claims checked:", dict(claims))
+    print("not errors, but worth a look:", dict(missed))
+    sys.exit(bool(wrong))
+
+
+if __name__ == "__main__":
+    main()

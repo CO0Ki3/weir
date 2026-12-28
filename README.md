@@ -1,0 +1,66 @@
+# weir
+
+Finds slow SQL queries before they are deployed.
+
+A weir is a low dam that measures how much water flows over it. This one reads
+the queries an application sends to its database.
+
+The long-term goal is a pull request check: plan the queries of `main` and of
+the branch, compare them, and report queries that got more expensive, including the
+ones broken by a dropped index that no query change mentions.
+
+Today it reads a MySQL schema and `SELECT` statements, prints the logical plan, and
+reports problems that follow from the shape of the query. It uses no row counts.
+
+```
+cargo run -- --schema examples/recruit/schema.sql examples/recruit/query.sql
+```
+
+```
+warning[limit-not-bounding]: LIMIT 30 does not bound the rows read
+  - all matching rows are grouped by `s.review_sector_id` and then sorted by `a.application_id` before the first row is returned
+  - GROUP BY is redundant; without it, reading `a` first through PRIMARY gives this order and can stop early (check EXPLAIN: the optimizer may need a join-order hint)
+```
+
+`--json` prints the plan and the diagnostics as JSON.
+
+## Diagnostics
+
+| Code | Meaning |
+|---|---|
+| `limit-not-bounding` | Grouping or sorting has to finish before `LIMIT` applies |
+| `redundant-aggregate` | `GROUP BY` or `DISTINCT` where every group has one row |
+| `arbitrary-value` | A selected column that `GROUP BY` does not determine |
+| `outer-join-nullified` | `LEFT JOIN` whose unmatched rows are filtered out later |
+| `or-across-columns` | `OR` that no single index range can serve |
+| `correlated-subquery` | Scalar subquery that runs once per outer row |
+| `unindexable-pattern` | `REGEXP`, or `LIKE` with a leading wildcard |
+| `wrapped-column` | Indexed column hidden inside a function |
+| `not-understood` | Input the tool could not represent |
+| `not-modelled` | Locks and hints, which were read but not analyzed |
+
+No warning means that nothing on this list was found. It does not mean the query
+is fast: a selective-looking plan can still read many rows before it finds
+enough matches.
+
+## Design
+
+- The plan is logical. It records what a query computes; indexes and MySQL's
+  planning rules live in the analyzer.
+- Anything that cannot be lowered becomes an `unknown` node and is reported.
+- Facts about keys are conservative, because a wrong one would tell someone to
+  delete a `GROUP BY` they need.
+- Ordering rules follow what MySQL does rather than what is possible. It sorts
+  by `id, name` even when `id` is unique, for example.
+
+## Not supported yet
+
+Writes, `UNION`, common table expressions, derived tables, window functions,
+and schemas given as migrations. Invisible indexes and partitioned tables stop
+the schema from loading, with an error that names the line. Two databases that share a table name cannot
+be loaded together.
+
+## Tests
+
+`cargo test` needs nothing else. `scripts/fuzz.py` compares the analyzer's
+claims with a real MySQL server on random queries; see its header for setup.

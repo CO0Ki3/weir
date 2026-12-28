@@ -1,0 +1,199 @@
+use weir::analyze::{Diagnostic, Severity, analyze};
+use weir::catalog::Catalog;
+use weir::{mysql, print};
+
+const RECRUIT: &str = include_str!("../examples/recruit/schema.sql");
+const QUERY: &str = include_str!("../examples/recruit/query.sql");
+
+const SHOP: &str = "
+CREATE TABLE users (
+  id bigint NOT NULL PRIMARY KEY,
+  email varchar(100) NOT NULL,
+  nickname varchar(50) DEFAULT NULL,
+  bio text,
+  UNIQUE KEY uk_email (email),
+  UNIQUE KEY uk_nickname (nickname),
+  FULLTEXT KEY ft_bio (bio)
+);
+CREATE TABLE orders (
+  id bigint NOT NULL PRIMARY KEY,
+  user_id bigint NOT NULL,
+  code varchar(20) NOT NULL,
+  amount int NOT NULL,
+  created_at datetime NOT NULL,
+  KEY idx_user_created (user_id, created_at),
+  UNIQUE KEY uk_code (code(8))
+);";
+
+fn run(schema: &str, sql: &str) -> Vec<Diagnostic> {
+    let catalog = Catalog::parse(schema).unwrap();
+    let statements = mysql::lower_script(sql, "test.sql", &catalog).unwrap();
+    assert_eq!(statements.len(), 1);
+    analyze(&statements[0], &catalog)
+}
+
+fn codes(sql: &str) -> Vec<&'static str> {
+    run(SHOP, sql).iter().map(|d| d.code).collect()
+}
+
+fn find<'a>(diagnostics: &'a [Diagnostic], code: &str) -> &'a Diagnostic {
+    diagnostics
+        .iter()
+        .find(|d| d.code == code)
+        .unwrap_or_else(|| panic!("no {code}"))
+}
+
+#[test]
+fn applicant_list() {
+    let found = run(RECRUIT, QUERY);
+    let codes: Vec<_> = found.iter().map(|d| d.code).collect();
+    assert_eq!(
+        codes,
+        [
+            "limit-not-bounding",
+            "redundant-aggregate",
+            "outer-join-nullified",
+            "or-across-columns",
+            "correlated-subquery",
+        ]
+    );
+    let limit = find(&found, "limit-not-bounding");
+    assert!(
+        limit.notes[1].contains("reading `a` first through PRIMARY"),
+        "{limit}"
+    );
+}
+
+#[test]
+fn applicant_list_with_tiebreaker_still_sorts() {
+    // Checked on MySQL 8.4: a second key from another table brings the sort back.
+    let sql = QUERY.replace(
+        "a.application_id desc",
+        "a.application_id desc, s.review_sector_id",
+    );
+    let found = run(RECRUIT, &sql);
+    let limit = find(&found, "limit-not-bounding");
+    assert!(
+        limit.notes[1].contains("removing it is not enough"),
+        "{limit}"
+    );
+}
+
+#[test]
+fn database_qualifier_is_accepted() {
+    assert!(codes("select u.email from shop.users u where u.id = 1").is_empty());
+}
+
+#[test]
+fn dropping_an_index_unbounds_the_limit() {
+    let sql = "select id from orders where user_id = 1 order by created_at desc limit 20";
+    assert!(codes(sql).is_empty());
+    let schema = SHOP.replace("KEY idx_user_created (user_id, created_at),", "");
+    assert_eq!(run(&schema, sql)[0].code, "limit-not-bounding");
+}
+
+#[test]
+fn mixed_directions_need_a_matching_index() {
+    let sql = "select id from orders order by user_id, created_at desc limit 5";
+    assert_eq!(codes(sql), ["limit-not-bounding"]);
+    let schema = SHOP.replace("(user_id, created_at)", "(user_id, created_at DESC)");
+    assert!(run(&schema, sql).is_empty());
+}
+
+#[test]
+fn group_by_unique_key_is_redundant() {
+    let sql = "select u.id, max(u.email) from users u group by u.id";
+    assert_eq!(codes(sql), ["redundant-aggregate"]);
+    let sql =
+        "select o.id, max(u.email) from orders o join users u on u.id = o.user_id group by o.id";
+    assert_eq!(codes(sql), ["redundant-aggregate"]);
+}
+
+#[test]
+fn group_by_is_kept_when_a_join_can_multiply_rows() {
+    let sql =
+        "select u.id, max(o.amount) from users u join orders o on o.user_id = u.id group by u.id";
+    assert!(codes(sql).is_empty());
+}
+
+#[test]
+fn nullable_unique_key_is_not_a_key() {
+    let sql = "select nickname, count(*) from users group by nickname";
+    assert!(codes(sql).is_empty());
+    let sql = "select nickname, count(*) from users where nickname is not null group by nickname";
+    assert_eq!(codes(sql), ["redundant-aggregate"]);
+}
+
+#[test]
+fn prefix_unique_index_orders_nothing() {
+    let sql = "select id from orders order by code limit 5";
+    assert_eq!(codes(sql), ["limit-not-bounding"]);
+}
+
+#[test]
+fn ungrouped_column_is_arbitrary() {
+    let sql = "select user_id, amount, count(*) from orders group by user_id";
+    assert_eq!(codes(sql), ["arbitrary-value"]);
+}
+
+#[test]
+fn left_join_survives_an_is_null_test() {
+    let sql = "select u.id from users u left join orders o on o.user_id = u.id where o.id is null";
+    assert!(codes(sql).is_empty());
+}
+
+#[test]
+fn patterns_that_no_index_can_narrow() {
+    assert_eq!(
+        codes("select id from users where email like '%kim'"),
+        ["unindexable-pattern"]
+    );
+    assert!(codes("select id from users where email like 'kim%'").is_empty());
+    let found = run(SHOP, "select id from users where bio regexp 'a+b'");
+    let pattern = find(&found, "unindexable-pattern");
+    assert!(
+        pattern.notes.iter().any(|n| n.contains("FULLTEXT")),
+        "{pattern}"
+    );
+    let sql = "select id from orders where date(created_at) = '2026-01-01'";
+    assert_eq!(codes(sql), ["wrapped-column"]);
+}
+
+#[test]
+fn or_on_one_column_is_fine() {
+    assert!(codes("select id from orders where user_id = 1 or user_id = 2").is_empty());
+}
+
+#[test]
+fn unsupported_input_is_reported() {
+    for sql in [
+        "update users set bio = '' where id = 1",
+        "select id from users union select id from orders",
+        "with x as (select 1) select * from x",
+        "select missing from users",
+        "select id from nowhere",
+        "select from where",
+    ] {
+        let found = run(SHOP, sql);
+        assert!(
+            found.iter().any(|d| d.severity == Severity::Unknown),
+            "{sql}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn a_broken_statement_does_not_hide_the_next_one() {
+    let catalog = Catalog::parse(SHOP).unwrap();
+    let sql = "selec 1;\n\nselect id from users;";
+    let statements = mysql::lower_script(sql, "test.sql", &catalog).unwrap();
+    assert_eq!(statements.len(), 2);
+    assert_eq!(statements[1].loc.line, 3);
+    assert!(print::statement(&statements[1]).contains("scan @users"));
+}
+
+#[test]
+fn schema_changes_are_refused_rather_than_ignored() {
+    let error = Catalog::parse("create table a (id int);\nalter table a add b int;").unwrap_err();
+    assert!(error.contains("line 2"), "{error}");
+}

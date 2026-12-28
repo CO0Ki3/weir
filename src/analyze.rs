@@ -1,0 +1,676 @@
+//! Diagnostics over the logical plan and the schema. No row counts are involved:
+//! everything reported here follows from the shape of the query.
+
+use crate::catalog::Catalog;
+use crate::facts::{Columns, Context, Facts, simplify_joins};
+use crate::plan::*;
+use crate::print;
+use serde::Serialize;
+use std::collections::BTreeSet;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Warning,
+    Info,
+    /// The analysis could not decide. Not the same as "fine".
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub code: &'static str,
+    pub message: String,
+    pub notes: Vec<String>,
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let severity = match self.severity {
+            Severity::Warning => "warning",
+            Severity::Info => "info",
+            Severity::Unknown => "unknown",
+        };
+        writeln!(f, "{severity}[{}]: {}", self.code, self.message)?;
+        for note in &self.notes {
+            writeln!(f, "  - {note}")?;
+        }
+        Ok(())
+    }
+}
+
+pub fn analyze(statement: &Statement, catalog: &Catalog) -> Vec<Diagnostic> {
+    let cx = Context {
+        catalog,
+        relations: &statement.relations,
+    };
+    let mut out = Reporter { cx, found: vec![] };
+    out.query(&statement.root);
+    for text in &statement.ignored {
+        let message = format!("`{text}` was read but has no effect on this analysis");
+        out.add(Severity::Info, "not-modelled", message, vec![]);
+    }
+    out.found
+}
+
+struct Reporter<'a> {
+    cx: Context<'a>,
+    found: Vec<Diagnostic>,
+}
+
+/// Whether rows can arrive in the needed order without sorting them all first.
+enum Order {
+    Index {
+        rel: RelId,
+        index: String,
+    },
+    /// Nothing to order by.
+    Free,
+    Blocked(String),
+    Undecided(String),
+}
+
+impl Reporter<'_> {
+    fn add(&mut self, severity: Severity, code: &'static str, message: String, notes: Vec<String>) {
+        let repeated = self
+            .found
+            .iter()
+            .any(|d| d.code == code && d.message == message);
+        if !repeated {
+            self.found.push(Diagnostic {
+                severity,
+                code,
+                message,
+                notes,
+            });
+        }
+    }
+
+    fn show(&self, expr: &Expr) -> String {
+        print::expr(expr, self.cx.relations)
+    }
+
+    fn name(&self, rel: RelId) -> &str {
+        &self.cx.relations[rel.0].name
+    }
+
+    fn query(&mut self, root: &Op) {
+        let (op, nullified) = simplify_joins(root, &self.cx);
+        self.limit(&op);
+        self.aggregate(&op);
+        for n in nullified {
+            let message = format!(
+                "LEFT JOIN on `{}` behaves as an INNER JOIN",
+                self.name(n.rel)
+            );
+            let notes = vec![
+                format!("`{}` is never true for a row without a match", n.predicate),
+                "if unmatched rows should be kept, move that condition into ON".into(),
+            ];
+            self.add(Severity::Warning, "outer-join-nullified", message, notes);
+        }
+        op.walk(&mut |op| {
+            if let Op::Unknown { reason, .. } = op {
+                self.add(Severity::Unknown, "not-understood", reason.clone(), vec![]);
+            }
+            if let Op::Scan { rel } = op
+                && self.cx.table(*rel).is_none()
+            {
+                let table = self.cx.relations[rel.0].table.as_deref().unwrap_or("?");
+                let message = format!("table `{table}` is not in the schema");
+                self.add(Severity::Unknown, "not-understood", message, vec![]);
+            }
+            let filters = matches!(op, Op::Filter { .. } | Op::Join { .. });
+            for expr in op.exprs() {
+                expr.walk(&mut |e| self.expr(e, filters));
+            }
+        });
+    }
+
+    fn expr(&mut self, expr: &Expr, filters: bool) {
+        match expr {
+            Expr::Unknown { reason, sql } => {
+                let message = format!("{reason}: `{sql}`");
+                self.add(Severity::Unknown, "not-understood", message, vec![]);
+            }
+            Expr::Scalar { query } => self.correlated(query),
+            Expr::Or { args } if filters => self.or(expr, args),
+            Expr::Like { arg, pattern } if filters && arg.as_column().is_some() => {
+                if let Expr::Literal { value, .. } = &**pattern
+                    && value
+                        .trim_start_matches(['\'', '"'])
+                        .starts_with(['%', '_'])
+                {
+                    self.pattern(expr, arg, "a pattern that starts with a wildcard");
+                }
+            }
+            Expr::Regexp { arg, .. } if filters && arg.as_column().is_some() => {
+                self.pattern(expr, arg, "a regular expression");
+            }
+            Expr::Compare { left, right, .. } if filters => {
+                for (side, other) in [(left, right), (right, left)] {
+                    let wrapped = matches!(&**side, Expr::Call { .. });
+                    if wrapped && !side.columns().is_empty() && other.columns().is_empty() {
+                        let message = format!("`{}` cannot use a plain index", self.show(expr));
+                        let notes = vec![
+                            "the column is wrapped in an expression; compare the bare column \
+                             with a computed range instead"
+                                .into(),
+                        ];
+                        self.add(Severity::Warning, "wrapped-column", message, notes);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(query) = expr.subquery() {
+            self.query(query);
+        }
+    }
+
+    fn pattern(&mut self, expr: &Expr, arg: &Expr, what: &str) {
+        let mut notes = vec![format!(
+            "{what} cannot narrow a B-tree range, so it is evaluated on every row the other \
+             conditions leave"
+        )];
+        if matches!(expr, Expr::Regexp { .. }) {
+            notes.push("each evaluation is also far costlier than a comparison".into());
+        }
+        if let Some(c) = arg.as_column()
+            && let Some(table) = self.cx.table(c.rel)
+            && table.fulltext.iter().any(|f| *f == [c.name.clone()])
+        {
+            notes.push(format!(
+                "`{}` has a FULLTEXT index; consider MATCH ... AGAINST",
+                c.name
+            ));
+        }
+        let message = format!("`{}` cannot use a plain index", self.show(expr));
+        self.add(Severity::Warning, "unindexable-pattern", message, notes);
+    }
+
+    fn or(&mut self, expr: &Expr, args: &[Expr]) {
+        let branches: Vec<Columns> = args.iter().map(indexable_columns).collect();
+        let shared = branches
+            .iter()
+            .cloned()
+            .reduce(|a, b| &a & &b)
+            .unwrap_or_default();
+        if !shared.is_empty() {
+            return;
+        }
+        let leads = |c: &ColumnRef| {
+            let indexes = self.cx.table(c.rel).into_iter().flat_map(|t| &t.indexes);
+            indexes
+                .filter_map(|i| i.parts.first())
+                .any(|p| p.column == c.name)
+        };
+        let rels: BTreeSet<RelId> = expr.columns().iter().map(|c| c.rel).collect();
+        let mergeable = rels.len() == 1 && branches.iter().all(|b| b.iter().any(leads));
+        let note = if mergeable {
+            "each branch has its own index, so index_merge is the best available plan"
+        } else {
+            "not every branch has an index, so this only filters rows after they are read"
+        };
+        let columns: Vec<String> = branches
+            .iter()
+            .map(|b| {
+                let names: Vec<_> = b
+                    .iter()
+                    .map(|c| print::column(c, self.cx.relations))
+                    .collect();
+                if names.is_empty() {
+                    "(none)".into()
+                } else {
+                    names.join(", ")
+                }
+            })
+            .collect();
+        let message = format!("OR over different columns: {}", columns.join(" | "));
+        self.add(
+            Severity::Warning,
+            "or-across-columns",
+            message,
+            vec![note.into()],
+        );
+    }
+
+    fn correlated(&mut self, query: &Op) {
+        let outer = query.outer_columns();
+        if outer.is_empty() {
+            return;
+        }
+        let (query, _) = simplify_joins(query, &self.cx);
+        let mut source = &query;
+        while let Op::Project { input, .. }
+        | Op::Limit { input, .. }
+        | Op::Sort { input, .. }
+        | Op::Aggregate { input, .. } = source
+        {
+            source = input;
+        }
+        let facts = Facts::of(source, &self.cx);
+        let fixed = facts.closure(&outer);
+        let index = source.relations().into_iter().find_map(|rel| {
+            let index = self.cx.table(rel)?.indexes.iter().find(|i| {
+                let first = i.parts.first().map(|p| ColumnRef {
+                    rel,
+                    name: p.column.clone(),
+                });
+                first.is_some_and(|c| fixed.contains(&c))
+            })?;
+            Some((rel, index.name.clone()))
+        });
+        let names: Vec<_> = outer
+            .iter()
+            .map(|c| print::column(c, self.cx.relations))
+            .collect();
+        let message = format!("subquery runs again for each `{}`", names.join("`, `"));
+        let (severity, note) = match index {
+            Some((rel, index)) => (
+                Severity::Info,
+                format!("each run can look up `{}` by {index}", self.name(rel)),
+            ),
+            None => (
+                Severity::Warning,
+                "no index starts with the correlated column".into(),
+            ),
+        };
+        self.add(severity, "correlated-subquery", message, vec![note]);
+    }
+
+    fn aggregate(&mut self, op: &Op) {
+        let mut found = None;
+        op.walk(&mut |op| {
+            if let Op::Aggregate {
+                input,
+                keys,
+                distinct,
+                ..
+            } = op
+            {
+                found = Some((input, keys, *distinct));
+            }
+        });
+        // `walk` goes top down, so this is the innermost one, whose input is plain rows.
+        let Some((input, keys, distinct)) = found else {
+            return;
+        };
+        let facts = Facts::of(input, &self.cx);
+        let columns: Columns = keys.iter().filter_map(|k| k.as_column().cloned()).collect();
+        let clause = if distinct { "DISTINCT" } else { "GROUP BY" };
+
+        if !keys.is_empty() && facts.is_unique(&columns, input, &self.cx) {
+            let message = format!("{clause} does nothing: every group has exactly one row");
+            let mut notes = vec!["proved from the unique keys and the join conditions".into()];
+            if !distinct {
+                notes.push("without it, max(x), min(x) and sum(x) are just x".into());
+            }
+            self.add(Severity::Warning, "redundant-aggregate", message, notes);
+            return;
+        }
+        if distinct {
+            return;
+        }
+        let fixed = facts.closure(&columns);
+        let mut loose = BTreeSet::new();
+        op.walk(&mut |op| {
+            if let Op::Project { .. } | Op::Sort { .. } = op {
+                for expr in op.exprs() {
+                    ungrouped(expr, keys, &fixed, &self.cx, &mut loose);
+                }
+            }
+        });
+        for c in loose {
+            let message = format!(
+                "`{}` is not determined by {clause}, so its value is arbitrary",
+                print::column(&c, self.cx.relations)
+            );
+            let notes = vec!["ONLY_FULL_GROUP_BY rejects this query".into()];
+            self.add(Severity::Warning, "arbitrary-value", message, notes);
+        }
+    }
+
+    fn limit(&mut self, op: &Op) {
+        let mut op = op;
+        if let Op::Project { input, .. } = op {
+            op = input;
+        }
+        let Op::Limit { input, count, .. } = op else {
+            return;
+        };
+        let (sort, below): (&[SortKey], &Op) = match &**input {
+            Op::Sort { input, keys } => (keys, input),
+            other => (&[], other),
+        };
+        let mut source = below;
+        let mut aggregates = vec![];
+        loop {
+            match source {
+                Op::Aggregate {
+                    input,
+                    keys,
+                    distinct,
+                    ..
+                } => {
+                    aggregates.push((keys, *distinct));
+                    source = input;
+                }
+                // HAVING, or a WHERE below everything else.
+                Op::Filter { input, .. } if has_aggregate(input) => source = input,
+                _ => break,
+            }
+        }
+        let facts = Facts::of(source, &self.cx);
+        let limit = format!("LIMIT {}", self.show(count));
+
+        let order = match aggregates.as_slice() {
+            [] => self.order(source, &facts, sort, None),
+            [(keys, _)] if keys.is_empty() => {
+                Order::Blocked("an aggregate without GROUP BY reads every matching row".into())
+            }
+            [(keys, _)] if is_single_group(keys, &facts) => {
+                Order::Blocked("there is only one group, and it takes every matching row".into())
+            }
+            [(keys, _)] => self.order(source, &facts, sort, Some(keys)),
+            _ => Order::Blocked("GROUP BY and DISTINCT both have to finish first".into()),
+        };
+        let reason = match order {
+            Order::Free | Order::Index { .. } => return,
+            Order::Undecided(reason) => {
+                let message = format!("cannot tell whether {limit} bounds the rows read");
+                self.add(
+                    Severity::Unknown,
+                    "limit-not-bounding",
+                    message,
+                    vec![reason],
+                );
+                return;
+            }
+            Order::Blocked(reason) => reason,
+        };
+        let mut notes = vec![reason];
+        if let [(keys, distinct)] = aggregates.as_slice() {
+            let columns: Columns = keys.iter().filter_map(|k| k.as_column().cloned()).collect();
+            if !keys.is_empty() && facts.is_unique(&columns, source, &self.cx) {
+                let clause = if *distinct { "DISTINCT" } else { "GROUP BY" };
+                let sort: Vec<SortKey> = sort.iter().map(ungroup).collect();
+                notes.push(match self.order(source, &facts, &sort, None) {
+                    Order::Index { rel, index } => format!(
+                        "{clause} is redundant; without it, reading `{}` first through {index} \
+                         gives this order and can stop early (check EXPLAIN: the optimizer may \
+                         need a join-order hint)",
+                        self.name(rel)
+                    ),
+                    Order::Free => format!("{clause} is redundant; without it, rows can stream"),
+                    Order::Blocked(why) | Order::Undecided(why) => {
+                        format!("{clause} is redundant, but removing it is not enough: {why}")
+                    }
+                });
+            }
+        }
+        let message = format!("{limit} does not bound the rows read");
+        self.add(Severity::Warning, "limit-not-bounding", message, notes);
+    }
+
+    /// Looks for one index that yields `sort`, followed by `group` in any order.
+    /// MySQL has no incremental sort, so an index covering only the first few
+    /// keys does not help, and neither do keys spread over several tables. It
+    /// does skip a key from another table that the earlier keys pin down, but
+    /// not one from the same table: `id, name` is sorted even if `id` is unique.
+    fn order(
+        &self,
+        source: &Op,
+        facts: &Facts,
+        sort: &[SortKey],
+        group: Option<&Vec<Expr>>,
+    ) -> Order {
+        let constants = facts.closure(&Columns::new());
+        let settled = |c: &ColumnRef, earlier: &Columns| {
+            constants.contains(c)
+                || earlier.contains(c)
+                || (earlier.iter().all(|e| e.rel != c.rel) && facts.closure(earlier).contains(c))
+        };
+        let mut sorted = Columns::new();
+        let mut needed: Vec<(ColumnRef, bool)> = vec![];
+        for key in sort {
+            if key.expr.has_unknown() {
+                return Order::Undecided(format!("`{}` is not understood", self.show(&key.expr)));
+            }
+            let Some(c) = key.expr.as_column() else {
+                if key.expr.columns().is_empty() && !has_aggregate_expr(&key.expr) {
+                    continue;
+                }
+                let text = self.show(&key.expr);
+                return Order::Blocked(format!("every row is needed to sort by `{text}`"));
+            };
+            if !settled(c, &sorted) {
+                needed.push((c.clone(), key.desc));
+                sorted.insert(c.clone());
+            }
+        }
+        if let Some(keys) = group {
+            // Reading in this order would scatter the rows of a group.
+            let per_group: Columns = keys.iter().flat_map(Expr::columns).collect();
+            if let Some((c, _)) = needed.iter().find(|(c, _)| !settled(c, &per_group)) {
+                let keys: Vec<_> = keys.iter().map(|k| format!("`{}`", self.show(k))).collect();
+                return Order::Blocked(format!(
+                    "all matching rows are grouped by {} and then sorted by `{}` before the \
+                     first row is returned",
+                    keys.join(", "),
+                    print::column(c, self.cx.relations)
+                ));
+            }
+        }
+        let mut grouped = Columns::new();
+        for key in group.into_iter().flatten() {
+            if key.has_unknown() {
+                return Order::Undecided(format!("`{}` is not understood", self.show(key)));
+            }
+            match key.as_column() {
+                Some(c) if settled(c, &sorted) => {}
+                Some(c) => {
+                    grouped.insert(c.clone());
+                }
+                None if key.columns().iter().all(|c| settled(c, &sorted)) => {}
+                None => {
+                    let text = self.show(key);
+                    return Order::Blocked(format!("every row is needed to group by `{text}`"));
+                }
+            }
+        }
+        // A group key that the others pin down adds nothing to the grouping.
+        for c in grouped.clone() {
+            let mut others = &grouped | &sorted;
+            others.remove(&c);
+            if settled(&c, &others) {
+                grouped.remove(&c);
+            }
+        }
+        if needed.is_empty() && grouped.is_empty() {
+            return Order::Free;
+        }
+
+        let all = needed.iter().map(|(c, _)| c).chain(&grouped);
+        if let Some(c) = all.clone().find(|c| self.cx.table(c.rel).is_none()) {
+            let name = self.name(c.rel);
+            return Order::Undecided(format!("the indexes of `{name}` are not known"));
+        }
+        for rel in source.relations() {
+            // A NULL-extended table cannot be the first one read.
+            if facts.optional.contains(&rel) {
+                continue;
+            }
+            let Some(table) = self.cx.table(rel) else {
+                continue;
+            };
+            for index in &table.indexes {
+                // InnoDB appends the primary key to every secondary index.
+                let mut parts = index.parts.clone();
+                if index.complete && index.name != "PRIMARY" {
+                    parts.extend(table.primary().into_iter().flat_map(|p| p.parts.clone()));
+                }
+                let parts = parts.into_iter().map(|p| {
+                    (
+                        ColumnRef {
+                            rel,
+                            name: p.column,
+                        },
+                        p.desc,
+                    )
+                });
+                if yields(parts, &needed, &grouped, &constants, facts) {
+                    return Order::Index {
+                        rel,
+                        index: index.name.clone(),
+                    };
+                }
+            }
+        }
+
+        let show = |c: &ColumnRef| format!("`{}`", print::column(c, self.cx.relations));
+        let list = |cs: Vec<String>| cs.join(", ");
+        let sort_text = list(needed.iter().map(|(c, _)| show(c)).collect());
+        let group_text = list(grouped.iter().map(show).collect());
+        let tables: BTreeSet<RelId> = all.map(|c| c.rel).collect();
+        let why = if tables.len() > 1 {
+            "no single index spans them"
+        } else {
+            "no index gives it"
+        };
+        Order::Blocked(match (needed.is_empty(), grouped.is_empty()) {
+            (false, true) => format!("all matching rows are sorted by {sort_text} first: {why}"),
+            (true, false) => format!("all matching rows are grouped by {group_text} first: {why}"),
+            _ => format!(
+                "all matching rows are grouped by {group_text} and then sorted by {sort_text} \
+                 before the first row is returned"
+            ),
+        })
+    }
+}
+
+fn yields(
+    parts: impl Iterator<Item = (ColumnRef, bool)>,
+    needed: &[(ColumnRef, bool)],
+    grouped: &Columns,
+    constants: &Columns,
+    facts: &Facts,
+) -> bool {
+    let mut needed = needed.iter().peekable();
+    let mut grouped = grouped.clone();
+    let mut backwards = None;
+    for (part, part_desc) in parts {
+        if needed.peek().is_none() && grouped.is_empty() {
+            return true;
+        }
+        let same = facts.equivalents(&part);
+        if let Some((c, desc)) = needed.peek()
+            && same.contains(c)
+        {
+            let flip = *desc != part_desc;
+            if *backwards.get_or_insert(flip) != flip {
+                return false;
+            }
+            needed.next();
+        } else if constants.contains(&part) {
+            continue;
+        } else if needed.peek().is_none() && !same.is_disjoint(&grouped) {
+            grouped = &grouped - &same;
+        } else {
+            return false;
+        }
+    }
+    needed.peek().is_none() && grouped.is_empty()
+}
+
+/// Columns that a predicate restricts in a way an index range could use.
+fn indexable_columns(predicate: &Expr) -> Columns {
+    let one = |e: &Expr| e.as_column().cloned().into_iter().collect::<Columns>();
+    match predicate {
+        Expr::Compare {
+            op: CompareOp::Ne, ..
+        } => Columns::new(),
+        Expr::Compare { left, right, .. } => match (left.as_column(), right.as_column()) {
+            (Some(_), None) if right.columns().is_empty() => one(left),
+            (None, Some(_)) if left.columns().is_empty() => one(right),
+            _ => Columns::new(),
+        },
+        Expr::InList { arg, .. } | Expr::Between { arg, .. } | Expr::IsNull { arg } => one(arg),
+        Expr::Like { arg, pattern } => match &**pattern {
+            Expr::Literal { value, .. }
+                if value
+                    .trim_start_matches(['\'', '"'])
+                    .starts_with(['%', '_']) =>
+            {
+                Columns::new()
+            }
+            _ => one(arg),
+        },
+        Expr::And { args } => args.iter().flat_map(indexable_columns).collect(),
+        Expr::Or { args } => args
+            .iter()
+            .map(indexable_columns)
+            .reduce(|a, b| &a & &b)
+            .unwrap_or_default(),
+        _ => Columns::new(),
+    }
+}
+
+/// Collects columns that a grouped query reads without fixing their value.
+fn ungrouped(expr: &Expr, keys: &[Expr], fixed: &Columns, cx: &Context, out: &mut Columns) {
+    let text = print::expr(expr, cx.relations);
+    if expr.subquery().is_none() && keys.iter().any(|k| print::expr(k, cx.relations) == text) {
+        return;
+    }
+    match expr {
+        Expr::Aggregate { .. } => {}
+        Expr::Call { name, .. } if name == "any_value" => {}
+        // Without a schema there are no keys to reason with.
+        Expr::Column(c) if !fixed.contains(c) && cx.table(c.rel).is_some() => {
+            out.insert(c.clone());
+        }
+        _ => expr
+            .children()
+            .into_iter()
+            .for_each(|e| ungrouped(e, keys, fixed, cx, out)),
+    }
+}
+
+/// The value of a sort key once its one-row group is gone.
+fn ungroup(key: &SortKey) -> SortKey {
+    let expr = match &key.expr {
+        Expr::Aggregate { func, args, .. }
+            if args.len() == 1 && matches!(func.as_str(), "min" | "max") =>
+        {
+            args[0].clone()
+        }
+        other => other.clone(),
+    };
+    SortKey {
+        expr,
+        desc: key.desc,
+    }
+}
+
+/// True if every grouping key is pinned to one value.
+fn is_single_group(keys: &[Expr], facts: &Facts) -> bool {
+    let constants = facts.closure(&Columns::new());
+    keys.iter()
+        .all(|k| !k.has_unknown() && k.columns().is_subset(&constants))
+}
+
+fn has_aggregate(op: &Op) -> bool {
+    match op {
+        Op::Aggregate { .. } => true,
+        Op::Filter { input, .. } => has_aggregate(input),
+        _ => false,
+    }
+}
+
+fn has_aggregate_expr(expr: &Expr) -> bool {
+    let mut found = false;
+    expr.walk(&mut |e| found |= matches!(e, Expr::Aggregate { .. }));
+    found
+}

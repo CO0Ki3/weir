@@ -1,0 +1,350 @@
+//! Logical query plan. It says what a query computes, never how the engine reads it:
+//! index choices belong to the analysis, not here.
+
+use serde::Serialize;
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct RelId(pub usize);
+
+/// One occurrence of a table in a statement. A self-join has two.
+#[derive(Debug, Clone, Serialize)]
+pub struct Relation {
+    /// Name shown to people, unique within the statement.
+    pub name: String,
+    /// `None` when the source is something the plan does not model, such as a derived table.
+    pub table: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct ColumnRef {
+    pub rel: RelId,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Loc {
+    pub file: String,
+    pub line: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Statement {
+    pub loc: Loc,
+    /// Indexed by `RelId`; covers nested queries too.
+    pub relations: Vec<Relation>,
+    pub root: Op,
+    /// Clauses that were read but are not represented, such as locks and hints.
+    pub ignored: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinKind {
+    Inner,
+    Left,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Op {
+    Scan {
+        rel: RelId,
+    },
+    Filter {
+        input: Box<Op>,
+        predicate: Expr,
+    },
+    Join {
+        kind: JoinKind,
+        left: Box<Op>,
+        right: Box<Op>,
+        on: Option<Expr>,
+    },
+    /// `distinct` marks an aggregate that came from `SELECT DISTINCT`.
+    Aggregate {
+        input: Box<Op>,
+        keys: Vec<Expr>,
+        aggregates: Vec<Expr>,
+        distinct: bool,
+    },
+    Sort {
+        input: Box<Op>,
+        keys: Vec<SortKey>,
+    },
+    Limit {
+        input: Box<Op>,
+        count: Expr,
+        offset: Option<Expr>,
+    },
+    Project {
+        input: Box<Op>,
+        items: Vec<Item>,
+    },
+    /// Something the frontend could not lower. Never dropped silently.
+    Unknown {
+        reason: String,
+        sql: String,
+        rel: Option<RelId>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SortKey {
+    pub expr: Expr,
+    pub desc: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Item {
+    pub expr: Expr,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiteralKind {
+    Number,
+    String,
+    Null,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum CompareOp {
+    #[serde(rename = "=")]
+    Eq,
+    #[serde(rename = "<>")]
+    Ne,
+    #[serde(rename = "<")]
+    Lt,
+    #[serde(rename = "<=")]
+    Le,
+    #[serde(rename = ">")]
+    Gt,
+    #[serde(rename = ">=")]
+    Ge,
+    /// `<=>`, the only comparison that accepts NULL.
+    #[serde(rename = "<=>")]
+    NullSafeEq,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "expr", rename_all = "snake_case")]
+pub enum Expr {
+    Column(ColumnRef),
+    Literal {
+        kind: LiteralKind,
+        value: String,
+    },
+    Param {
+        name: String,
+    },
+    Compare {
+        op: CompareOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    And {
+        args: Vec<Expr>,
+    },
+    Or {
+        args: Vec<Expr>,
+    },
+    Not {
+        arg: Box<Expr>,
+    },
+    IsNull {
+        arg: Box<Expr>,
+    },
+    InList {
+        arg: Box<Expr>,
+        list: Vec<Expr>,
+    },
+    Between {
+        arg: Box<Expr>,
+        low: Box<Expr>,
+        high: Box<Expr>,
+    },
+    Like {
+        arg: Box<Expr>,
+        pattern: Box<Expr>,
+    },
+    Regexp {
+        arg: Box<Expr>,
+        pattern: Box<Expr>,
+    },
+    /// Any scalar function or operator without its own node.
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+    Aggregate {
+        func: String,
+        args: Vec<Expr>,
+        distinct: bool,
+    },
+    Scalar {
+        query: Box<Op>,
+    },
+    Exists {
+        query: Box<Op>,
+    },
+    InQuery {
+        arg: Box<Expr>,
+        query: Box<Op>,
+    },
+    Unknown {
+        reason: String,
+        sql: String,
+    },
+}
+
+impl Expr {
+    pub fn as_column(&self) -> Option<&ColumnRef> {
+        match self {
+            Expr::Column(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Splits nested ANDs into a flat list.
+    pub fn conjuncts(&self) -> Vec<&Expr> {
+        match self {
+            Expr::And { args } => args.iter().flat_map(Expr::conjuncts).collect(),
+            other => vec![other],
+        }
+    }
+
+    pub fn children(&self) -> Vec<&Expr> {
+        match self {
+            Expr::Column(_) | Expr::Literal { .. } | Expr::Param { .. } => vec![],
+            Expr::Scalar { .. } | Expr::Exists { .. } | Expr::Unknown { .. } => vec![],
+            Expr::Compare { left, right, .. } => vec![left, right],
+            Expr::And { args } | Expr::Or { args } => args.iter().collect(),
+            Expr::Call { args, .. } | Expr::Aggregate { args, .. } => args.iter().collect(),
+            Expr::Not { arg } | Expr::IsNull { arg } | Expr::InQuery { arg, .. } => vec![arg],
+            Expr::InList { arg, list } => std::iter::once(&**arg).chain(list).collect(),
+            Expr::Between { arg, low, high } => vec![arg, low, high],
+            Expr::Like { arg, pattern } | Expr::Regexp { arg, pattern } => vec![arg, pattern],
+        }
+    }
+
+    pub fn subquery(&self) -> Option<&Op> {
+        match self {
+            Expr::Scalar { query } | Expr::Exists { query } | Expr::InQuery { query, .. } => {
+                Some(query)
+            }
+            _ => None,
+        }
+    }
+
+    /// Visits this expression and its children, without entering subqueries.
+    pub fn walk<'a>(&'a self, visit: &mut dyn FnMut(&'a Expr)) {
+        visit(self);
+        for child in self.children() {
+            child.walk(visit);
+        }
+    }
+
+    /// Visits this expression, its children, and everything inside its subqueries.
+    pub fn walk_deep<'a>(&'a self, visit: &mut dyn FnMut(&'a Expr)) {
+        self.walk(&mut |e| {
+            visit(e);
+            if let Some(query) = e.subquery() {
+                query.walk(&mut |op| op.exprs().into_iter().for_each(|e| e.walk_deep(visit)));
+            }
+        });
+    }
+
+    /// Columns this expression reads from its surroundings. Columns that a
+    /// subquery reads from its own tables are not included.
+    pub fn columns(&self) -> BTreeSet<ColumnRef> {
+        let mut found = BTreeSet::new();
+        self.walk(&mut |e| {
+            if let Expr::Column(c) = e {
+                found.insert(c.clone());
+            }
+            if let Some(query) = e.subquery() {
+                found.extend(query.outer_columns());
+            }
+        });
+        found
+    }
+
+    pub fn has_unknown(&self) -> bool {
+        let mut found = false;
+        self.walk(&mut |e| {
+            found |= matches!(e, Expr::Unknown { .. }) || e.subquery().is_some_and(Op::has_unknown);
+        });
+        found
+    }
+}
+
+impl Op {
+    pub fn inputs(&self) -> Vec<&Op> {
+        match self {
+            Op::Scan { .. } | Op::Unknown { .. } => vec![],
+            Op::Join { left, right, .. } => vec![left, right],
+            Op::Filter { input, .. }
+            | Op::Aggregate { input, .. }
+            | Op::Sort { input, .. }
+            | Op::Limit { input, .. }
+            | Op::Project { input, .. } => vec![input],
+        }
+    }
+
+    pub fn exprs(&self) -> Vec<&Expr> {
+        match self {
+            Op::Scan { .. } | Op::Unknown { .. } => vec![],
+            Op::Filter { predicate, .. } => vec![predicate],
+            Op::Join { on, .. } => on.iter().collect(),
+            Op::Aggregate {
+                keys, aggregates, ..
+            } => keys.iter().chain(aggregates).collect(),
+            Op::Sort { keys, .. } => keys.iter().map(|k| &k.expr).collect(),
+            Op::Limit { count, offset, .. } => std::iter::once(count).chain(offset).collect(),
+            Op::Project { items, .. } => items.iter().map(|i| &i.expr).collect(),
+        }
+    }
+
+    /// Visits this operator and its inputs, without entering subqueries.
+    pub fn walk<'a>(&'a self, visit: &mut dyn FnMut(&'a Op)) {
+        visit(self);
+        for input in self.inputs() {
+            input.walk(visit);
+        }
+    }
+
+    /// Relations produced by this operator's own FROM clause.
+    pub fn relations(&self) -> BTreeSet<RelId> {
+        let mut found = BTreeSet::new();
+        self.walk(&mut |op| match op {
+            Op::Scan { rel } | Op::Unknown { rel: Some(rel), .. } => {
+                found.insert(*rel);
+            }
+            _ => {}
+        });
+        found
+    }
+
+    /// Columns read from an enclosing query. Non-empty means correlated.
+    pub fn outer_columns(&self) -> BTreeSet<ColumnRef> {
+        let own = self.relations();
+        let mut found = BTreeSet::new();
+        self.walk(&mut |op| {
+            for expr in op.exprs() {
+                found.extend(expr.columns().into_iter().filter(|c| !own.contains(&c.rel)));
+            }
+        });
+        found
+    }
+
+    pub fn has_unknown(&self) -> bool {
+        let mut found = false;
+        self.walk(&mut |op| {
+            found |= matches!(op, Op::Unknown { .. }) || op.exprs().iter().any(|e| e.has_unknown());
+        });
+        found
+    }
+}
