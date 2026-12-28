@@ -3,6 +3,7 @@
 
 use crate::mysql::{last_name, lower_expression, split_statements};
 use crate::print;
+use crate::rules::{self, Rules};
 use sqlparser::ast::{self, ColumnOption, Statement, TableConstraint};
 use sqlparser::tokenizer::Token;
 use std::collections::BTreeMap;
@@ -61,6 +62,7 @@ pub struct IndexPart {
 #[derive(Debug, Clone)]
 pub struct Index {
     pub name: String,
+    pub primary: bool,
     pub unique: bool,
     /// Leading parts that are whole columns. Parts from the first prefix or
     /// expression part onwards are cut, because they give no usable order.
@@ -83,7 +85,7 @@ pub struct SeekPart {
 #[derive(Debug, Clone, Default)]
 pub struct Table {
     pub columns: Vec<Column>,
-    /// The primary key, if any, comes first and is named `PRIMARY`.
+    /// The primary key, if any, comes first.
     pub indexes: Vec<Index>,
     pub fulltext: Vec<Vec<String>>,
     /// Never used for reading, but unique ones still hold.
@@ -98,13 +100,23 @@ impl Table {
     }
 
     pub fn primary(&self) -> Option<&Index> {
-        self.indexes.iter().find(|i| i.name == "PRIMARY")
+        self.indexes.iter().find(|i| i.primary)
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Catalog {
+    pub rules: &'static Rules,
     tables: BTreeMap<String, Table>,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Catalog {
+            rules: &rules::MYSQL,
+            tables: BTreeMap::new(),
+        }
+    }
 }
 
 impl Catalog {
@@ -185,6 +197,7 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
         for option in &def.options {
             let own_index = |label: &str, unique| Index {
                 name: label.to_string(),
+                primary: false,
                 unique,
                 parts: vec![IndexPart {
                     column: name.clone(),
@@ -204,7 +217,12 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
                     let auto = |t: &Token| t.to_string().eq_ignore_ascii_case("auto_increment");
                     has_default |= tokens.iter().any(auto);
                 }
-                ColumnOption::PrimaryKey(_) => primary = Some(own_index("PRIMARY", true)),
+                ColumnOption::PrimaryKey(_) => {
+                    primary = Some(Index {
+                        primary: true,
+                        ..own_index("PRIMARY", true)
+                    })
+                }
                 ColumnOption::Unique(_) => others.push(own_index(&name, true)),
                 ColumnOption::Collation(c) => collation = Some(c.to_string().to_lowercase()),
                 ColumnOption::CharacterSet(c) => {
@@ -239,7 +257,10 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
     for constraint in &create.constraints {
         match constraint {
             TableConstraint::PrimaryKey(k) => {
-                primary = Some(read_index(Some("PRIMARY".into()), true, &k.columns))
+                primary = Some(Index {
+                    primary: true,
+                    ..read_index(Some("PRIMARY".into()), true, &k.columns)
+                })
             }
             TableConstraint::Unique(k) => {
                 let name = k
@@ -318,6 +339,7 @@ fn read_index(
         .unwrap_or_else(|| "(expression)".into());
     Index {
         name,
+        primary: false,
         unique,
         parts,
         complete,

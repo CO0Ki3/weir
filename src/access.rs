@@ -364,33 +364,20 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
     }
 }
 
-/// False if MySQL has to convert the column before it can compare, which
-/// keeps it from using an index on that column.
+/// False if the column has to be converted before it can be compared, which
+/// keeps an index on it from being used.
 fn keeps_index(column: &ColumnRef, other: &Expr, cx: &Context) -> bool {
-    let Some(TypeClass::String(collation)) = cx.class(column) else {
+    let Some(TypeClass::String(own)) = cx.class(column) else {
         return true;
     };
+    let serves = cx.catalog.rules.text_index_serves;
     match other {
-        Expr::Literal { kind, .. } => *kind != LiteralKind::Number,
-        Expr::Column(c) => match cx.class(c) {
-            Some(TypeClass::String(other)) => keeps_collation(collation, other),
-            Some(TypeClass::Other) | None => true,
-            Some(_) => false,
-        },
+        Expr::Literal {
+            kind: LiteralKind::Number,
+            ..
+        } => serves(own, None),
+        Expr::Column(c) => cx.class(c).is_none_or(|class| serves(own, Some(class))),
         _ => true,
-    }
-}
-
-/// Two columns of one character set only compare if one is `_bin`, which wins.
-/// Across character sets the narrower side is converted to utf8mb4.
-fn keeps_collation(own: &str, other: &str) -> bool {
-    let charset = |c: &str| c.split('_').next().unwrap_or_default().to_string();
-    if own == other {
-        true
-    } else if charset(own) == charset(other) {
-        own.ends_with("_bin")
-    } else {
-        charset(own) == "utf8mb4"
     }
 }
 
@@ -460,8 +447,8 @@ fn paths_from(rel: RelId, seeks: &[&Seek], cx: &Context) -> Vec<Path> {
     let mut paths = vec![];
     for index in &table.indexes {
         let declared: Vec<&str> = index.seek.iter().map(|s| s.key.as_str()).collect();
-        // InnoDB appends the primary key to every secondary index.
-        let hidden = primary.iter().filter(|k| !declared.contains(k));
+        let implied = cx.catalog.rules.implied_primary_key;
+        let hidden = primary.iter().filter(|k| implied && !declared.contains(k));
         let mut path = Path {
             columns: vec![],
             point: false,

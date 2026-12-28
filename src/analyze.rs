@@ -6,6 +6,7 @@ use crate::catalog::Catalog;
 use crate::facts::{Columns, Context, Facts, simplify_joins};
 use crate::plan::*;
 use crate::print;
+use crate::rules::Rules;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -42,7 +43,7 @@ impl fmt::Display for Diagnostic {
     }
 }
 
-pub fn full_scan(scan: &access::Scan, statement: &Statement) -> Diagnostic {
+pub fn full_scan(scan: &access::Scan, statement: &Statement, rules: &Rules) -> Diagnostic {
     let relations = &statement.relations;
     let names: Vec<_> = scan
         .rels
@@ -62,13 +63,8 @@ pub fn full_scan(scan: &access::Scan, statement: &Statement) -> Diagnostic {
         "no index narrows the first read by: {}",
         columns.join(", ")
     )];
-    if let Some(write) = &statement.write {
-        // Checked on MySQL 8.4. Tables that are only read get shared locks.
-        notes.push(format!(
-            "{} locks every row it reads until the transaction ends, not only those that match \
-             (under REPEATABLE READ, the default)",
-            write.kind.name()
-        ));
+    if let (Some(write), Some(locks)) = (&statement.write, rules.scan_locks) {
+        notes.push(format!("{} {locks}", write.kind.name()));
     }
     Diagnostic {
         severity: Severity::Warning,
@@ -137,6 +133,10 @@ impl Reporter<'_> {
         }
     }
 
+    fn database(&self) -> &'static str {
+        self.cx.catalog.rules.name
+    }
+
     fn show(&self, expr: &Expr) -> String {
         print::expr(expr, self.cx.relations)
     }
@@ -174,7 +174,7 @@ impl Reporter<'_> {
             let generated = tables.any(|t| t.column(name).is_some_and(|c| c.generated));
             if generated && !write.defaulted.contains(&i) {
                 let message = format!("{kind} sets the generated column `{name}`");
-                let notes = vec!["MySQL rejects any value but DEFAULT".into()];
+                let notes = vec![format!("{} rejects any value but DEFAULT", self.database())];
                 self.add(Severity::Warning, "generated-column", message, notes);
             }
         }
@@ -198,7 +198,7 @@ impl Reporter<'_> {
         };
         if let Some(width) = write.width.filter(|w| *w != expected && *w > 0) {
             let message = format!("{kind} gives {width} values for {expected} columns");
-            let notes = vec!["MySQL rejects this statement".into()];
+            let notes = vec![format!("{} rejects this statement", self.database())];
             self.add(Severity::Warning, "missing-value", message, notes);
         }
         if write.ignore || (write.columns.is_empty() && write.width != Some(0)) {
@@ -207,11 +207,7 @@ impl Reporter<'_> {
         for c in table.columns.iter().filter(|c| c.is_required()) {
             if !given.contains(&Some(c.name.as_str())) {
                 let message = format!("{kind} gives no value for `{name}.{}`", c.name);
-                let notes = vec![
-                    "the column is NOT NULL without a default, so MySQL rejects this in strict \
-                     mode, the default"
-                        .into(),
-                ];
+                let notes = vec![self.cx.catalog.rules.required_column.into()];
                 self.add(Severity::Warning, "missing-value", message, notes);
             }
         }
@@ -262,7 +258,7 @@ impl Reporter<'_> {
                     let known = |i: &crate::catalog::Index| i.name.eq_ignore_ascii_case(hint);
                     if !table.indexes.iter().any(known) {
                         let message = format!("index hint names `{hint}`, which does not exist");
-                        let notes = vec!["MySQL rejects this query".into()];
+                        let notes = vec![format!("{} rejects this query", self.database())];
                         self.add(Severity::Warning, "missing-index", message, notes);
                     }
                 }
@@ -482,7 +478,7 @@ impl Reporter<'_> {
     fn full_scans(&mut self, op: &Op) {
         for scan in access::of_block(op, &self.cx).scans {
             if scan.avoidable {
-                let d = full_scan(&scan, self.statement);
+                let d = full_scan(&scan, self.statement, self.cx.catalog.rules);
                 self.add(d.severity, d.code, d.message, d.notes);
             }
         }
@@ -524,9 +520,10 @@ impl Reporter<'_> {
 
         let order = match aggregates.as_slice() {
             [] => self.order(source, &facts, sort, None),
-            // Removing duplicates keeps the order and stops at enough distinct rows.
-            // So does a UNION, but GROUP BY reads on.
-            [(_, true)] => self.order(source, &facts, sort, None),
+            // Rows keep their order while duplicates are removed.
+            [(_, true)] if self.cx.catalog.rules.distinct_stops_early => {
+                self.order(source, &facts, sort, None)
+            }
             [(keys, _)] if keys.is_empty() => {
                 Order::Blocked("an aggregate without GROUP BY reads every matching row".into())
             }
@@ -605,9 +602,8 @@ impl Reporter<'_> {
     }
 
     /// Looks for one index that yields `sort`, followed by `group` in any order.
-    /// MySQL has no incremental sort, so an index covering only the first few
-    /// keys does not help, and neither do keys spread over several tables. It
-    /// does skip a key from another table that the earlier keys pin down, but
+    /// Without an incremental sort, an index covering only the first few keys does
+    /// not help, and neither do keys spread over several tables. MySQL does skip a key from another table that the earlier keys pin down, but
     /// not one from the same table: `id, name` is sorted even if `id` is unique.
     fn order(
         &self,
@@ -702,9 +698,8 @@ impl Reporter<'_> {
                 continue;
             };
             for index in &table.indexes {
-                // InnoDB appends the primary key to every secondary index.
                 let mut parts = index.parts.clone();
-                if index.complete && index.name != "PRIMARY" {
+                if self.cx.catalog.rules.implied_primary_key && index.complete && !index.primary {
                     parts.extend(table.primary().into_iter().flat_map(|p| p.parts.clone()));
                 }
                 let parts = parts.into_iter().map(|p| {

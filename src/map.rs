@@ -214,7 +214,7 @@ fn table_map(table: &Table) -> TableMap {
         unique: i.unique,
         visible,
     };
-    let secondary = table.indexes.iter().filter(|i| i.name != "PRIMARY");
+    let secondary = table.indexes.iter().filter(|i| !i.primary);
     TableMap {
         columns: table
             .columns

@@ -50,8 +50,8 @@ pub fn compare(before: Side, after: Side) -> Change {
     let old = analyze(before.0, before.1);
     let new = analyze(after.0, after.1);
     let (old_blocks, new_blocks) = (blocks(before), blocks(after));
-    let mut worse = new_scans(&new_blocks, &old_blocks, after.0);
-    let mut better = new_scans(&old_blocks, &new_blocks, before.0);
+    let mut worse = new_scans(&new_blocks, &old_blocks, after);
+    let mut better = new_scans(&old_blocks, &new_blocks, before);
     worse.extend(missing_from(&new, &old));
     better.extend(missing_from(&old, &new));
     worse.extend(lost_paths(&old_blocks, &new_blocks, before.0));
@@ -139,14 +139,14 @@ fn missing_from(a: &[Diagnostic], b: &[Diagnostic]) -> Vec<Diagnostic> {
 
 /// Full scans in `a` of tables that `b` does not have to scan. More tables to
 /// choose from is not a new scan, so any overlap counts as the same one.
-fn new_scans(a: &[Block], b: &[Block], statement: &Statement) -> Vec<Diagnostic> {
+fn new_scans(a: &[Block], b: &[Block], (statement, catalog): Side) -> Vec<Diagnostic> {
     a.iter()
         .flat_map(|block| &block.scans)
         .filter(|scan| {
             let old = b.iter().flat_map(|block| &block.scans);
             scan.avoidable && old.into_iter().all(|o| o.rels.is_disjoint(&scan.rels))
         })
-        .map(|scan| full_scan(scan, statement))
+        .map(|scan| full_scan(scan, statement, catalog.rules))
         .collect()
 }
 

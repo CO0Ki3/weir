@@ -14,3 +14,4 @@ pub mod map;
 pub mod mysql;
 pub mod plan;
 pub mod print;
+pub mod rules;
