@@ -33,6 +33,11 @@ pub struct Loc {
 #[derive(Debug, Clone, Serialize)]
 pub struct Statement {
     pub loc: Loc,
+    /// From a `-- name: ...` comment.
+    pub name: Option<String>,
+    /// Equal for queries that differ only in values and formatting.
+    pub fingerprint: String,
+    pub sql: String,
     /// Indexed by `RelId`; covers nested queries too.
     pub relations: Vec<Relation>,
     pub root: Op,
