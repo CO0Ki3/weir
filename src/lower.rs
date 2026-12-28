@@ -314,14 +314,26 @@ impl Chunk {
         }
     }
 
-    /// Removes `INVISIBLE` and `VISIBLE` from index definitions and returns
+    /// Removes `WITH SYSTEM VERSIONING` of MariaDB from the end.
+    pub fn cut_versioning(&mut self) {
+        let depths = self.depths();
+        let words: Vec<(usize, String)> = self.words().collect();
+        let start = words.windows(3).find(|w| {
+            w[0].1 == "WITH" && w[1].1 == "SYSTEM" && w[2].1 == "VERSIONING" && depths[w[0].0] == 0
+        });
+        if let Some(start) = start.map(|w| w[0].0) {
+            self.tokens.truncate(start);
+        }
+    }
+
+    /// Removes `INVISIBLE`, `IGNORED` and `VISIBLE` from index definitions and returns
     /// the names of the invisible ones, in lower case.
     pub fn cut_invisible(&mut self) -> Vec<String> {
         let depths = self.depths();
         let mut names = vec![];
         let mut cut = vec![];
         for (i, word) in self.words() {
-            if depths[i] != 1 || !matches!(word.as_str(), "INVISIBLE" | "VISIBLE") {
+            if depths[i] != 1 || !matches!(word.as_str(), "INVISIBLE" | "VISIBLE" | "IGNORED") {
                 continue;
             }
             // The definition starts after the previous comma of the table body.
@@ -348,7 +360,7 @@ impl Chunk {
                 continue;
             }
             cut.push(i);
-            if word == "INVISIBLE" {
+            if word != "VISIBLE" {
                 names.extend(after_key.next().map(|w| w.value.to_lowercase()));
             }
         }

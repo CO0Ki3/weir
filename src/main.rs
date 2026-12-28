@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 use weir::plan::Statement;
-use weir::rules::{MYSQL, POSTGRESQL};
+use weir::rules::{MYSQL, Rules};
 use weir::{analyze, catalog::Catalog, collect, diff, lower, map, map::Map, print};
 
 const USAGE: &str = "\
@@ -11,7 +11,7 @@ usage: weir check --schema <schema.sql> [--json] <query.sql>...
        weir collect <log>...
        weir map --schema <schema.sql> [--mermaid] [query.sql]...
 
-Every command takes --database mysql (the default) or postgresql.
+Every command takes --database mysql (the default), mariadb or postgresql.
 
 A schema file holds CREATE TABLE statements or the output of mysqldump --no-data
 or pg_dump --schema-only.
@@ -44,7 +44,7 @@ fn main() -> ExitCode {
 #[derive(Default)]
 struct Args {
     schema: Option<String>,
-    postgres: bool,
+    database: Option<&'static Rules>,
     before: Option<String>,
     after: Option<String>,
     before_queries: Option<String>,
@@ -75,11 +75,9 @@ fn run() -> Result<ExitCode, String> {
             ("check" | "diff", "--json") => parsed.json = true,
             ("diff" | "map", "--mermaid") => parsed.mermaid = true,
             (_, "--database") => {
-                parsed.postgres = match value()?.as_str() {
-                    "mysql" => false,
-                    "postgresql" => true,
-                    other => return Err(format!("unknown database {other}\n{USAGE}")),
-                }
+                let name = value()?;
+                let unknown = format!("unknown database {name}\n{USAGE}");
+                parsed.database = Some(Rules::named(&name).ok_or(unknown)?);
             }
             (_, "-h" | "--help") => {
                 println!("{USAGE}");
@@ -107,14 +105,9 @@ fn read(path: &str) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
 }
 
-fn load(path: Option<String>, flag: &str, postgres: bool) -> Result<Catalog, String> {
+fn load(path: Option<String>, flag: &str, rules: &'static Rules) -> Result<Catalog, String> {
     let path = path.ok_or(format!("{flag} is required\n{USAGE}"))?;
-    let parse = if postgres {
-        Catalog::parse_postgres
-    } else {
-        Catalog::parse
-    };
-    parse(&read(&path)?).map_err(|e| format!("{path}: {e}"))
+    Catalog::read(&read(&path)?, rules).map_err(|e| format!("{path}: {e}"))
 }
 
 fn lower(file: &str, catalog: &Catalog) -> Result<Vec<Statement>, String> {
@@ -130,7 +123,8 @@ fn print_json(value: &impl serde::Serialize) -> Result<(), String> {
 }
 
 fn check(args: Args) -> Result<ExitCode, String> {
-    let catalog = load(args.schema, "--schema", args.postgres)?;
+    let rules = args.database.unwrap_or(&MYSQL);
+    let catalog = load(args.schema, "--schema", rules)?;
     let mut report = vec![];
     for file in &args.files {
         for statement in lower(file, &catalog)? {
@@ -158,7 +152,8 @@ fn lower_all(files: &[String], catalog: &Catalog) -> Result<Vec<Statement>, Stri
 }
 
 fn draw(args: Args) -> Result<ExitCode, String> {
-    let catalog = load(args.schema, "--schema", args.postgres)?;
+    let rules = args.database.unwrap_or(&MYSQL);
+    let catalog = load(args.schema, "--schema", rules)?;
     let map = Map::new(&catalog, &lower_all(&args.files, &catalog)?);
     if args.mermaid {
         print!("{}", map.mermaid());
@@ -169,12 +164,12 @@ fn draw(args: Args) -> Result<ExitCode, String> {
 }
 
 fn collect(args: Args) -> Result<ExitCode, String> {
+    let rules = args.database.unwrap_or(&MYSQL);
     // A log can hold binary values, which are not valid UTF-8.
     let read = |path: &String| match std::fs::read(path) {
         Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
         Err(e) => Err(format!("{path}: {e}")),
     };
-    let rules = if args.postgres { &POSTGRESQL } else { &MYSQL };
     let logs = args.files.iter().map(read).collect::<Result<Vec<_>, _>>()?;
     let found = collect::collect(&logs, rules);
     for query in &found.queries {
@@ -197,8 +192,9 @@ fn one_line(sql: &str) -> String {
 }
 
 fn compare(args: Args) -> Result<ExitCode, String> {
-    let before = load(args.before, "--before", args.postgres)?;
-    let after = load(args.after, "--after", args.postgres)?;
+    let rules = args.database.unwrap_or(&MYSQL);
+    let before = load(args.before, "--before", rules)?;
+    let after = load(args.after, "--after", rules)?;
     let schema = diff::schema_changes(&before, &after);
     let separate = match (&args.before_queries, &args.after_queries) {
         (Some(old), Some(new)) if args.files.is_empty() => Some((old, new)),

@@ -242,10 +242,22 @@ impl Catalog {
         self.tables.iter()
     }
 
-    /// Reads `CREATE TABLE` statements, or a whole `mysqldump --no-data`.
+    /// Reads the schema in the form that the tools of a database write it.
+    pub fn read(sql: &str, rules: &'static Rules) -> Result<Catalog, String> {
+        match rules.engine {
+            Engine::MySql | Engine::MariaDb => Catalog::parse_mysql(sql, rules),
+            Engine::PostgreSql => Catalog::parse_postgres(sql),
+        }
+    }
+
     pub fn parse(sql: &str) -> Result<Catalog, String> {
-        let mut catalog = Catalog::default();
-        for mut chunk in split_statements(sql, &rules::MYSQL)? {
+        Catalog::parse_mysql(sql, &rules::MYSQL)
+    }
+
+    /// Reads `CREATE TABLE` statements, or a whole `mysqldump --no-data`.
+    fn parse_mysql(sql: &str, rules: &'static Rules) -> Result<Catalog, String> {
+        let mut catalog = Catalog::new(rules);
+        for mut chunk in split_statements(sql, rules)? {
             let at = chunk.line;
             // Session settings and views do not change any table. A query on a
             // view is reported as reading an unknown table.
@@ -253,6 +265,10 @@ impl Catalog {
                 || chunk.starts_with(&["USE"])
                 || chunk.starts_with(&["LOCK"])
                 || chunk.starts_with(&["UNLOCK"])
+                // Sequences of MariaDB
+                || chunk.starts_with(&["DO"])
+                || chunk.starts_with(&["CREATE", "SEQUENCE"])
+                || chunk.starts_with(&["DROP", "SEQUENCE"])
                 || chunk.starts_with(&["DROP", "VIEW"])
                 || chunk.starts_with(&["CREATE", "DATABASE"])
                 || chunk.is_create_view()
@@ -260,12 +276,13 @@ impl Catalog {
                 continue;
             }
             let partitioned = chunk.cut_partitions();
+            chunk.cut_versioning();
             let invisible = chunk.cut_invisible();
             match chunk.parse() {
                 Ok(Statement::CreateTable(create)) => {
                     let name = last_name(&create.name);
-                    let mut table = read_table(&create, &rules::MYSQL)
-                        .map_err(|e| format!("line {at}: {e}"))?;
+                    let mut table =
+                        read_table(&create, rules).map_err(|e| format!("line {at}: {e}"))?;
                     table.partitioned = partitioned;
                     let (hidden, usable) = std::mem::take(&mut table.indexes)
                         .into_iter()
@@ -296,8 +313,10 @@ impl Catalog {
 
 pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Table, String> {
     let default_collation = match rules.engine {
-        Engine::MySql => table_collation(&create.table_options.to_string()),
-        Engine::PostgreSql => "default".into(),
+        Engine::MySql | Engine::MariaDb => {
+            table_collation(&create.table_options.to_string(), rules)
+        }
+        Engine::PostgreSql => rules.default_collation.into(),
     };
     let name = last_name(&create.name);
     let mut table = Table::default();
@@ -356,7 +375,7 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
         let collation = collation
             .or(charset)
             .map(|c| match rules.engine {
-                Engine::MySql => full_collation(&c),
+                Engine::MySql | Engine::MariaDb => full_collation(&c, rules),
                 Engine::PostgreSql => c.rsplit('.').next().unwrap_or(&c).replace('"', ""),
             })
             .unwrap_or_else(|| default_collation.clone());
@@ -499,7 +518,7 @@ pub fn read_foreign_key(key: &ast::ForeignKeyConstraint) -> ForeignKey {
     }
 }
 
-fn table_collation(options: &str) -> String {
+fn table_collation(options: &str, rules: &Rules) -> String {
     let words: Vec<String> = options
         .to_lowercase()
         .split(|c: char| c.is_whitespace() || c == '=' || c == ',')
@@ -519,16 +538,16 @@ fn table_collation(options: &str) -> String {
                 .or_else(|| after("set"))
                 .map(|c| format!("charset:{c}"))
         })
-        .map(|c| full_collation(&c))
-        .unwrap_or_else(|| "utf8mb4_0900_ai_ci".into())
+        .map(|c| full_collation(&c, rules))
+        .unwrap_or_else(|| rules.default_collation.into())
 }
 
-/// Resolves a character set to its default collation in MySQL 8, so that
+/// Resolves a character set to its default collation, so that in MySQL
 /// `CHARSET=utf8mb4` and `COLLATE=utf8mb4_0900_ai_ci` compare as equal.
-fn full_collation(name: &str) -> String {
+fn full_collation(name: &str, rules: &Rules) -> String {
     let name = match name.strip_prefix("charset:") {
         None => name.to_string(),
-        Some("utf8mb4") => "utf8mb4_0900_ai_ci".into(),
+        Some("utf8mb4") => rules.default_collation.into(),
         Some("latin1") => "latin1_swedish_ci".into(),
         Some("binary") => "binary".into(),
         Some(charset) => format!("{charset}_general_ci"),
@@ -553,7 +572,7 @@ fn classify(data_type: &str, collation: String) -> TypeClass {
         "decimal" | "numeric" | "dec" => TypeClass::Decimal,
         "char" | "varchar" | "character" | "tinytext" | "text" | "mediumtext" | "longtext"
         | "enum" => TypeClass::String(collation),
-        "date" | "datetime" | "year" | "uuid" => TypeClass::Named(head),
+        "date" | "datetime" | "year" | "uuid" | "inet" => TypeClass::Named(head),
         "timestamp" | "timestamptz" | "time" | "timetz" => {
             let zone = head.ends_with("tz") || data_type.contains("with time zone");
             TypeClass::Named(format!(

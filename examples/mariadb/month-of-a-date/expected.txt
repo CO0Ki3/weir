@@ -1,0 +1,12 @@
+query loc("query.sql:2") {
+  %0 = scan @orders as orders
+  %1 = filter %0, month(orders.created_at) = 12
+  %2 = project %1, [orders.id]
+}
+
+warning[full-scan]: no index can narrow the read of `orders`
+  - no index narrows the first read by: orders.created_at
+
+warning[wrapped-column]: `month(orders.created_at) = 12` cannot use a plain index
+  - the column is wrapped in an expression; compare the bare column with a computed range instead
+

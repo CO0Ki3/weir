@@ -7,6 +7,7 @@ use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
     MySql,
+    MariaDb,
     PostgreSql,
 }
 
@@ -32,6 +33,15 @@ pub struct Rules {
     pub incremental_sort: bool,
     /// Removing duplicates stops once a LIMIT has enough distinct rows.
     pub distinct_stops_early: bool,
+    /// The same for the duplicates of a UNION.
+    pub union_stops_early: bool,
+    /// What happens to a query with a column that is not grouped, if it is
+    /// accepted at all.
+    pub ungrouped: &'static str,
+    /// `date(c)` and `year(c)` compared with a constant become a range on `c`.
+    pub date_functions_seek: bool,
+    /// Collation of a utf8mb4 column that names none.
+    pub default_collation: &'static str,
     /// Whether an index on a text column serves `LIKE 'x%'` without having been
     /// made for it.
     pub like_uses_any_index: bool,
@@ -50,18 +60,32 @@ pub struct Rules {
 }
 
 impl Rules {
+    /// The database with this name on the command line.
+    pub fn named(name: &str) -> Option<&'static Rules> {
+        match name {
+            "mysql" => Some(&MYSQL),
+            "mariadb" => Some(&MARIADB),
+            "postgresql" => Some(&POSTGRESQL),
+            _ => None,
+        }
+    }
+
     pub fn is_postgres(&self) -> bool {
         self.engine == Engine::PostgreSql
     }
 }
 
-pub static MYSQL: Rules = Rules {
+const MYSQL_RULES: Rules = Rules {
     engine: Engine::MySql,
     name: "MySQL",
     dialect: &MySqlDialect {},
     implied_primary_key: true,
     incremental_sort: false,
     distinct_stops_early: true,
+    union_stops_early: true,
+    ungrouped: "ONLY_FULL_GROUP_BY rejects this query",
+    date_functions_seek: false,
+    default_collation: "utf8mb4_0900_ai_ci",
     like_uses_any_index: true,
     derived_streams: false,
     short_insert: false,
@@ -72,6 +96,21 @@ pub static MYSQL: Rules = Rules {
     required_column: "the column is NOT NULL without a default, so MySQL rejects this in strict \
                       mode, the default",
     index_serves: mysql_index_serves,
+};
+
+pub static MYSQL: Rules = MYSQL_RULES;
+
+/// A fork of MySQL. Only what was measured to differ is set here.
+pub static MARIADB: Rules = Rules {
+    engine: Engine::MariaDb,
+    name: "MariaDB",
+    union_stops_early: false,
+    ungrouped: "MariaDB accepts this query unless ONLY_FULL_GROUP_BY is set",
+    date_functions_seek: true,
+    default_collation: "utf8mb4_uca1400_ai_ci",
+    required_column: "the column is NOT NULL without a default, so MariaDB rejects this in strict \
+                      mode, the default",
+    ..MYSQL_RULES
 };
 
 /// MySQL converts the column when the other side is no text, and then cannot
@@ -105,6 +144,10 @@ pub static POSTGRESQL: Rules = Rules {
     implied_primary_key: false,
     incremental_sort: true,
     distinct_stops_early: false,
+    union_stops_early: false,
+    ungrouped: "PostgreSQL rejects this query",
+    date_functions_seek: false,
+    default_collation: "default",
     // Unless the database uses the C collation, which a dump does not tell.
     like_uses_any_index: false,
     derived_streams: true,

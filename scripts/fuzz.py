@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Checks the analyzer's claims against a real MySQL server using random queries.
+"""Checks the analyzer's claims against a real MySQL or MariaDB server using random queries.
 
 A claim that would change a query's result if acted on counts as wrong and fails
 the run. Disagreements about whether a LIMIT stops early are only counted, since
 the plans tried here are a sample.
 
-usage: scripts/fuzz.py [--container NAME] [--count N] [--seed N]
+usage: scripts/fuzz.py [--database mysql|mariadb] [--container NAME] [--count N] [--seed N]
 
-Needs a running MySQL 8 container that accepts root without a password:
+Needs a running container that accepts root without a password:
   docker run -d --rm --name weir-mysql -e MYSQL_ALLOW_EMPTY_PASSWORD=1 mysql:8.4
+  docker run -d --rm --name weir-mariadb -e MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1 mariadb:11.4
 
 The database `weir_fuzz_SEED` in that container is dropped and recreated, so runs
 with different seeds can share a server.
@@ -96,18 +97,22 @@ def generate(rng):
 
 
 def mysql(container, sql, database=""):
-    command = ["docker", "exec", "-i", container, "mysql", "-N", "--raw", "--force"]
+    client = "mariadb" if "mariadb" in container else "mysql"
+    command = ["docker", "exec", "-i", container, client, "-N", "--raw", "--force"]
     done = subprocess.run(command + ([database] if database else []), input=sql, text=True, capture_output=True)
     return done.stdout, done.stderr
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--container", default="weir-mysql")
+    parser.add_argument("--database", choices=["mysql", "mariadb"], default="mysql")
+    parser.add_argument("--container", help="defaults to weir-DATABASE; the name has to contain mariadb for MariaDB")
     parser.add_argument("--count", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--show-missed", action="store_true")
     args = parser.parse_args()
+    args.container = args.container or f"weir-{args.database}"
+    mariadb = args.database == "mariadb"
     rng = random.Random(args.seed)
     database = f"weir_fuzz_{args.seed}"
     queries = [generate(rng) for _ in range(args.count)]
@@ -118,7 +123,7 @@ def main():
         (tmp / "schema.sql").write_text(SCHEMA)
         (tmp / "queries.sql").write_text(";\n".join(q["sql"] for q in queries))
         report = json.loads(subprocess.run(
-            [ROOT / "target/debug/weir", "check", "--schema", tmp / "schema.sql", "--json", tmp / "queries.sql"],
+            [ROOT / "target/debug/weir", "check", "--database", args.database, "--schema", tmp / "schema.sql", "--json", tmp / "queries.sql"],
             check=True, capture_output=True, text=True).stdout)
     assert len(report) == len(queries)
 
@@ -154,6 +159,16 @@ def main():
         if inner != q["source"]:
             ask("outer", f"select count(*) from {q['source']}")
             ask("inner", f"select count(*) from {inner}")
+        if mariadb:
+            # Without hints for a join order: read the tables as written, and
+            # force one index at a time.
+            ask("plan", f"explain select {q['head']} from {q['source']}{q['tail']} limit 3")
+            for table, name in q["rels"]:
+                for index in INDEXES[table]:
+                    forced = re.sub(rf"\b{table} {name}\b", rf"{table} {name} force index ({index})", q["source"])
+                    for start in ("select", "select straight_join"):
+                        ask("plan", f"explain {start} {q['head']} from {forced}{q['tail']} limit 3")
+            continue
         for table, name in q["rels"]:
             for index in INDEXES[table]:
                 ask("plan", f"explain format=tree select /*+ JOIN_PREFIX({name}) INDEX({name} {index}) */ {q['head']} from {q['source']}{q['tail']} limit 3")
@@ -175,7 +190,9 @@ def main():
             continue
         for names in q["scans"]:
             claims["full-scan"] += 1
-            narrowed = lambda plan, name: re.search(rf"(lookup|range scan) on {name} using", plan)
+            narrowed = lambda plan, name: re.search(
+                rf"\t{name}\t(ref|eq_ref|range|const|ref_or_null|index_merge)\t" if mariadb
+                else rf"(lookup|range scan) on {name} using", plan)
             if any(all(narrowed(plan, n) for n in names) for plan in a["plan"]):
                 missed["full-scan, but MySQL used an index"] += 1
                 if args.show_missed:
@@ -194,11 +211,15 @@ def main():
             claims["outer-join-nullified"] += 1
             if a["outer"] != a["inner"]:
                 wrong.append(("outer-join-nullified, but the row counts differ", q))
-        # "Limit table size" means that removing duplicates stops early.
-        streams = any("Limit table size" in plan or not re.search(r"Sort|temporary|Materialize", plan, re.I)
+        # "Limit table size" means that removing duplicates stops early. MariaDB
+        # does not show it, so a temporary table for DISTINCT is left out.
+        if mariadb and q["head"].startswith("distinct"):
+            continue
+        streams = any("Limit table size" in plan
+                      or not re.search(r"Sort|temporary|Materialize|filesort|DERIVED", plan, re.I)
                       for plan in a["plan"])
         # An empty or one-row input needs no sort whatever the indexes are.
-        trivial = any(re.search(r"Zero rows|Rows fetched before execution", plan) for plan in a["plan"])
+        trivial = any(re.search(r"Zero rows|Rows fetched before execution|Impossible|no matching row|\tconst\t|\tsystem\t", plan) for plan in a["plan"])
         if q["group"] and int(a["groups"][0]) <= 1:
             continue  # One group needs no sort, yet still reads every row.
         if "limit-not-bounding" in codes:

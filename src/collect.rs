@@ -159,14 +159,45 @@ fn statements(log: &str) -> Vec<String> {
     found
 }
 
+/// Splits an entry into command and text. MySQL writes `2026-12-28T01:00:00Z` in
+/// front, MariaDB `261228  1:00:00`, or nothing if the second is the same.
 fn entry(line: &str) -> Option<(&str, &str)> {
     let (time, rest) = line.split_once('\t')?;
     let bytes = time.as_bytes();
-    if bytes.len() < 20 || bytes[4] != b'-' || bytes[10] != b'T' || !bytes[0].is_ascii_digit() {
-        return None;
-    }
+    let digits = |range: std::ops::Range<usize>| {
+        bytes
+            .get(range)
+            .is_some_and(|b| b.iter().all(u8::is_ascii_digit))
+    };
+    let mysql = bytes.len() >= 20 && digits(0..4) && bytes[4] == b'-' && bytes[10] == b'T';
+    let mariadb = bytes.len() == 15 && digits(0..6) && bytes[6] == b' ' && bytes[9] == b':';
+    let rest = match time {
+        "" => rest.strip_prefix('\t')?,
+        _ if mysql || mariadb => rest,
+        _ => return None,
+    };
     let (head, text) = rest.split_once('\t').unwrap_or((rest, ""));
     let (id, command) = head.trim_start().split_once(' ')?;
     id.parse::<u64>().ok()?;
-    Some((command.trim(), text))
+    let command = command.trim();
+    // A line of a query can look like an entry without a time.
+    let known = [
+        "Query",
+        "Execute",
+        "Prepare",
+        "Connect",
+        "Quit",
+        "Init DB",
+        "Close stmt",
+        "Reset stmt",
+        "Field List",
+        "Statistics",
+        "Ping",
+        "Change user",
+        "Long Data",
+        "Fetch",
+        "Set option",
+        "Reset connection",
+    ];
+    (!time.is_empty() || known.contains(&command)).then_some((command, text))
 }

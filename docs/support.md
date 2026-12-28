@@ -21,7 +21,7 @@ Only verified combinations are listed as supported.
 |---|---|---|---|---|
 | - | MySQL 8 | `mysqldump` | general log | Verified on 8.4 |
 | 1 | PostgreSQL 15 or later | `pg_dump` | JSON log | Verified on 17 |
-| 2 | MariaDB | `mysqldump` | general log | #17 |
+| 2 | MariaDB | `mariadb-dump` | general log | Verified on 11.4 |
 | 3 | SQL Server | undecided | Extended Events | #19 |
 | 4 | SQLite | `sqlite_schema` | undecided, it has no log | #18 |
 | Later | Oracle | | | |
@@ -71,6 +71,10 @@ Measured on MySQL 8.4 and PostgreSQL 17:
 | Text column compared with a number | Converts every row | Rejects the query |
 | Selected column fixed by a unique key other than the primary key | Accepted | Rejected |
 | CTE used twice | Merged into each use | Built once, without the conditions of either use |
+
+MariaDB 11.4 behaves like MySQL except in these points: a `UNION` reads every row
+before `LIMIT` applies, a column that is not grouped is accepted by default, and
+`date(c)` and `year(c)` can use an index on `c`.
 
 An answer for one is often wrong for the other, so these rules are kept in one
 place per database, and each has to be confirmed on a real server.

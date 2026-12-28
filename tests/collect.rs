@@ -2,7 +2,7 @@ use weir::catalog::Catalog;
 use weir::collect::collect;
 use weir::diff::{Match, find};
 use weir::lower::lower_script;
-use weir::rules::{MYSQL, POSTGRESQL};
+use weir::rules::{MARIADB, MYSQL, POSTGRESQL};
 
 const LOG: &str = "/usr/sbin/mysqld, Version: 8.4.13 (MySQL Community Server - GPL). started with:
 Tcp port: 3306  Unix socket: /var/run/mysqld/mysqld.sock
@@ -116,6 +116,28 @@ fn postgres_log() {
             "select id from t\nwhere s = 'a;b'",
             "select id from t where s like 'x%' and id = $2",
             "select id from t where s like '%it''s' and id = $2",
+        ]
+    );
+}
+
+#[test]
+fn mariadb_log() {
+    let log = "Time\t\t    Id Command\tArgument
+261228  3:10:49\t     7 Query\tcreate database lg
+\t\t     7 Init DB\tlg
+\t\t     7 Query\tselect id from t
+where s = 'it''s'
+\t\t     7 Prepare\tselect id from t where id = ?
+\t\t     7 Execute\tselect id from t where id = 3
+\t\t     7 Quit\t
+261228 13:10:50\t     8 Query\tselect s from t where id=7
+";
+    assert_eq!(
+        collect(&[log.to_string()], &MARIADB).queries,
+        [
+            "select id from t where id = 3",
+            "select id from t\nwhere s = 'it''s'",
+            "select s from t where id=7"
         ]
     );
 }

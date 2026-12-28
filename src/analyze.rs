@@ -366,7 +366,11 @@ impl Reporter<'_> {
             }
             Expr::Compare { left, right, .. } if filters => {
                 for (side, other) in [(left, right), (right, left)] {
-                    let wrapped = matches!(&**side, Expr::Call { name, .. } if name != ROW)
+                    let seeks = |name: &str| {
+                        self.cx.catalog.rules.date_functions_seek
+                            && access::DATE_FUNCTIONS.contains(&name)
+                    };
+                    let wrapped = matches!(&**side, Expr::Call { name, .. } if name != ROW && !seeks(name))
                         && !self.has_expression_index(side);
                     if wrapped && !side.columns().is_empty() && other.columns().is_empty() {
                         let message = format!("`{}` cannot use a plain index", self.show(expr));
@@ -565,18 +569,12 @@ impl Reporter<'_> {
         let own = input.relations();
         for c in loose.into_iter().filter(|c| own.contains(&c.rel)) {
             let name = print::column(&c, self.cx.relations);
-            let (message, note) = if postgres {
-                (
-                    format!("`{name}` is neither grouped nor fixed by a grouped primary key"),
-                    "PostgreSQL rejects this query",
-                )
+            let message = if postgres {
+                format!("`{name}` is neither grouped nor fixed by a grouped primary key")
             } else {
-                (
-                    format!("`{name}` is not determined by {clause}, so its value is arbitrary"),
-                    "ONLY_FULL_GROUP_BY rejects this query",
-                )
+                format!("`{name}` is not determined by {clause}, so its value is arbitrary")
             };
-            let notes = vec![note.into()];
+            let notes = vec![self.cx.catalog.rules.ungrouped.into()];
             self.add(Severity::Warning, "arbitrary-value", message, notes);
         }
     }
@@ -747,7 +745,7 @@ impl Reporter<'_> {
             };
             if !materialized {
                 // The branches of a UNION, or a subquery that streams.
-                if *distinct && !self.cx.catalog.rules.distinct_stops_early {
+                if *distinct && !self.cx.catalog.rules.union_stops_early {
                     reason = Some("UNION reads everything to remove duplicates".into());
                 }
                 if self.cx.catalog.rules.derived_streams {

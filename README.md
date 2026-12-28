@@ -5,8 +5,8 @@ Finds slow SQL queries before they are deployed.
 A weir is a low dam that measures how much water flows over it. This one reads
 the queries an application sends to its database.
 
-It reads the schema of a MySQL or PostgreSQL database and the statements sent to
-it and reports problems that follow
+It reads the schema of a MySQL, MariaDB or PostgreSQL database and the statements
+sent to it and reports problems that follow
 from the shape of the query. It uses no row counts and needs no database.
 
 ## Comparing two schemas
@@ -29,8 +29,8 @@ queries.sql:2 got worse
 ```
 
 A schema file holds `CREATE TABLE` statements or the output of
-`mysqldump --no-data`. With `--database postgresql` it is the output of
-`pg_dump --schema-only`. Without query files only the schemas are compared.
+`mysqldump --no-data`. `--database mariadb` takes that of `mariadb-dump --no-data`,
+and `--database postgresql` that of `pg_dump --schema-only`. Without query files only the schemas are compared.
 
 Only problems that the new schema adds are listed, so existing ones do not block
 anyone. The exit code is 1 if a query got worse, 0 if none did, and 2 on errors.
@@ -56,7 +56,7 @@ weir collect general.log > queries.sql
 ```
 
 Turn on the log of the server that the tests use, and this extracts every distinct
-statement from it. For MySQL that is the general log. For PostgreSQL 15 or later it
+statement from it. For MySQL and MariaDB that is the general log. For PostgreSQL 15 or later it
 is the JSON log with `log_statement = all`, read with `--database postgresql`.
 This works for any language and ORM. It misses
 queries that no test runs, and it does not know which line of code sent a query.
@@ -84,7 +84,7 @@ For PostgreSQL, `scripts/example-app.sh` shows the same steps.
 ```yaml
 - uses: CO0Ki3/weir@master
   with:
-    database: mysql  # or postgresql
+    database: mysql  # or mariadb, postgresql
     before-schema: base.sql
     after-schema: branch.sql
     before-log: base.log
@@ -124,8 +124,8 @@ warning[limit-not-bounding]: LIMIT 20 does not bound the rows read
   - all matching rows are sorted by `u.email`, `o.created_at` first: no single index spans them
 ```
 
-`examples/mysql` and `examples/postgresql` have one folder per kind of problem,
-each with its expected output.
+`examples` has a folder for each database, and in it one per kind of problem with
+its expected output.
 
 `--json` prints the plan and the diagnostics as JSON.
 

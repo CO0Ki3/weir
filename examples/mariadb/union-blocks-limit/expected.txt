@@ -1,0 +1,17 @@
+query loc("query.sql:3") {
+  $q0 = query {
+    %0 = scan @orders as orders
+    %1 = project %0, [orders.user_id]
+  }
+  $q1 = query {
+    %2 = scan @orders as orders#1
+    %3 = project %2, [orders#1.id]
+  }
+  %4 = union distinct $q0, $q1 as union
+  %5 = limit %4, 5
+  %6 = project %5, [union.user_id]
+}
+
+warning[limit-not-bounding]: LIMIT 5 does not bound the rows read
+  - UNION reads everything to remove duplicates
+

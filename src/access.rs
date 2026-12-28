@@ -8,6 +8,9 @@ use crate::print;
 use crate::rules::Other;
 use std::collections::BTreeSet;
 
+/// Functions that some databases turn into a range on their column.
+pub const DATE_FUNCTIONS: &[&str] = &["date", "year"];
+
 /// A prefix of an index that the conditions of a query can seek on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Path {
@@ -492,6 +495,23 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
     let mut add = |arg: &Expr, kind, others: &[&Expr]| {
         let column = match arg {
             Expr::Column(c) => c.clone(),
+            Expr::Call { name, args }
+                if cx.catalog.rules.date_functions_seek
+                    && DATE_FUNCTIONS.contains(&name.as_str())
+                    && args.first().is_some_and(|a| a.as_column().is_some()) =>
+            {
+                // `year(c) = 2026` is a range on `c`.
+                let column = args[0].as_column().expect("just checked").clone();
+                let constant = others.iter().all(|e| e.columns().is_empty());
+                if constant && own.contains(&column.rel) {
+                    out.push(Seek {
+                        column,
+                        kind: Kind::Range,
+                        sources: BTreeSet::new(),
+                    });
+                }
+                return;
+            }
             // An index on the same expression can serve this.
             Expr::Call { .. } => {
                 let rels: BTreeSet<RelId> = arg.columns().iter().map(|c| c.rel).collect();
