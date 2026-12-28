@@ -21,7 +21,25 @@ pub enum TypeClass {
 pub struct Column {
     pub name: String,
     pub class: TypeClass,
+    /// As written in the schema, such as `varchar(20)`.
+    pub data_type: String,
     pub nullable: bool,
+}
+
+impl Column {
+    pub fn collation(&self) -> Option<&str> {
+        match &self.class {
+            TypeClass::String(collation) => Some(collation),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub columns: Vec<String>,
+    pub table: String,
+    pub references: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +76,10 @@ pub struct Table {
     /// The primary key, if any, comes first and is named `PRIMARY`.
     pub indexes: Vec<Index>,
     pub fulltext: Vec<Vec<String>>,
+    /// Never used for reading, but unique ones still hold.
+    pub invisible: Vec<Index>,
+    pub foreign_keys: Vec<ForeignKey>,
+    pub partitioned: bool,
 }
 
 impl Table {
@@ -81,22 +103,53 @@ impl Catalog {
         self.tables.get(name)
     }
 
+    pub fn tables(&self) -> impl Iterator<Item = (&String, &Table)> {
+        self.tables.iter()
+    }
+
+    /// Reads `CREATE TABLE` statements, or a whole `mysqldump --no-data`.
     pub fn parse(sql: &str) -> Result<Catalog, String> {
         let mut catalog = Catalog::default();
-        for chunk in split_statements(sql)? {
+        for mut chunk in split_statements(sql)? {
             let at = chunk.line;
+            // Session settings and views do not change any table. A query on a
+            // view is reported as reading an unknown table.
+            if chunk.starts_with(&["SET"])
+                || chunk.starts_with(&["USE"])
+                || chunk.starts_with(&["LOCK"])
+                || chunk.starts_with(&["UNLOCK"])
+                || chunk.starts_with(&["DROP", "VIEW"])
+                || chunk.starts_with(&["CREATE", "DATABASE"])
+                || chunk.is_create_view()
+            {
+                continue;
+            }
+            let partitioned = chunk.cut_partitions();
+            let invisible = chunk.cut_invisible();
             match chunk.parse() {
                 Ok(Statement::CreateTable(create)) => {
                     let name = last_name(&create.name);
-                    let table = read_table(&create).map_err(|e| format!("line {at}: {e}"))?;
+                    let mut table = read_table(&create).map_err(|e| format!("line {at}: {e}"))?;
+                    table.partitioned = partitioned;
+                    let (hidden, usable) = std::mem::take(&mut table.indexes)
+                        .into_iter()
+                        .partition(|i| invisible.contains(&i.name.to_lowercase()));
+                    (table.invisible, table.indexes) = (hidden, usable);
                     if catalog.tables.insert(name.clone(), table).is_some() {
                         return Err(format!("line {at}: table `{name}` is defined twice"));
                     }
                 }
+                Ok(Statement::Drop {
+                    object_type: ast::ObjectType::Table,
+                    names,
+                    ..
+                }) => names.iter().for_each(|n| {
+                    catalog.tables.remove(&last_name(n));
+                }),
                 // Anything skipped here could change the schema, so refuse it.
                 Ok(other) => {
                     let text: String = other.to_string().chars().take(60).collect();
-                    return Err(format!("line {at}: only CREATE TABLE is supported: {text}"));
+                    return Err(format!("line {at}: statement is not supported: {text}"));
                 }
                 Err(e) => return Err(format!("line {at}: {e}")),
             }
@@ -146,10 +199,12 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
             .or(charset)
             .map(|c| full_collation(&c))
             .unwrap_or_else(|| default_collation.clone());
-        let class = classify(&def.data_type.to_string().to_lowercase(), collation);
+        let data_type = def.data_type.to_string().to_lowercase();
+        let class = classify(&data_type, collation);
         table.columns.push(Column {
             name,
             class,
+            data_type,
             nullable,
         });
     }
@@ -182,6 +237,16 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
                 table
                     .fulltext
                     .push(columns.into_iter().map(|p| p.column).collect())
+            }
+            TableConstraint::ForeignKey(k) => {
+                let list = |names: &[ast::Ident]| -> Vec<String> {
+                    names.iter().map(|n| n.value.to_lowercase()).collect()
+                };
+                table.foreign_keys.push(ForeignKey {
+                    columns: list(&k.columns),
+                    table: last_name(&k.foreign_table),
+                    references: list(&k.referred_columns),
+                })
             }
             _ => {}
         }
