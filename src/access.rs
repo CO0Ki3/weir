@@ -82,6 +82,9 @@ fn collect(root: &Op, cx: &Context, found: &mut Vec<Block>) {
     }
     found.push(block);
     op.walk(&mut |op| {
+        for query in op.derived() {
+            collect(query, cx, found);
+        }
         for expr in op.exprs() {
             expr.walk(&mut |e| {
                 if let Some(query) = e.subquery() {

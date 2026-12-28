@@ -218,6 +218,9 @@ impl Reporter<'_> {
             self.add(Severity::Warning, "outer-join-nullified", message, notes);
         }
         op.walk(&mut |op| {
+            for query in op.derived() {
+                self.query(query);
+            }
             if let Op::Unknown { reason, .. } = op {
                 self.add(Severity::Unknown, "not-understood", reason.clone(), vec![]);
             }
@@ -493,6 +496,9 @@ impl Reporter<'_> {
 
         let order = match aggregates.as_slice() {
             [] => self.order(source, &facts, sort, None),
+            // Removing duplicates keeps the order and stops at enough distinct rows.
+            // So does a UNION, but GROUP BY reads on.
+            [(_, true)] => self.order(source, &facts, sort, None),
             [(keys, _)] if keys.is_empty() => {
                 Order::Blocked("an aggregate without GROUP BY reads every matching row".into())
             }
@@ -501,6 +507,10 @@ impl Reporter<'_> {
             }
             [(keys, _)] => self.order(source, &facts, sort, Some(keys)),
             _ => Order::Blocked("GROUP BY and DISTINCT both have to finish first".into()),
+        };
+        let order = match (order, self.built_in_full(source)) {
+            (Order::Free | Order::Index { .. }, Some(reason)) => Order::Blocked(reason),
+            (order, _) => order,
         };
         let reason = match order {
             Order::Free | Order::Index { .. } => return,
@@ -538,6 +548,31 @@ impl Reporter<'_> {
         }
         let message = format!("{limit} does not bound the rows read");
         self.add(Severity::Warning, "limit-not-bounding", message, notes);
+    }
+
+    /// Why the first row of `source` has to wait for a derived table.
+    fn built_in_full(&self, source: &Op) -> Option<String> {
+        let mut reason = None;
+        source.walk(&mut |op| {
+            let Op::Derived {
+                rel,
+                queries,
+                materialized: true,
+                ..
+            } = op
+            else {
+                return;
+            };
+            let limited = |q: &Op| match q {
+                Op::Project { input, .. } => matches!(**input, Op::Limit { .. }),
+                other => matches!(other, Op::Limit { .. }),
+            };
+            // A LIMIT inside is judged on its own.
+            if !queries.iter().all(limited) {
+                reason = Some(format!("`{}` is built in full first", self.name(*rel)));
+            }
+        });
+        reason
     }
 
     /// Looks for one index that yields `sort`, followed by `group` in any order.
@@ -621,7 +656,11 @@ impl Reporter<'_> {
         }
 
         let all = needed.iter().map(|(c, _)| c).chain(&grouped);
-        if let Some(c) = all.clone().find(|c| self.cx.table(c.rel).is_none()) {
+        // A derived table is known to have no index with an order.
+        let unknown = |c: &&ColumnRef| {
+            self.cx.table(c.rel).is_none() && self.cx.relations[c.rel.0].columns.is_none()
+        };
+        if let Some(c) = all.clone().find(unknown) {
             let name = self.name(c.rel);
             return Order::Undecided(format!("the indexes of `{name}` are not known"));
         }
