@@ -124,6 +124,7 @@ warning[limit-not-bounding]: LIMIT 30 does not bound the rows read
 | `full-scan` | No index narrows a table the query restricts |
 | `index-lost` | Only from `diff`: an index the query could seek on is gone |
 | `missing-value` | `INSERT` that leaves out a required column or has the wrong number of values |
+| `generated-column` | A write that gives a value to a generated column |
 | `missing-index` | `FORCE INDEX` or similar names an index that is gone |
 | `redundant-aggregate` | `GROUP BY` or `DISTINCT` where every group has one row |
 | `arbitrary-value` | A selected column that `GROUP BY` does not determine |

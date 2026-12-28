@@ -26,7 +26,20 @@ impl<'a> Context<'a> {
     }
 
     pub fn class(&self, c: &ColumnRef) -> Option<&'a TypeClass> {
-        Some(&self.table(c.rel)?.column(&c.name)?.class)
+        if let Some(table) = self.table(c.rel) {
+            return Some(&table.column(&c.name)?.class);
+        }
+        let derived = &self.relations[c.rel.0];
+        let at = derived
+            .columns
+            .as_ref()?
+            .iter()
+            .position(|n| *n == c.name)?;
+        self.class(derived.origins.get(at)?.as_ref()?)
+    }
+
+    pub fn is_shared(&self, op: &Op) -> bool {
+        op.relations().iter().any(|r| self.relations[r.0].shared)
     }
 }
 
@@ -226,8 +239,15 @@ impl Facts {
             } => {
                 self.collect(left, cx);
                 self.optional.extend(right.relations());
-                if let (Op::Scan { rel }, Some(on)) = (&**right, on) {
-                    self.at_most_one_match(*rel, on, cx);
+                // A merged derived table can bring its own conditions.
+                let mut conditions: Vec<&Expr> = on.iter().collect();
+                let mut inner = &**right;
+                while let Op::Filter { input, predicate } = inner {
+                    conditions.push(predicate);
+                    inner = input;
+                }
+                if let Op::Scan { rel } = inner {
+                    self.at_most_one_match(*rel, &conditions, cx);
                 }
             }
             _ => {}
@@ -236,13 +256,14 @@ impl Facts {
 
     /// If the ON clause pins a unique key of `rel`, each left row has at most
     /// one match, decided by the left columns that the clause reads.
-    fn at_most_one_match(&mut self, rel: RelId, on: &Expr, cx: &Context) {
-        if !is_pure(on) {
+    fn at_most_one_match(&mut self, rel: RelId, on: &[&Expr], cx: &Context) {
+        if !on.iter().all(|e| is_pure(e)) {
             return;
         }
         let mut local = Facts::default();
-        local.assume(on, cx);
-        let from: Columns = on.columns().into_iter().filter(|c| c.rel != rel).collect();
+        on.iter().for_each(|e| local.assume(e, cx));
+        let read = on.iter().flat_map(|e| e.columns());
+        let from: Columns = read.filter(|c| c.rel != rel).collect();
         let pinned = local.closure(&from);
         // Inside a match the ON clause holds, so its NOT NULL facts apply.
         if let Some(key) = local

@@ -27,6 +27,8 @@ pub struct Column {
     pub nullable: bool,
     /// MySQL can fill it in: a default, AUTO_INCREMENT, or a generated value.
     pub has_default: bool,
+    /// Computed by MySQL, which rejects any other value.
+    pub generated: bool,
 }
 
 impl Column {
@@ -177,6 +179,7 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
         let name = def.name.value.to_lowercase();
         let mut nullable = true;
         let mut has_default = false;
+        let mut generated = false;
         let mut collation = None;
         let mut charset = None;
         for option in &def.options {
@@ -195,7 +198,8 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
             };
             match &option.option {
                 ColumnOption::NotNull => nullable = false,
-                ColumnOption::Default(_) | ColumnOption::Generated { .. } => has_default = true,
+                ColumnOption::Default(_) => has_default = true,
+                ColumnOption::Generated { .. } => (generated, has_default) = (true, true),
                 ColumnOption::DialectSpecific(tokens) => {
                     let auto = |t: &Token| t.to_string().eq_ignore_ascii_case("auto_increment");
                     has_default |= tokens.iter().any(auto);
@@ -215,12 +219,15 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
             .unwrap_or_else(|| default_collation.clone());
         let data_type = def.data_type.to_string().to_lowercase();
         let class = classify(&data_type, collation);
+        let is_enum = data_type.starts_with("enum");
         table.columns.push(Column {
             name,
             class,
             data_type,
             nullable,
-            has_default,
+            // An ENUM falls back to its first member even if it is NOT NULL.
+            has_default: has_default || is_enum,
+            generated,
         });
     }
 

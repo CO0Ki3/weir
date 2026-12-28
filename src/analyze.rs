@@ -149,6 +149,35 @@ impl Reporter<'_> {
         for column in &write.columns {
             self.expr(column, false);
         }
+        let kind = write.kind.name();
+        let every: Vec<&str> = match (write.kind, write.tables.as_slice()) {
+            (WriteKind::Insert | WriteKind::Replace, [table]) if write.columns.is_empty() => {
+                let table = self.cx.catalog.table(table);
+                let columns = table.into_iter().flat_map(|t| &t.columns);
+                columns.map(|c| c.name.as_str()).collect()
+            }
+            _ => vec![],
+        };
+        let named = write
+            .columns
+            .iter()
+            .map(|c| c.as_column().map(|c| c.name.as_str()));
+        // `INSERT INTO t () VALUES ()` gives nothing at all.
+        let implied = every
+            .iter()
+            .map(|c| Some(*c))
+            .filter(|_| write.width != Some(0));
+        let given: Vec<Option<&str>> = named.chain(implied).collect();
+        for (i, name) in given.iter().enumerate() {
+            let Some(name) = name else { continue };
+            let mut tables = write.tables.iter().filter_map(|t| self.cx.catalog.table(t));
+            let generated = tables.any(|t| t.column(name).is_some_and(|c| c.generated));
+            if generated && !write.defaulted.contains(&i) {
+                let message = format!("{kind} sets the generated column `{name}`");
+                let notes = vec!["MySQL rejects any value but DEFAULT".into()];
+                self.add(Severity::Warning, "generated-column", message, notes);
+            }
+        }
         if !matches!(write.kind, WriteKind::Insert | WriteKind::Replace) {
             return;
         }
@@ -163,7 +192,6 @@ impl Reporter<'_> {
             self.add(Severity::Unknown, "not-understood", message, vec![]);
             return;
         };
-        let kind = write.kind.name();
         let expected = match write.columns.len() {
             0 => table.columns.len(),
             named => named,
@@ -173,17 +201,11 @@ impl Reporter<'_> {
             let notes = vec!["MySQL rejects this statement".into()];
             self.add(Severity::Warning, "missing-value", message, notes);
         }
-        if write.columns.is_empty() {
+        if write.ignore || (write.columns.is_empty() && write.width != Some(0)) {
             return;
         }
-        let given: BTreeSet<&str> = write
-            .columns
-            .iter()
-            .filter_map(|c| c.as_column())
-            .map(|c| c.name.as_str())
-            .collect();
         for c in table.columns.iter().filter(|c| c.is_required()) {
-            if !given.contains(c.name.as_str()) {
+            if !given.contains(&Some(c.name.as_str())) {
                 let message = format!("{kind} gives no value for `{name}.{}`", c.name);
                 let notes = vec![
                     "the column is NOT NULL without a default, so MySQL rejects this in strict \
@@ -206,7 +228,9 @@ impl Reporter<'_> {
         self.limit(&op);
         self.aggregate(&op);
         self.full_scans(&op);
-        for n in nullified {
+        // Another use of the same CTE may need what looks redundant in this one.
+        let shared = self.cx.is_shared(&op);
+        for n in nullified.into_iter().filter(|_| !shared) {
             let message = format!(
                 "LEFT JOIN on `{}` behaves as an INNER JOIN",
                 self.name(n.rel)
@@ -420,6 +444,9 @@ impl Reporter<'_> {
         let clause = if distinct { "DISTINCT" } else { "GROUP BY" };
 
         if !keys.is_empty() && facts.is_unique(&columns, input, &self.cx) {
+            if self.cx.is_shared(input) {
+                return;
+            }
             let message = format!("{clause} does nothing: every group has exactly one row");
             let mut notes = vec!["proved from the unique keys and the join conditions".into()];
             if !distinct {
@@ -463,7 +490,8 @@ impl Reporter<'_> {
 
     fn limit(&mut self, op: &Op) {
         let mut op = op;
-        if let Op::Project { input, .. } = op {
+        // Two for INSERT ... SELECT ... ON DUPLICATE KEY UPDATE.
+        while let Op::Project { input, .. } = op {
             op = input;
         }
         let Op::Limit { input, count, .. } = op else {
@@ -529,7 +557,8 @@ impl Reporter<'_> {
         let mut notes = vec![reason];
         if let [(keys, distinct)] = aggregates.as_slice() {
             let columns: Columns = keys.iter().filter_map(|k| k.as_column().cloned()).collect();
-            if !keys.is_empty() && facts.is_unique(&columns, source, &self.cx) {
+            let removable = !keys.is_empty() && !self.cx.is_shared(source);
+            if removable && facts.is_unique(&columns, source, &self.cx) {
                 let clause = if *distinct { "DISTINCT" } else { "GROUP BY" };
                 let sort: Vec<SortKey> = sort.iter().map(ungroup).collect();
                 notes.push(match self.order(source, &facts, &sort, None) {
