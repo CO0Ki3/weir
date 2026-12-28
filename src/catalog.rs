@@ -376,6 +376,10 @@ impl Catalog {
             {
                 continue;
             }
+            // How mysqldump, unlike mariadb-dump, writes a sequence of MariaDB.
+            if chunk.is_sequence() {
+                continue;
+            }
             let partitioned = chunk.cut_partitions();
             chunk.cut_versioning();
             let invisible = chunk.cut_invisible();

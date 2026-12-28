@@ -1074,6 +1074,16 @@ impl Chunk {
         at.is_some()
     }
 
+    /// `CREATE TABLE s (...) ENGINE=InnoDB SEQUENCE=1`
+    pub fn is_sequence(&self) -> bool {
+        let depths = self.depths();
+        let mut words = self
+            .words()
+            .filter(|(i, w)| w == "SEQUENCE" && depths[*i] == 0);
+        self.starts_with(&["CREATE", "TABLE"])
+            && words.any(|(i, _)| matches!(self.beside(i, false), Some((_, Token::Eq))))
+    }
+
     /// Removes `WITH SYSTEM VERSIONING` of MariaDB from the end.
     pub fn cut_versioning(&mut self) {
         let depths = self.depths();

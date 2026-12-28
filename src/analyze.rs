@@ -85,6 +85,7 @@ pub fn analyze(statement: &Statement, catalog: &Catalog) -> Vec<Diagnostic> {
         statement,
         found: vec![],
         visited: vec![],
+        scanned: BTreeSet::new(),
     };
     out.query(&statement.root);
     if let Some(write) = &statement.write {
@@ -102,6 +103,8 @@ struct Reporter<'a> {
     statement: &'a Statement,
     found: Vec<Diagnostic>,
     visited: Vec<BTreeSet<RelId>>,
+    /// Tables of the current query that no condition narrows by an index.
+    scanned: BTreeSet<RelId>,
 }
 
 struct Arrival<'a> {
@@ -301,7 +304,8 @@ impl Reporter<'_> {
         self.limit(&op);
         self.numbered(&op);
         self.aggregate(&op);
-        self.full_scans(&op);
+        let scanned = self.full_scans(&op);
+        let around = std::mem::replace(&mut self.scanned, scanned);
         // Another use of the same CTE may need what looks redundant in this one.
         let shared = self.cx.is_shared(&op);
         for n in nullified.into_iter().filter(|_| !shared) {
@@ -346,6 +350,17 @@ impl Reporter<'_> {
                 expr.walk(&mut |e| self.expr(e, filters));
             }
         });
+        self.scanned = around;
+    }
+
+    /// How much it matters that no index serves this condition: little if
+    /// another one narrows the table already.
+    fn urgency(&self, condition: &Expr) -> Severity {
+        let mut rels = condition.columns().into_iter().map(|c| c.rel);
+        match rels.any(|r| self.scanned.contains(&r)) {
+            true => Severity::Warning,
+            false => Severity::Info,
+        }
     }
 
     /// PostgreSQL has no operator between unrelated types.
@@ -459,7 +474,17 @@ impl Reporter<'_> {
                              with a computed range instead"
                                 .into(),
                         ];
-                        self.add(Severity::Warning, "wrapped-column", message, notes);
+                        // An index further on in the same lookup counts as well.
+                        let indexed = side.columns().iter().any(|c| {
+                            let indexes = self.cx.table(c.rel).into_iter().flat_map(|t| &t.indexes);
+                            indexes.flat_map(|i| &i.seek).any(|s| s.key == c.name)
+                        });
+                        let urgency = if indexed {
+                            Severity::Warning
+                        } else {
+                            self.urgency(expr)
+                        };
+                        self.add(urgency, "wrapped-column", message, notes);
                     }
                 }
             }
@@ -526,7 +551,7 @@ impl Reporter<'_> {
             ));
         }
         let message = format!("`{}` cannot use a plain index", self.show(expr));
-        self.add(Severity::Warning, "unindexable-pattern", message, notes);
+        self.add(self.urgency(expr), "unindexable-pattern", message, notes);
     }
 
     fn or(&mut self, expr: &Expr, args: &[Expr]) {
@@ -553,7 +578,7 @@ impl Reporter<'_> {
         } else {
             let note =
                 "not every branch has an index, so this only filters rows after they are read";
-            (Severity::Warning, note)
+            (self.urgency(expr), note)
         };
         let columns: Vec<String> = branches
             .iter()
@@ -742,13 +767,18 @@ impl Reporter<'_> {
         }
     }
 
-    fn full_scans(&mut self, op: &Op) {
-        for scan in access::of_block(op, &self.cx).scans {
+    /// Reports them and returns their tables.
+    fn full_scans(&mut self, op: &Op) -> BTreeSet<RelId> {
+        let scans = access::of_block(op, &self.cx).scans;
+        let found = scans.iter().filter(|s| s.avoidable);
+        let found = found.flat_map(|s| s.rels.clone()).collect();
+        for scan in scans {
             if scan.avoidable {
                 let d = full_scan(&scan, self.statement, self.cx.catalog.rules);
                 self.add(d.severity, d.code, d.message, d.notes);
             }
         }
+        found
     }
 
     /// PostgreSQL looks at primary keys only, one table at a time.
@@ -900,9 +930,8 @@ impl Reporter<'_> {
             }
             // Sorted by the distinct columns first, duplicates are neighbors.
             [(keys, true)] if starts_with_all(sort, keys) => self.order(source, &facts, sort, None),
-            [(keys, _)] if keys.is_empty() => {
-                Order::Blocked("an aggregate without GROUP BY reads every matching row".into())
-            }
+            // One row comes out, so the LIMIT asks for nothing.
+            [(keys, _)] if keys.is_empty() => Order::Free,
             // The first match is the only distinct row.
             [(keys, true)] if is_single_group(keys, &facts) => Order::Free,
             [(keys, _)] if is_single_group(keys, &facts) => {
