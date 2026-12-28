@@ -76,6 +76,7 @@ impl Method {
 pub struct IndexPart {
     pub column: String,
     pub desc: bool,
+    pub nulls_first: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +262,7 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
                 parts: vec![IndexPart {
                     column: name.clone(),
                     desc: false,
+                    nulls_first: true,
                 }],
                 complete: true,
                 method: Method::Ordered,
@@ -388,6 +390,8 @@ fn read_index(
         parts.push(IndexPart {
             column: ident.value.to_lowercase(),
             desc,
+            // MySQL sorts NULL as the smallest value.
+            nulls_first: !desc,
         });
     }
     let complete = parts.len() == columns.len();

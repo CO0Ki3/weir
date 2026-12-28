@@ -191,6 +191,7 @@ fn constraint_index(
             .map(|k| IndexPart {
                 column: k.clone(),
                 desc: false,
+                nulls_first: false,
             })
             .collect(),
         complete: true,
@@ -215,55 +216,32 @@ fn read_index(create: &ast::CreateIndex, table: &str, catalog: &Catalog) -> Inde
         Some(_) => Method::Search,
     };
     let mut parts = vec![];
-    let mut whole = method == Method::Ordered;
+    let mut whole = true;
     let mut seek = vec![];
     for column in &create.columns {
         let part = &column.column;
         let desc = matches!(part.options.sort, Some(ast::OrderBySort::Desc));
         let class = column.operator_class.as_ref().map(last_name);
-        let pattern = class.as_ref().is_some_and(|c| c.ends_with("_pattern_ops"));
         let key = match &part.expr {
             ast::Expr::Identifier(i) => i.value.to_lowercase(),
             other => print::key(&lower_expression(other, table, catalog)),
         };
-        // PostgreSQL sorts NULL as the largest value unless told otherwise, and
-        // a query without NULLS FIRST or LAST expects just that.
-        let usual = part.options.nulls_first.is_none_or(|first| first == desc);
-        whole &= matches!(part.expr, ast::Expr::Identifier(_)) && class.is_none() && usual;
+        let label = column.to_string().replace('"', "").to_lowercase();
+        // Only plain columns prove uniqueness and give an order that a query
+        // can ask for by name.
+        whole &= matches!(part.expr, ast::Expr::Identifier(_)) && class.is_none();
         if whole {
             parts.push(IndexPart {
                 column: key.clone(),
                 desc,
+                nulls_first: part.options.nulls_first.unwrap_or(desc),
             });
         }
-        let label = column.to_string().replace('"', "").to_lowercase();
         seek.push(SeekPart {
             key,
             label,
-            pattern,
+            pattern: class.is_some_and(|c| c.ends_with("_pattern_ops")),
         });
-    }
-    let columns_only = create
-        .columns
-        .iter()
-        .all(|c| matches!(c.column.expr, ast::Expr::Identifier(_)));
-    if columns_only && create.unique {
-        // Uniqueness does not depend on the order or the operator class.
-        parts = seek
-            .iter()
-            .map(|s| IndexPart {
-                column: s.key.clone(),
-                desc: false,
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .zip(&create.columns)
-            .map(|(p, c)| IndexPart {
-                desc: matches!(c.column.options.sort, Some(ast::OrderBySort::Desc)),
-                ..p
-            })
-            .collect();
-        whole = true;
     }
     Index {
         name: create
@@ -273,7 +251,7 @@ fn read_index(create: &ast::CreateIndex, table: &str, catalog: &Catalog) -> Inde
             .unwrap_or_else(|| "(unnamed)".into()),
         primary: false,
         unique: create.unique,
-        complete: whole && parts.len() == seek.len(),
+        complete: whole,
         parts,
         seek,
         method,

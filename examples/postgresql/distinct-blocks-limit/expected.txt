@@ -1,0 +1,10 @@
+query loc("query.sql:2") {
+  %0 = scan @orders as orders
+  %1 = distinct %0, [orders.status]
+  %2 = limit %1, 5
+  %3 = project %2, [orders.status]
+}
+
+warning[limit-not-bounding]: LIMIT 5 does not bound the rows read
+  - all matching rows are grouped by `orders.status` first: no index gives it
+

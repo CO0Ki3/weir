@@ -1,0 +1,9 @@
+query loc("query.sql:3") {
+  %0 = scan @products as products
+  %1 = filter %0, products.name like 'Desk%'
+  %2 = project %1, [products.id]
+}
+
+warning[full-scan]: no index can narrow the read of `products`
+  - no index narrows the first read by: products.name
+

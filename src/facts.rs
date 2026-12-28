@@ -340,8 +340,10 @@ impl Facts {
             } => {
                 matches!(class, TypeClass::Integer | TypeClass::Decimal)
             }
-            // A number bound against a string column would match many strings.
-            Expr::Param { .. } => !matches!(class, TypeClass::String(_)),
+            // MySQL would match many strings with a number bound here.
+            Expr::Param { .. } => {
+                cx.catalog.rules.is_postgres() || !matches!(class, TypeClass::String(_))
+            }
             Expr::Scalar { query } => is_pure(source) && scalar_class(query, cx) == Some(class),
             _ => false,
         };
@@ -358,7 +360,8 @@ impl Facts {
         };
         let mut keys = vec![];
         let indexes = table.indexes.iter().chain(&table.invisible);
-        for index in indexes.filter(|i| i.unique && i.complete) {
+        // A partial index leaves the other rows out.
+        for index in indexes.filter(|i| i.unique && i.complete && i.predicate.is_none()) {
             let key: Columns = index
                 .parts
                 .iter()
@@ -368,7 +371,9 @@ impl Facts {
                 })
                 .collect();
             let solid = key.iter().all(|c| {
-                table.column(&c.name).is_some_and(|c| !c.nullable) || self.not_null.contains(c)
+                !index.nulls_distinct
+                    || table.column(&c.name).is_some_and(|c| !c.nullable)
+                    || self.not_null.contains(c)
             });
             if solid {
                 keys.push(key);

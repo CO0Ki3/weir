@@ -1,0 +1,10 @@
+schema changes
+  index orders.idx_user (user_id) was dropped
+
+query.sql:2 got worse
+  select id, total from orders where user_id = 7
+  index orders.idx_user (user_id) was dropped
++ warning[full-scan]: no index can narrow the read of `orders`
+  - no index narrows the first read by: orders.user_id
+
+1 queries compared, 1 got worse

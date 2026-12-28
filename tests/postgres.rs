@@ -92,14 +92,14 @@ fn indexes_keep_what_limits_their_use() {
         describe("users", "trg"),
         "(email public.gin_trgm_ops) using a search method"
     );
-    // NULLS LAST is not the order that `ORDER BY created_at DESC` asks for.
     let recent = catalog
         .table("orders")
         .unwrap()
         .indexes
         .iter()
         .find(|i| i.name == "recent");
-    assert_eq!(recent.unwrap().parts.len(), 1);
+    let made = &recent.unwrap().parts[1];
+    assert!(made.desc && !made.nulls_first);
 }
 
 #[test]
@@ -120,4 +120,118 @@ fn a_changed_condition_is_a_change() {
 fn unknown_statements_are_refused_with_their_line() {
     let error = Catalog::parse_postgres("SET a = 1;\nTRUNCATE x;").unwrap_err();
     assert!(error.starts_with("line 2"), "{error}");
+}
+
+fn codes(schema: &str, sql: &str) -> Vec<&'static str> {
+    let catalog = Catalog::parse_postgres(schema).unwrap();
+    let statements = weir::lower::lower_script(sql, "q.sql", &catalog).unwrap();
+    let found = weir::analyze::analyze(&statements[0], &catalog);
+    found.iter().map(|d| d.code).collect()
+}
+
+const T: &str = "
+create table t (id int primary key, a int not null, b int, s text not null, on_sale boolean not null, tags text[]);
+create table o (id int primary key, t_id int not null, k int);
+create index ia on t (a);
+create index low on t (lower(s));
+create index sale on t (on_sale);
+create index tags on t using gin (tags);
+create index live on t (s) where b is null;
+create index ot on o (t_id);";
+
+#[test]
+fn conditions_that_an_index_serves() {
+    for sql in [
+        "select id from t where a = any ($1)",
+        "select id from t where a = any (array[1, 2])",
+        "select id from t where lower(s) = 'a'",
+        "select id from t where lower(s::text) = 'a'::text",
+        "select id from t where on_sale",
+        "select id from t where not on_sale",
+        "select id from t where tags @> array['x']",
+        "select id from t where s = 'a' and b is null",
+        "update t set b = o.k from o where o.t_id = t.id and t.a = 1",
+        "delete from t using o where o.t_id = t.id and o.id = 1",
+    ] {
+        assert!(codes(T, sql).is_empty(), "{sql}: {:?}", codes(T, sql));
+    }
+}
+
+#[test]
+fn conditions_that_no_index_serves() {
+    for sql in [
+        "select id from t where s = 'a'",
+        "select id from t where s = 'a' and b = 1",
+        "select id from t where a is not distinct from 1",
+        "delete from t where b = 1",
+    ] {
+        assert_eq!(codes(T, sql), ["full-scan"], "{sql}");
+    }
+    assert_eq!(
+        codes(T, "select id from t where s ilike 'a%'"),
+        ["full-scan", "unindexable-pattern"]
+    );
+    assert_eq!(
+        codes(T, "select id from t where s ~ '^a'"),
+        ["full-scan", "unindexable-pattern"]
+    );
+}
+
+#[test]
+fn sorting_the_rest_in_batches_keeps_a_limit_bounded() {
+    assert!(codes(T, "select id from t order by a, s limit 5").is_empty());
+    assert_eq!(
+        codes(T, "select id from t order by s, a limit 5"),
+        ["limit-not-bounding"]
+    );
+    // The index has NULL last and is read forwards, or first and backwards.
+    let nullable = "create table n (id int primary key, a int); create index ia on n (a);";
+    assert!(codes(nullable, "select id from n order by a limit 5").is_empty());
+    assert!(codes(nullable, "select id from n order by a desc limit 5").is_empty());
+    assert_eq!(
+        codes(
+            nullable,
+            "select id from n order by a desc nulls last limit 5"
+        ),
+        ["limit-not-bounding"]
+    );
+    assert!(
+        codes(
+            T,
+            "select distinct on (a) a, s from t order by a, id limit 5"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn writes() {
+    let schema =
+        "create table w (id int generated always as identity primary key, a int not null, b int);";
+    // The rest gets defaults, which PostgreSQL allows without a column list.
+    assert!(codes(schema, "insert into w values (default, 1)").is_empty());
+    assert_eq!(
+        codes(schema, "insert into w values (default)"),
+        ["missing-value"]
+    );
+    assert_eq!(
+        codes(schema, "insert into w default values"),
+        ["missing-value"]
+    );
+    assert_eq!(
+        codes(schema, "insert into w (id, a) values (1, 1)"),
+        ["generated-column"]
+    );
+    assert!(codes(schema, "insert into w (a) values (1) on conflict (id) do update set b = excluded.b returning id").is_empty());
+    assert_eq!(
+        codes(
+            schema,
+            "insert into w (a) values (1) on conflict (a) do nothing"
+        ),
+        ["missing-index"]
+    );
+    assert_eq!(
+        codes(schema, "insert into w (a) values (1) returning nope"),
+        ["not-understood"]
+    );
 }

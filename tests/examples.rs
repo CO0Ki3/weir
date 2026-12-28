@@ -14,7 +14,7 @@ fn folders(parent: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn run(example: &Path) -> String {
+fn run(database: &str, example: &Path) -> String {
     let args: &[&str] = if example.join("schema.sql").exists() {
         &["check", "--schema", "schema.sql", "query.sql"]
     } else {
@@ -29,6 +29,7 @@ fn run(example: &Path) -> String {
     };
     let output = Command::new(env!("CARGO_BIN_EXE_weir"))
         .args(args)
+        .args(["--database", database])
         .current_dir(example)
         .output();
     let output = output.unwrap();
@@ -47,7 +48,8 @@ fn examples_give_the_expected_output() {
     for database in folders(&root).into_iter().filter(|p| !p.ends_with("apps")) {
         for example in folders(&database) {
             let expected = example.join("expected.txt");
-            let actual = run(&example);
+            let name = database.file_name().unwrap().to_str().unwrap();
+            let actual = run(name, &example);
             if std::env::var_os("UPDATE_EXAMPLES").is_some() {
                 std::fs::write(&expected, &actual).unwrap();
             }
