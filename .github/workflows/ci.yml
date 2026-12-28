@@ -60,6 +60,7 @@ jobs:
           - { app: activerecord, database: postgresql }
           - { app: eloquent, database: postgresql }
           - { app: efcore, database: postgresql }
+          - { app: efcore, database: sqlserver }
     steps:
       - uses: actions/checkout@v4
       - if: matrix.app == 'hibernate-liquibase'
@@ -110,5 +111,10 @@ jobs:
       - run: test "${{ steps.weir.outcome }}" = failure
       # Failing for another reason would look the same.
       - run: grep -q "1 got worse" "$RUNNER_TEMP/weir-report.txt"
+      # The example maps a varchar column as Unicode, a common mistake.
+      - if: matrix.database == 'sqlserver'
+        run: |
+          "$RUNNER_TEMP/weir/release/weir" collect --database sqlserver base.log > queries.sql
+          "$RUNNER_TEMP/weir/release/weir" check --database sqlserver --schema base.sql queries.sql | grep -q converted-column
       - if: contains(fromJSON('["activerecord", "hibernate-liquibase"]'), matrix.app)
         run: grep -qE "from (app.rb|App.java):" "$RUNNER_TEMP/weir-report.txt"

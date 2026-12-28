@@ -39,6 +39,7 @@ SQL, such as MongoDB, are out of scope: the analysis depends on relational plans
 | 2 | Drizzle, Prisma, TypeORM, each with its own migrations, on PostgreSQL | Verified |
 | 3 | SQLAlchemy with Alembic, Django, on PostgreSQL | Verified |
 | 4 | EF Core, Active Record, Eloquent, each with its own migrations, on PostgreSQL | Verified |
+| 4 | EF Core with its migrations, on SQL Server | Verified |
 | 5 | GORM with goose, on PostgreSQL | Verified |
 
 Within Node.js and Python the order follows weekly downloads, read from the npm

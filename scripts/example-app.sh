@@ -2,7 +2,7 @@
 # Migrates and runs an application from examples/apps on a throwaway server,
 # once for each side, and leaves the four files that the action takes.
 #
-# usage: scripts/example-app.sh APP mysql|postgresql
+# usage: scripts/example-app.sh APP mysql|postgresql|sqlserver
 set -euo pipefail
 
 app=examples/apps/$1
@@ -60,5 +60,20 @@ case "$database" in
       docker exec db pg_dump -U postgres --schema-only "$side" > "$side.sql"
     done
     ;;
-  *) echo "usage: $0 APP mysql|postgresql" >&2; exit 2 ;;
+  sqlserver)
+    export DB_PASSWORD=Weir_test_1
+    docker run -d --rm --name db -p 1433:1433 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$DB_PASSWORD" \
+      mcr.microsoft.com/mssql/server:2022-latest
+    query() { docker exec -i db /opt/mssql-tools18/bin/sqlcmd -b -I -C -S localhost -U sa -P "$DB_PASSWORD" "$@"; }
+    wait_for query -Q "select 1"
+    query -Q "create database base; create database branch"
+    query -i /dev/stdin < scripts/mssql-log-start.sql
+    for side in base branch; do run 127.0.0.1:1433 sa "$side"; done
+    for side in base branch; do
+      # Each file holds only what its own database received.
+      query -d "$side" -y 0 -i /dev/stdin < scripts/mssql-log-read.sql > "$side.log"
+      query -d "$side" -y 0 -i /dev/stdin < scripts/mssql-schema.sql > "$side.sql"
+    done
+    ;;
+  *) echo "usage: $0 APP mysql|postgresql|sqlserver" >&2; exit 2 ;;
 esac
