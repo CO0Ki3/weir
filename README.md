@@ -59,6 +59,38 @@ queries that no test runs, and it does not know which line of code sent a query.
 
 `examples/hibernate-liquibase` is an application to try it with.
 
+## Running on pull requests
+
+Weir only needs two schema dumps and two general logs, so your workflow keeps
+its own way to migrate and test. Do this once for the base commit and once for
+the pull request, then hand over the four files:
+
+```yaml
+# A MySQL container named db, and `$side` as base or branch
+- run: |
+    docker exec db mysql -e "create database $side; set global general_log_file = '/var/lib/mysql/$side.log'; set global general_log = on"
+    # run your migrations and tests against the database here
+    docker exec db mysql -e "set global general_log = off"
+    docker exec db cat "/var/lib/mysql/$side.log" > "$side.log"
+    docker exec db mysqldump --no-data "$side" > "$side.sql"
+```
+
+```yaml
+- uses: CO0Ki3/weir@master
+  with:
+    before-schema: base.sql
+    after-schema: branch.sql
+    before-log: base.log
+    after-log: branch.log
+```
+
+The report goes to the job summary and to one comment that later pushes update.
+The comment needs `pull-requests: write` and is skipped for forks. It contains
+the SQL of your tests, including the values in it. Set `comment: "false"` to
+leave it out.
+
+`.github/workflows/ci.yml` runs the Hibernate and Liquibase example this way.
+
 ## Mapping a database
 
 ```

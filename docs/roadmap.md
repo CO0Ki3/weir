@@ -23,7 +23,7 @@ the SQL that reached it.
 | Schema map | Done |
 | Compare changed queries, not only changed schemas | Done |
 | Collect queries from an application | Done for any client of MySQL |
-| Run on pull requests | Planned, #8 |
+| Run on pull requests | Done |
 | Other databases than MySQL | Not designed |
 | Row counts from production | Not designed |
 
