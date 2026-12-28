@@ -5,7 +5,7 @@ Finds slow SQL queries before they are deployed.
 A weir is a low dam that measures how much water flows over it. This one reads
 the queries an application sends to its database.
 
-It reads a MySQL schema and `SELECT` statements and reports problems that follow
+It reads a MySQL schema and the statements sent to it and reports problems that follow
 from the shape of the query. It uses no row counts and needs no database.
 
 ## Comparing two schemas
@@ -54,7 +54,7 @@ weir collect general.log > queries.sql
 ```
 
 Turn on the general log of the MySQL server that the tests use, and this extracts
-every distinct `SELECT` from it. That works for any language and ORM. It misses
+every distinct statement from it. That works for any language and ORM. It misses
 queries that no test runs, and it does not know which line of code sent a query.
 
 `examples/hibernate-liquibase` is an application to try it with.
@@ -123,6 +123,7 @@ warning[limit-not-bounding]: LIMIT 30 does not bound the rows read
 | `limit-not-bounding` | Grouping or sorting has to finish before `LIMIT` applies |
 | `full-scan` | No index narrows a table the query restricts |
 | `index-lost` | Only from `diff`: an index the query could seek on is gone |
+| `missing-value` | `INSERT` that leaves out a required column or has the wrong number of values |
 | `missing-index` | `FORCE INDEX` or similar names an index that is gone |
 | `redundant-aggregate` | `GROUP BY` or `DISTINCT` where every group has one row |
 | `arbitrary-value` | A selected column that `GROUP BY` does not determine |
@@ -133,6 +134,10 @@ warning[limit-not-bounding]: LIMIT 30 does not bound the rows read
 | `wrapped-column` | Indexed column hidden inside a function |
 | `not-understood` | Input the tool could not represent |
 | `not-modelled` | Locks and hints, which were read but not analyzed |
+
+For an `UPDATE` or `DELETE`, a full scan also means that InnoDB locks every row it
+reads. `INSERT` statements are checked against the schema, because a new required
+column breaks the version of the application that is still running.
 
 No warning means that nothing on this list was found. It does not mean the query
 is fast: a selective-looking plan can still read many rows before it finds
@@ -150,7 +155,7 @@ enough matches.
 
 ## Not supported yet
 
-Writes, `UNION`, common table expressions, derived tables, window functions,
+`UNION`, common table expressions, derived tables, window functions,
 views, and schemas given as migrations. Run the migrations against an empty MySQL
 and dump the result instead. Two databases that share a table name cannot be
 loaded together. A partitioned table loads, but the extra cost of a lookup that

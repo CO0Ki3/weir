@@ -200,7 +200,9 @@ impl Chunk {
                 }
                 Token::RParen => {
                     positions = false;
-                    ")".into()
+                    out.push(")".into());
+                    drop_repeated_row(&mut out);
+                    continue;
                 }
                 other => other.to_string(),
             };
@@ -269,9 +271,13 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 scopes: vec![],
                 ignored: vec![],
             };
+            let mut write = None;
             let root = match chunk.parse() {
                 Ok(ast::Statement::Query(query)) => lower.query(&query),
-                Ok(_) => unknown_op("only SELECT is supported so far", text),
+                Ok(ast::Statement::Update(update)) => lower.update(&update, &mut write),
+                Ok(ast::Statement::Delete(delete)) => lower.delete(&delete, &mut write),
+                Ok(ast::Statement::Insert(insert)) => lower.insert(&insert, &mut write),
+                Ok(_) => unknown_op("this kind of statement is not supported", text),
                 Err(e) => unknown_op(&format!("parse error: {e}"), text),
             };
             Statement {
@@ -281,6 +287,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 sql,
                 relations: lower.relations,
                 root,
+                write,
                 ignored: lower.ignored,
             }
         })
@@ -297,6 +304,18 @@ pub fn lower_expression(expr: &ast::Expr, table: &str, catalog: &Catalog) -> Exp
     };
     lower.relation(table.to_string(), Some(table.to_string()));
     lower.expr(expr)
+}
+
+/// `VALUES (?, ?), (?, ?)` is the same statement as `VALUES (?, ?)`.
+fn drop_repeated_row(words: &mut Vec<String>) {
+    let Some(start) = words.iter().rposition(|w| w == "(") else {
+        return;
+    };
+    let row = &words[start..];
+    let plain = row[1..row.len() - 1].iter().all(|w| w == "?" || w == ",");
+    if plain && start > row.len() && words[start - 1] == "," && words[..start - 1].ends_with(row) {
+        words.truncate(start - 1);
+    }
 }
 
 /// True if the last open parenthesis belongs to `IN (...)`.
@@ -332,6 +351,195 @@ struct Lower<'a> {
 }
 
 impl Lower<'_> {
+    fn update(&mut self, update: &ast::Update, write: &mut Option<Write>) -> Op {
+        self.scopes.push(vec![]);
+        let from = std::slice::from_ref(&update.table);
+        let source = self.read(from, &update.selection, &update.order_by, &update.limit);
+        let (columns, items) = self.assignments(&update.assignments);
+        self.scopes.pop();
+        let changed = columns.iter().filter_map(|c| c.as_column()).map(|c| c.rel);
+        *write = Some(Write {
+            kind: WriteKind::Update,
+            tables: self.tables(changed),
+            columns,
+            width: None,
+        });
+        Op::Project {
+            input: Box::new(source),
+            items,
+        }
+    }
+
+    fn delete(&mut self, delete: &ast::Delete, write: &mut Option<Write>) -> Op {
+        let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) =
+            &delete.from;
+        let source = delete.using.as_ref().unwrap_or(from);
+        self.scopes.push(vec![]);
+        let op = self.read(source, &delete.selection, &delete.order_by, &delete.limit);
+        let scope = self.scopes.pop().unwrap_or_default();
+        // `DELETE a FROM a JOIN b` and `DELETE FROM a USING a JOIN b` name the
+        // tables to change. Otherwise there is only one.
+        let mut named: Vec<String> = delete.tables.iter().map(last_name).collect();
+        if delete.using.is_some() {
+            named.extend(from.iter().map(|t| match &t.relation {
+                TableFactor::Table { name, .. } => last_name(name),
+                other => other.to_string(),
+            }));
+        }
+        let changed = scope
+            .iter()
+            .filter(|(name, _)| named.is_empty() || named.contains(name))
+            .map(|(_, rel)| *rel);
+        *write = Some(Write {
+            kind: WriteKind::Delete,
+            tables: self.tables(changed),
+            columns: vec![],
+            width: None,
+        });
+        op
+    }
+
+    fn insert(&mut self, insert: &ast::Insert, write: &mut Option<Write>) -> Op {
+        let ast::TableObject::TableName(name) = &insert.table else {
+            return unknown_op("INSERT target is not supported", insert);
+        };
+        let table = last_name(name);
+        let mut width = None;
+        let mut from_query = false;
+        let source = match insert.source.as_deref() {
+            Some(query) => match &*query.body {
+                SetExpr::Values(rows) => {
+                    self.scopes.push(vec![]);
+                    let first = rows.rows.first();
+                    width = first.map(|r| r.len());
+                    let values = rows.rows.iter().flat_map(|r| self.exprs(r.iter()));
+                    let values = values.collect();
+                    self.scopes.pop();
+                    Op::Values { values }
+                }
+                _ => {
+                    from_query = true;
+                    let op = self.query(query);
+                    if let Op::Project { items, .. } = &op {
+                        let known = items.iter().all(|i| !i.expr.has_unknown());
+                        width = known.then_some(items.len());
+                    }
+                    op
+                }
+            },
+            // INSERT INTO t SET a = 1
+            None => Op::Values { values: vec![] },
+        };
+        self.scopes.push(vec![]);
+        self.relation(table.clone(), Some(table.clone()));
+        let mut columns: Vec<Expr> = insert
+            .columns
+            .iter()
+            .map(|c| self.column(None, &last_name(c), c))
+            .collect();
+        let (set, mut items) = self.assignments(&insert.assignments);
+        columns.extend(set);
+        if let Some(ast::OnInsert::DuplicateKeyUpdate(update)) = &insert.on {
+            if from_query {
+                // The values may read the tables of the SELECT.
+                self.ignored.push("ON DUPLICATE KEY UPDATE".into());
+            } else {
+                let (updated, values) = self.assignments(update);
+                // Not given by the INSERT itself, so only checked for existence.
+                items.extend(values);
+                items.extend(updated.into_iter().map(|expr| Item { expr, name: None }));
+            }
+        }
+        self.scopes.pop();
+        *write = Some(Write {
+            kind: if insert.replace_into {
+                WriteKind::Replace
+            } else {
+                WriteKind::Insert
+            },
+            tables: vec![table],
+            columns,
+            width,
+        });
+        if items.is_empty() {
+            return source;
+        }
+        Op::Project {
+            input: Box::new(source),
+            items,
+        }
+    }
+
+    /// The rows an UPDATE or DELETE looks at.
+    fn read(
+        &mut self,
+        from: &[ast::TableWithJoins],
+        selection: &Option<ast::Expr>,
+        order_by: &[ast::OrderByExpr],
+        limit: &Option<ast::Expr>,
+    ) -> Op {
+        let Some(mut op) = self.from(from) else {
+            return unknown_op("statement without a table", "");
+        };
+        if let Some(predicate) = selection {
+            op = Op::Filter {
+                input: Box::new(op),
+                predicate: self.expr(predicate),
+            };
+        }
+        if !order_by.is_empty() {
+            let keys = order_by.iter().map(|o| SortKey {
+                expr: self.expr(&o.expr),
+                desc: matches!(o.options.sort, Some(ast::OrderBySort::Desc)),
+            });
+            op = Op::Sort {
+                keys: keys.collect(),
+                input: Box::new(op),
+            };
+        }
+        if let Some(count) = limit {
+            op = Op::Limit {
+                input: Box::new(op),
+                count: self.expr(count),
+                offset: None,
+            };
+        }
+        op
+    }
+
+    /// Assigned columns, and the values they get.
+    fn assignments(&mut self, list: &[ast::Assignment]) -> (Vec<Expr>, Vec<Item>) {
+        list.iter()
+            .map(|a| {
+                let column = match &a.target {
+                    ast::AssignmentTarget::ColumnName(name) => {
+                        let parts: Vec<&str> = name
+                            .0
+                            .iter()
+                            .filter_map(|p| p.as_ident())
+                            .map(|i| i.value.as_str())
+                            .collect();
+                        match parts.as_slice() {
+                            [.., table, column] => self.column(Some(table), column, name),
+                            [column] => self.column(None, column, name),
+                            [] => unknown("assignment is not supported", a),
+                        }
+                    }
+                    _ => unknown("assignment is not supported", a),
+                };
+                let name = column.as_column().map(|c| c.name.clone());
+                let expr = self.expr(&a.value);
+                (column, Item { expr, name })
+            })
+            .unzip()
+    }
+
+    fn tables(&self, rels: impl Iterator<Item = RelId>) -> Vec<String> {
+        let names = rels.filter_map(|r| self.relations[r.0].table.clone());
+        let names: std::collections::BTreeSet<String> = names.collect();
+        names.into_iter().collect()
+    }
+
     fn query(&mut self, query: &ast::Query) -> Op {
         self.scopes.push(vec![]);
         let op = self.query_in_scope(query);

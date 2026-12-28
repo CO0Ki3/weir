@@ -13,8 +13,10 @@ pub fn statement(statement: &Statement) -> String {
     };
     let loc = &statement.loc;
     printer.op(&statement.root);
+    let kind = statement.write.as_ref().map_or("query", |w| w.kind.name());
+    let kind = kind.to_lowercase();
     format!(
-        "query loc(\"{}:{}\") {{\n{}}}\n",
+        "{kind} loc(\"{}:{}\") {{\n{}}}\n",
         loc.file, loc.line, printer.out
     )
 }
@@ -174,6 +176,7 @@ impl Printer<'_> {
                     .collect();
                 format!("project {input}, [{}]", items.join(", "))
             }
+            Op::Values { values } => format!("values [{}]", self.list(values)),
             Op::Unknown { reason, rel, .. } => {
                 let name = rel.map(|r| format!(" as {}", self.relations[r.0].name));
                 format!("unknown \"{reason}\"{}", name.unwrap_or_default())

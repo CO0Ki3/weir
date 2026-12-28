@@ -42,7 +42,8 @@ impl fmt::Display for Diagnostic {
     }
 }
 
-pub fn full_scan(scan: &access::Scan, relations: &[Relation]) -> Diagnostic {
+pub fn full_scan(scan: &access::Scan, statement: &Statement) -> Diagnostic {
+    let relations = &statement.relations;
     let names: Vec<_> = scan
         .rels
         .iter()
@@ -57,14 +58,23 @@ pub fn full_scan(scan: &access::Scan, relations: &[Relation]) -> Diagnostic {
         .iter()
         .map(|c| print::column(c, relations))
         .collect();
+    let mut notes = vec![format!(
+        "no index narrows the first read by: {}",
+        columns.join(", ")
+    )];
+    if let Some(write) = &statement.write {
+        // Checked on MySQL 8.4. Tables that are only read get shared locks.
+        notes.push(format!(
+            "{} locks every row it reads until the transaction ends, not only those that match \
+             (under REPEATABLE READ, the default)",
+            write.kind.name()
+        ));
+    }
     Diagnostic {
         severity: Severity::Warning,
         code: "full-scan",
         message,
-        notes: vec![format!(
-            "no index narrows the first read by: {}",
-            columns.join(", ")
-        )],
+        notes,
     }
 }
 
@@ -75,10 +85,14 @@ pub fn analyze(statement: &Statement, catalog: &Catalog) -> Vec<Diagnostic> {
     };
     let mut out = Reporter {
         cx,
+        statement,
         found: vec![],
         visited: vec![],
     };
     out.query(&statement.root);
+    if let Some(write) = &statement.write {
+        out.write(write);
+    }
     for text in &statement.ignored {
         let message = format!("`{text}` was read but has no effect on this analysis");
         out.add(Severity::Info, "not-modelled", message, vec![]);
@@ -88,6 +102,7 @@ pub fn analyze(statement: &Statement, catalog: &Catalog) -> Vec<Diagnostic> {
 
 struct Reporter<'a> {
     cx: Context<'a>,
+    statement: &'a Statement,
     found: Vec<Diagnostic>,
     visited: Vec<BTreeSet<RelId>>,
 }
@@ -128,6 +143,56 @@ impl Reporter<'_> {
 
     fn name(&self, rel: RelId) -> &str {
         &self.cx.relations[rel.0].name
+    }
+
+    fn write(&mut self, write: &Write) {
+        for column in &write.columns {
+            self.expr(column, false);
+        }
+        if !matches!(write.kind, WriteKind::Insert | WriteKind::Replace) {
+            return;
+        }
+        let catalog = self.cx.catalog;
+        let Some((name, table)) = write
+            .tables
+            .first()
+            .and_then(|name| Some((name, catalog.table(name)?)))
+        else {
+            let name = write.tables.first().map_or("?", |n| n.as_str());
+            let message = format!("table `{name}` is not in the schema");
+            self.add(Severity::Unknown, "not-understood", message, vec![]);
+            return;
+        };
+        let kind = write.kind.name();
+        let expected = match write.columns.len() {
+            0 => table.columns.len(),
+            named => named,
+        };
+        if let Some(width) = write.width.filter(|w| *w != expected && *w > 0) {
+            let message = format!("{kind} gives {width} values for {expected} columns");
+            let notes = vec!["MySQL rejects this statement".into()];
+            self.add(Severity::Warning, "missing-value", message, notes);
+        }
+        if write.columns.is_empty() {
+            return;
+        }
+        let given: BTreeSet<&str> = write
+            .columns
+            .iter()
+            .filter_map(|c| c.as_column())
+            .map(|c| c.name.as_str())
+            .collect();
+        for c in table.columns.iter().filter(|c| c.is_required()) {
+            if !given.contains(c.name.as_str()) {
+                let message = format!("{kind} gives no value for `{name}.{}`", c.name);
+                let notes = vec![
+                    "the column is NOT NULL without a default, so MySQL rejects this in strict \
+                     mode, the default"
+                        .into(),
+                ];
+                self.add(Severity::Warning, "missing-value", message, notes);
+            }
+        }
     }
 
     fn query(&mut self, root: &Op) {
@@ -387,7 +452,7 @@ impl Reporter<'_> {
     fn full_scans(&mut self, op: &Op) {
         for scan in access::of_block(op, &self.cx).scans {
             if scan.avoidable {
-                let d = full_scan(&scan, self.cx.relations);
+                let d = full_scan(&scan, self.statement);
                 self.add(d.severity, d.code, d.message, d.notes);
             }
         }

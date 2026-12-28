@@ -20,8 +20,6 @@ const SYSTEM: &[&str] = &["information_schema", "performance_schema", "mysql", "
 pub struct Collected {
     /// Distinct queries in a stable order.
     pub queries: Vec<String>,
-    /// Statements that change data. They are not analyzed yet.
-    pub writes: usize,
     /// Text that could not be split into tokens.
     pub unreadable: usize,
 }
@@ -35,12 +33,11 @@ pub fn collect(logs: &[String]) -> Collected {
             continue;
         };
         for chunk in chunks {
-            let writes = ["INSERT", "UPDATE", "DELETE", "REPLACE"];
-            if writes.iter().any(|w| chunk.starts_with(&[w])) && !is_internal(&chunk.names()) {
-                found.writes += 1;
-            }
-            let reads = chunk.starts_with(&["SELECT"]) || chunk.starts_with(&["WITH"]);
-            if reads && chunk.has_word("FROM") && !is_internal(&chunk.names()) {
+            let kinds = ["SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE"];
+            let wanted = kinds.iter().any(|k| chunk.starts_with(&[k]));
+            // `SELECT @@version` and the like read no table.
+            let connection = chunk.starts_with(&["SELECT"]) && !chunk.has_word("FROM");
+            if wanted && !connection && !is_internal(&chunk.names()) {
                 distinct
                     .entry(chunk.fingerprint())
                     .or_insert_with(|| chunk.text());
