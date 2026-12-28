@@ -1,0 +1,61 @@
+name: CI
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  # Compares the claims with a real server.
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker run -d --rm --name weir-mysql -e MYSQL_ALLOW_EMPTY_PASSWORD=1 mysql:8.4
+      - run: timeout 60 bash -c 'until docker exec weir-mysql mysql -h127.0.0.1 -e "select 1"; do sleep 1; done'
+      - run: python3 scripts/fuzz.py --count 1500
+
+  # The whole path with a real application. The branch side shortens an index,
+  # so the action has to fail.
+  hibernate-liquibase:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - run: docker run -d --rm --name db -p 3306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=1 -e MYSQL_ROOT_HOST=% mysql:8.4
+      - run: timeout 60 bash -c 'until docker exec db mysql -h127.0.0.1 -e "select 1"; do sleep 1; done'
+      - name: Migrate and test both sides
+        run: |
+          mvn -q -B -f examples/hibernate-liquibase compile
+          for side in base branch; do
+            docker exec db mysql -e "create database $side; set global general_log_file = '/var/lib/mysql/$side.log'; set global general_log = on"
+            mvn -q -B -f examples/hibernate-liquibase exec:java "-Dexec.args=jdbc:mysql://127.0.0.1:3306/$side $side"
+            docker exec db mysql -e "set global general_log = off"
+            docker exec db cat "/var/lib/mysql/$side.log" > "$side.log"
+            docker exec db mysqldump --no-data "$side" > "$side.sql"
+          done
+      - id: weir
+        uses: ./
+        continue-on-error: true
+        with:
+          before-schema: base.sql
+          after-schema: branch.sql
+          before-log: base.log
+          after-log: branch.log
+          comment: "true"
+      - run: test "${{ steps.weir.outcome }}" = failure
