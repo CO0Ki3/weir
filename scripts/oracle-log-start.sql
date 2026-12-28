@@ -2,8 +2,15 @@
 --
 --   sqlplus -s SYSTEM/PASSWORD@HOST/SERVICE @scripts/oracle-log-start.sql USER
 set verify off feedback off
-whenever sqlerror continue
-create audit policy weir_statements actions select, insert, update, delete, merge;
 whenever sqlerror exit failure
+declare
+    already_there exception;
+    pragma exception_init(already_there, -46358);
+begin
+    execute immediate 'create audit policy weir_statements actions select, insert, update, delete, merge';
+exception
+    when already_there then null;
+end;
+/
 audit policy weir_statements by &1;
 exit

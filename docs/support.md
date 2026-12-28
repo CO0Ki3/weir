@@ -24,7 +24,7 @@ Only verified combinations are listed as supported.
 | 2 | MariaDB | `mariadb-dump` | general log | Verified on 11.4 |
 | 3 | SQL Server 2017 or later | `scripts/mssql-schema.sql` | Extended Events | Verified on 2022 |
 | 4 | SQLite | `.schema` | trace hook of the driver | Verified on 3.53 |
-| Later | Oracle | | | |
+| 5 | Oracle 12.2 or later | `scripts/oracle-schema.sql` | unified audit trail | Verified on 23 |
 
 PostgreSQL comes first because developer surveys put it ahead of every other
 database. MariaDB is next because it costs little after MySQL. Databases without
@@ -32,21 +32,21 @@ SQL, such as MongoDB, are out of scope: the analysis depends on relational plans
 
 ## ORMs
 
-| Stack | MySQL | MariaDB | PostgreSQL | SQL Server | SQLite |
-|---|---|---|---|---|---|
-| Hibernate with Liquibase | Yes | Yes | Yes | | |
-| Drizzle | Yes | | Yes | | |
-| Prisma | Yes | Yes | Yes | | |
-| TypeORM | Yes | | Yes | | |
-| SQLAlchemy with Alembic | Yes | Yes | Yes | | Yes |
-| Django | Yes | Yes | Yes | | |
-| Kysely | Yes | | Yes | | |
-| Knex | Yes | | Yes | | |
-| Sequelize with Umzug | Yes | | Yes | | |
-| EF Core | Yes | | Yes | Yes | |
-| Active Record | Yes | | Yes | | |
-| Eloquent | Yes | Yes | Yes | | |
-| GORM with goose | Yes | | Yes | | |
+| Stack | MySQL | MariaDB | PostgreSQL | SQL Server | SQLite | Oracle |
+|---|---|---|---|---|---|---|
+| Hibernate with Liquibase | Yes | Yes | Yes | | | Yes |
+| Drizzle | Yes | | Yes | | | |
+| Prisma | Yes | Yes | Yes | | | |
+| TypeORM | Yes | | Yes | | | |
+| SQLAlchemy with Alembic | Yes | Yes | Yes | | Yes | Yes |
+| Django | Yes | Yes | Yes | | | |
+| Kysely | Yes | | Yes | | | |
+| Knex | Yes | | Yes | | | |
+| Sequelize with Umzug | Yes | | Yes | | | |
+| EF Core | Yes | | Yes | Yes | | |
+| Active Record | Yes | | Yes | | | |
+| Eloquent | Yes | Yes | Yes | | | |
+| GORM with goose | Yes | | Yes | | | |
 
 Each "Yes" is an application in `examples/apps` that CI migrates, runs and compares.
 Where no other tool is named, the migrations are those of the ORM itself.
@@ -98,7 +98,15 @@ needs an index that ignores case, `UNION` and `GROUP BY` read every row before
 A value is converted to the type of the column, so only a text column compared with a
 number column loses its index.
 
-Window functions were measured on all five:
+Oracle 23 leaves a row out of an index if all columns of its key are NULL. So an index
+on a nullable column gives no order and does not find `IS NULL`, unless a condition
+or another column of the index rules that out. A `DATE` column compared with a
+`TIMESTAMP` loses its index, as does `varchar2` compared with a number or with
+`nvarchar2`. `ROWNUM <= n` ends a read like `LIMIT`. Of the window functions, only
+`row_number()`, `rank()`, `dense_rank()` and frames of `ROWS` up to the current row can
+stop early.
+
+Window functions were measured on the other five:
 
 | Question | MySQL | MariaDB | PostgreSQL | SQL Server | SQLite |
 |---|---|---|---|---|---|
@@ -112,14 +120,14 @@ A condition from outside enters such a subquery only if it is on a column of
 PARTITION BY. SQLite also wants all windows to have the same partition and no UNION
 around them, and MariaDB no GROUP BY below them.
 
-All five expand a view where it is used, as if its query stood there, and push
+All six expand a view where it is used, as if its query stood there, and push
 conditions into it up to a LIMIT or a window. What keeps its rows is treated as a
 table with its own indexes: a materialized view of PostgreSQL and an indexed view of
 SQL Server. The planner of SQL Server may still go to the tables behind an indexed
 view, which depends on the edition.
 
 Every round of a recursive CTE looks up what follows the round before, so the column
-it joins by needs an index on all five. A `LIMIT` around it ends the recursion early
+it joins by needs an index on all of them. A `LIMIT` around it ends the recursion early
 on PostgreSQL, SQL Server and SQLite, while MySQL and MariaDB build all of it first.
 Only SQL Server takes conditions from outside into the first part, and only on columns
 that every round passes on unchanged; Weir does not count on that.

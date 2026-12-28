@@ -1,0 +1,10 @@
+schema changes
+  index orders.idx_created (created_at) was dropped
+
+query.sql:2 got worse
+  select * from ( select o.*, rownum as r from (select id, status from orders order by created_at desc) o where rownum <= 40 ) where r > 20
+  index orders.idx_created (created_at) was dropped
++ warning[limit-not-bounding]: LIMIT 40 does not bound the rows read
+  - in `o`, all matching rows are sorted by `orders.created_at` first: no index gives it
+
+1 queries compared, 1 got worse

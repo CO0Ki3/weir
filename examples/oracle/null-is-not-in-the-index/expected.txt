@@ -1,0 +1,10 @@
+query loc("query.sql:3") {
+  %0 = scan @orders as orders
+  %1 = sort %0, [orders.paid_at]
+  %2 = limit %1, 20
+  %3 = project %2, [orders.id]
+}
+
+warning[limit-not-bounding]: LIMIT 20 does not bound the rows read
+  - all matching rows are sorted by `orders.paid_at` first: no index gives it
+

@@ -2,7 +2,7 @@
 # Migrates and runs an application from examples/apps on a throwaway server,
 # once for each side, and leaves the four files that the action takes.
 #
-# usage: scripts/example-app.sh APP mysql|mariadb|postgresql|sqlserver|sqlite
+# usage: scripts/example-app.sh APP mysql|mariadb|postgresql|sqlserver|sqlite|oracle
 set -euo pipefail
 
 app=examples/apps/$1
@@ -13,7 +13,11 @@ scheme=${database/mariadb/mysql}
 # run HOST:PORT USER SIDE
 if [ -f "$app/pom.xml" ]; then
   mvn -q -B -f "$app" compile
-  run() { mvn -q -B -f "$app" exec:java "-Dexec.args=jdbc:$database://$1/$3 $2 $3"; }
+  run() {
+    local url=jdbc:$database://$1/$3
+    if [ "$database" = oracle ]; then url=jdbc:oracle:thin:@//$1/FREEPDB1; fi
+    mvn -q -B -f "$app" exec:java "-Dexec.args=$url $2 $3"
+  }
 elif [ -f "$app/requirements.txt" ]; then
   env=$(mktemp -d)
   python3 -m venv "$env"
@@ -90,5 +94,24 @@ case "$database" in
       sqlite3 "$side.db" .schema > "$side.sql"
     done
     ;;
-  *) echo "usage: $0 APP mysql|mariadb|postgresql|sqlserver|sqlite" >&2; exit 2 ;;
+  oracle)
+    export DB_PASSWORD=weir
+    docker run -d --rm --name db -p 1521:1521 -e ORACLE_PASSWORD=weir gvenzl/oracle-free:slim
+    # The first start unpacks the database.
+    for _ in $(seq 180); do docker logs db 2>&1 | grep -q "DATABASE IS READY TO USE" && break; sleep 1; done
+    docker cp scripts db:/tmp/weir
+    plus() { docker exec db sqlplus -s "$1/weir@//localhost/FREEPDB1" "${@:2}"; }
+    for side in base branch; do
+      # What other databases call a database is a user here.
+      docker exec -i db sqlplus -s system/weir@//localhost/FREEPDB1 <<SQL
+        create user $side identified by weir quota unlimited on users;
+        grant create session, create table, create view, create sequence to $side;
+SQL
+      plus system "@/tmp/weir/oracle-log-start.sql" "$side"
+      run 127.0.0.1:1521 "$side" "$side"
+      plus system "@/tmp/weir/oracle-log-read.sql" "$side" > "$side.log"
+      plus "$side" "@/tmp/weir/oracle-schema.sql" > "$side.sql"
+    done
+    ;;
+  *) echo "usage: $0 APP mysql|mariadb|postgresql|sqlserver|sqlite|oracle" >&2; exit 2 ;;
 esac

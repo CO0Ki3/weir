@@ -35,12 +35,15 @@ jobs:
             server: --name weir-mssql -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=Weir_test_1 mcr.microsoft.com/mssql/server:2022-latest
             ready: docker exec weir-mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Weir_test_1 -Q "select 1"
           - script: fuzz_sqlite.py
+          - script: fuzz_oracle.py
+            server: --name weir-oracle -e ORACLE_PASSWORD=weir gvenzl/oracle-free:slim
+            ready: docker logs weir-oracle 2>&1 | grep -q "DATABASE IS READY TO USE"
     steps:
       - uses: actions/checkout@v4
       - if: matrix.server
         run: docker run -d --rm ${{ matrix.server }}
       - if: matrix.server
-        run: timeout 60 bash -c 'until ${{ matrix.ready }}; do sleep 1; done'
+        run: timeout 240 bash -c 'until ${{ matrix.ready }}; do sleep 1; done'
       - run: python3 scripts/${{ matrix.script }} --count 1500
 
   # The whole path with real applications. The branch side shortens an index,
@@ -72,6 +75,8 @@ jobs:
           - { app: typeorm, database: postgresql }
           - { app: sqlalchemy, database: postgresql }
           - { app: sqlalchemy, database: sqlite }
+          - { app: sqlalchemy, database: oracle }
+          - { app: hibernate-liquibase, database: oracle }
           - { app: django, database: postgresql }
           - { app: gorm, database: postgresql }
           - { app: activerecord, database: postgresql }

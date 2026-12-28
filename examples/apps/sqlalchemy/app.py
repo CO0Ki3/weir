@@ -6,12 +6,16 @@ from datetime import datetime, timezone
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import DateTime, ForeignKey, String, create_engine, event, func, select
+from sqlalchemy import DateTime, ForeignKey, Identity, String, create_engine, event, func, select, update
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, joinedload, mapped_column, relationship, selectinload
 
 url, side = sys.argv[1].replace("postgresql://", "postgresql+psycopg://").replace("mysql://", "mysql+pymysql://"), sys.argv[2]
+if url.startswith("oracle"):
+    # The user is the schema, and the service comes last.
+    url = url.replace("oracle://", "oracle+oracledb://").replace("@", ":weir@")
+    url = url.rsplit("/", 1)[0] + "/?service_name=FREEPDB1"
 
 
 if url.startswith("sqlite"):
@@ -23,6 +27,8 @@ if url.startswith("sqlite"):
 
 
 def upsert(email):
+    if url.startswith("oracle"):
+        return update(User).where(User.email == email).values(email=email)
     if url.startswith("mysql"):
         return mysql.insert(User).values(email=email).on_duplicate_key_update(email=email)
     insert = (sqlite if url.startswith("sqlite") else postgresql).insert
@@ -35,14 +41,14 @@ class Base(DeclarativeBase):
 
 class User(Base):
     __tablename__ = "users"
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(Identity(), primary_key=True)
     email: Mapped[str] = mapped_column(String(100), unique=True)
     orders: Mapped[list["Order"]] = relationship(back_populates="user")
 
 
 class Order(Base):
     __tablename__ = "orders"
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(Identity(), primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     status: Mapped[str] = mapped_column(String(20))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

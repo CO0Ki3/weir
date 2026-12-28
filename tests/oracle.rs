@@ -214,6 +214,7 @@ fn recorded_statements() {
     let log = r#"{"sql":"SELECT id FROM t WHERE g = :1"}
 {"sql":"SELECT id FROM t WHERE g = :1"}
 {"sql":"SELECT table_name FROM user_tables"}
+{"sql":"select sys_context('userenv', 'current_schema') from dual"}
 {"sql":"SELECT 1 FROM user_profiles"}"#;
     let found = collect(&[log.to_string()], &ORACLE).queries;
     assert_eq!(

@@ -1,4 +1,5 @@
 alembic==1.20.1
 psycopg[binary]==3.3.11
+oracledb==26.2.0
 PyMySQL==1.2.4
 SQLAlchemy==2.1.10

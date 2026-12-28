@@ -29,7 +29,8 @@ public class App {
 
     public static void main(String[] args) throws Exception {
         String url = args[0], login = args[1], side = args[2];
-        try (var connection = DriverManager.getConnection(url, login, "")) {
+        String password = System.getenv().getOrDefault("DB_PASSWORD", "");
+        try (var connection = DriverManager.getConnection(url, login, password)) {
             var database = DatabaseFactory.getInstance()
                     .findCorrectDatabaseImplementation(new JdbcConnection(connection));
             new Liquibase("changelog.yaml", new ClassLoaderResourceAccessor(), database).update(new Contexts(side));
@@ -37,7 +38,7 @@ public class App {
         var config = new Configuration().addAnnotatedClass(User.class).addAnnotatedClass(Order.class)
                 .setProperty("hibernate.connection.url", url)
                 .setProperty("hibernate.connection.username", login)
-                .setProperty("hibernate.connection.password", "");
+                .setProperty("hibernate.connection.password", password);
         config.setStatementInspector(new CallerComment("demo."));
         try (var factory = config.buildSessionFactory()) {
             factory.inTransaction(s -> {

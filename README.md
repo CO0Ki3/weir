@@ -5,8 +5,8 @@ Finds slow SQL queries before they are deployed.
 A weir is a low dam that measures how much water flows over it. This one reads
 the queries an application sends to its database.
 
-It reads the schema of a MySQL, MariaDB, PostgreSQL, SQL Server or SQLite database
-and the statements sent to it and reports problems that follow
+It reads the schema of a MySQL, MariaDB, PostgreSQL, SQL Server, SQLite or
+Oracle database and the statements sent to it and reports problems that follow
 from the shape of the query. It uses no row counts and needs no database.
 
 ## Comparing two schemas
@@ -33,7 +33,8 @@ A schema file holds `CREATE TABLE` statements or the output of
 and `--database postgresql` that of `pg_dump --schema-only`. SQL Server has no such
 tool, so for `--database sqlserver` run `scripts/mssql-schema.sql`, which writes the
 schema in a form that Weir reads. `--database sqlite` takes the output of
-`sqlite3 app.db .schema`. Without query files only the schemas are compared.
+`sqlite3 app.db .schema`, and `--database oracle` that of `scripts/oracle-schema.sql`
+in SQL*Plus. Without query files only the schemas are compared.
 
 Only problems that the new schema adds are listed, so existing ones do not block
 anyone. The exit code is 1 if a query got worse, 0 if none did, and 2 on errors.
@@ -62,7 +63,9 @@ Turn on the log of the server that the tests use, and this extracts every distin
 statement from it. For MySQL and MariaDB that is the general log. For PostgreSQL 15 or later it
 is the JSON log with `log_statement = all`, read with `--database postgresql`.
 For SQL Server, `scripts/mssql-log-start.sql` and `scripts/mssql-log-read.sql`
-record what arrives, including the types of parameters. SQLite has no server to
+record what arrives, including the types of parameters. For Oracle,
+`scripts/oracle-log-start.sql` and `scripts/oracle-log-read.sql` do so with an audit
+policy. SQLite has no server to
 keep a log, so the driver has to write one: a line such as `{"sql": "select 1"}` per
 statement, which most drivers can do through a trace hook.
 `examples/apps/sqlalchemy` does it in a few lines. This works for any language
@@ -107,7 +110,7 @@ For PostgreSQL, `scripts/example-app.sh` shows the same steps.
 ```yaml
 - uses: CO0Ki3/weir@master
   with:
-    database: mysql  # or mariadb, postgresql, sqlserver, sqlite
+    database: mysql  # or mariadb, postgresql, sqlserver, sqlite, oracle
     before-schema: base.sql
     after-schema: branch.sql
     before-log: base.log

@@ -82,7 +82,8 @@ pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
             ];
             let wanted = kinds.iter().any(|k| chunk.starts_with(&[k]));
             // `SELECT @@version` and the like read no table.
-            let connection = chunk.starts_with(&["SELECT"]) && !chunk.has_word("FROM");
+            let connection = chunk.starts_with(&["SELECT"]) && !chunk.has_word("FROM")
+                || rules.is_oracle() && chunk.fingerprint().ends_with("from dual");
             if wanted && !connection && !internal(&chunk.names()) {
                 // The types of the values can decide whether an index is used.
                 let typed = if params.is_empty() {

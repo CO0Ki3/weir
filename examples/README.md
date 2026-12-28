@@ -2,7 +2,7 @@
 
 - `mysql/`, `mariadb/`, `postgresql/`,
   `sqlserver/`,
-  `sqlite/`: one folder per kind of problem. `schema.sql` or `before.sql` and
+  `sqlite/`, `oracle/`: one folder per kind of problem. `schema.sql` or `before.sql` and
   `after.sql` hold the schema, `query.sql` the query with a note on what is wrong,
   and `expected.txt` what Weir says.
 - `apps/`: whole applications that CI migrates, runs, and checks.
