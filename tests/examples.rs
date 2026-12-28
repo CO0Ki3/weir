@@ -17,6 +17,18 @@ fn folders(parent: &Path) -> Vec<PathBuf> {
 fn run(database: &str, example: &Path) -> String {
     let args: &[&str] = if example.join("schema.sql").exists() {
         &["check", "--schema", "schema.sql", "query.sql"]
+    } else if example.join("before-query.sql").exists() {
+        &[
+            "diff",
+            "--before",
+            "before.sql",
+            "--after",
+            "after.sql",
+            "--before-queries",
+            "before-query.sql",
+            "--after-queries",
+            "after-query.sql",
+        ]
     } else {
         &[
             "diff",

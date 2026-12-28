@@ -1,0 +1,9 @@
+schema changes
+  column users.nickname was dropped
+
+fails in the version that is still running
++ warning[breaks-running-version]: column `users.nickname` is gone
+  - make this change in a later release, once no running version depends on it
+  before-query.sql:1 select id, email, nickname from users where email = 'a@example.com'
+
+1 queries compared, 0 got worse

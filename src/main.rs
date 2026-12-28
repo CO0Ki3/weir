@@ -5,8 +5,8 @@ use weir::plan::Statement;
 use weir::rules::{MYSQL, Rules};
 use weir::suggest::Suggester;
 use weir::{
-    analyze, catalog::Catalog, collect::Collector, diff, ignore::Ignores, lower, map, map::Map,
-    mybatis, print,
+    analyze, breaks, catalog::Catalog, collect::Collector, diff, ignore::Ignores, lower, map,
+    map::Map, mybatis, print,
 };
 
 const USAGE: &str = "\
@@ -347,6 +347,60 @@ fn print_ignored(ignored: &[(&Statement, analyze::Diagnostic)]) {
     }
 }
 
+/// Queries that only the version in production sends and that the new schema
+/// rejects. Those that the branch still has are compared anyway.
+fn broken<'a>(
+    path: &str,
+    old: &'a [Statement],
+    new: &[Statement],
+    schema: &[diff::TableChange],
+    (before, after): (&Catalog, &Catalog),
+    ignores: &Ignores,
+) -> Result<Vec<(&'a Statement, analyze::Diagnostic)>, String> {
+    let changed: BTreeSet<&String> = schema.iter().map(|t| &t.table).collect();
+    if changed.is_empty() {
+        return Ok(vec![]);
+    }
+    let kept: BTreeSet<&String> = new.iter().map(|s| &s.fingerprint).collect();
+    let mut found = vec![];
+    for (statement, then) in old.iter().zip(lower(path, after)?) {
+        let written = statement.write.iter().flat_map(|w| &w.tables);
+        let read = statement.relations.iter().filter_map(|r| r.table.as_ref());
+        let mut touched = written.chain(read).chain(&statement.views);
+        if kept.contains(&statement.fingerprint) || !touched.any(|t| changed.contains(t)) {
+            continue;
+        }
+        // The text is the same, but the new schema can give it another meaning.
+        let problems = breaks::breaks((statement, before), (&then, after), ignores);
+        found.extend(problems.into_iter().map(|d| (statement, d)));
+    }
+    Ok(found)
+}
+
+/// One change to the schema can break many queries, so they are listed by cause.
+fn print_broken(broken: &[(&Statement, analyze::Diagnostic)]) {
+    const SHOWN: usize = 3;
+    let mut causes: BTreeMap<&str, Vec<&(&Statement, analyze::Diagnostic)>> = BTreeMap::new();
+    for found in broken {
+        causes.entry(&found.1.message).or_default().push(found);
+    }
+    if !causes.is_empty() {
+        println!("fails in the version that is still running");
+    }
+    for found in causes.values() {
+        print!("+ {}", found[0].1);
+        for (statement, _) in found.iter().take(SHOWN) {
+            let loc = &statement.loc;
+            println!("  {}:{} {}", loc.file, loc.line, one_line(&statement.sql));
+            print_origins(statement);
+        }
+        if found.len() > SHOWN {
+            println!("  and {} more", found.len() - SHOWN);
+        }
+        println!();
+    }
+}
+
 /// The start of a query, for a report.
 fn one_line(sql: &str) -> String {
     let text = sql.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -410,9 +464,19 @@ fn compare(args: Args) -> Result<ExitCode, String> {
             queries.push((statement, change));
         }
     }
+    let broken = match separate {
+        Some((path, _)) if !rules.is_sqlite() => {
+            broken(path, &old, &new, &schema, (&before, &after), &ignores)?
+        }
+        _ => vec![],
+    };
+    let (excused, broken): (Vec<_>, Vec<_>) =
+        broken.into_iter().partition(|(_, d)| d.ignored.is_some());
+    ignored.extend(excused);
     let worse = queries.iter().filter(|(_, c)| c.is_worse()).count();
     let more = queries.iter().filter(|(_, c)| !c.worse.is_empty()).count() - worse;
-    let failed = worse > 0 || (args.strict && (more > 0 || !added.is_empty()));
+    let failed =
+        worse > 0 || !broken.is_empty() || (args.strict && (more > 0 || !added.is_empty()));
     let code = ExitCode::from(u8::from(failed));
 
     if args.mermaid {
@@ -431,6 +495,10 @@ fn compare(args: Args) -> Result<ExitCode, String> {
             "added": added
                 .iter()
                 .map(|(s, problems)| serde_json::json!({ "loc": s.loc, "sql": s.sql, "origins": s.origins, "problems": problems }))
+                .collect::<Vec<_>>(),
+            "broken": broken
+                .iter()
+                .map(|(s, problem)| serde_json::json!({ "loc": s.loc, "sql": s.sql, "origins": s.origins, "problem": problem }))
                 .collect::<Vec<_>>(),
             "ignored": ignored
                 .iter()
@@ -471,6 +539,7 @@ fn compare(args: Args) -> Result<ExitCode, String> {
         problems.iter().for_each(|d| print!("+ {d}"));
         println!();
     }
+    print_broken(&broken);
     println!("{} queries compared, {worse} got worse", new.len());
     print_ignored(&ignored);
     let unknown = new.iter().filter(|s| s.has_unknown()).count();

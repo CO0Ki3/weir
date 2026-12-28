@@ -1,0 +1,9 @@
+schema changes
+  column orders.currency was added
+
+fails in the version that is still running
++ warning[breaks-running-version]: INSERT gives no value for `orders.currency`
+  - give the column a default, or allow NULL, until no running version leaves it out
+  before-query.sql:1 insert into orders (user_id, total) values (1, 500)
+
+1 queries compared, 0 got worse

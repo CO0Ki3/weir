@@ -50,6 +50,25 @@ Queries are the same if they differ only in values and formatting, or if both
 have the same `-- name: recent_orders` comment. Anything else on the branch is
 new. Problems in new queries are listed, and fail the check only with `--strict`.
 
+### Queries of the version that is still running
+
+During a rollout the old version of an application runs against the new schema for a
+while. With `--before-queries`, `diff` also checks what the old version sends:
+
+```
+fails in the version that is still running
++ warning[breaks-running-version]: column `users.nickname` is gone
+  - make this change in a later release, once no running version depends on it
+  base-queries.sql:1 select id, email, nickname from users where email = ?
+```
+
+It finds dropped and renamed tables and columns, new columns that an `INSERT` would have
+to fill, names that have become ambiguous, and index hints without their index. These
+fail the check, since the database rejects the queries. If you stop the application for
+a migration, [ignore](#ignoring-a-problem) `breaks-running-version` for the table. A value
+that does not fit the new type of its column is not found, and nothing is reported for
+SQLite, which an application brings along.
+
 `--mermaid` draws the changed tables and the tables related to them, which GitHub
 renders in comments.
 
@@ -259,6 +278,7 @@ Ignored problems do not fail the check, and stay in the report with their reason
 | `limit-not-bounding` | Grouping or sorting has to finish before `LIMIT` applies |
 | `full-scan` | No index narrows a table the query restricts |
 | `index-lost` | Only from `diff`: an index the query could seek on is gone |
+| `breaks-running-version` | Only from `diff`: a query of the old version that the new schema rejects |
 | `missing-value` | `INSERT` that leaves out a required column or has the wrong number of values |
 | `generated-column` | A write that gives a value to a generated column |
 | `read-only-view` | A write through a view that the database does not write to, such as one with `DISTINCT` |

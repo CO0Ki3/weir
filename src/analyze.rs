@@ -43,6 +43,7 @@ pub const REPEATED: usize = 3;
 /// Every kind of problem.
 pub const CODES: &[&str] = &[
     "arbitrary-value",
+    "breaks-running-version",
     "converted-column",
     "correlated-subquery",
     "full-scan",
