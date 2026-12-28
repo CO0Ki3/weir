@@ -52,7 +52,22 @@ def generate(rng):
             return f"({c} = {rng.randrange(6)} or {column(pool)} > 2)"
         return f"{c} in (1, 2, 3)"
 
-    source, kinds = f"{rels[0][0]} r0", []
+    # Some tables hide behind a derived table, merged or not. The one inside is
+    # called d0 where the outer query says r0.
+    def table(i):
+        name, kind = rels[i][0], rng.random()
+        inner = f"select d{i}.* from {name} d{i}"
+        if kind < 0.1:
+            return f"({inner}) r{i}"
+        if kind < 0.2:
+            return f"({inner} where d{i}.{rng.choice(COLUMNS[name])} = {rng.randrange(6)}) r{i}"
+        if kind < 0.25:
+            return f"(select distinct d{i}.* from {name} d{i}) r{i}"
+        if kind < 0.3:
+            return f"({inner} where d{i}.{COLUMNS[name][0]} < 5 union all {inner.replace(f'd{i}', f'e{i}')}) r{i}"
+        return f"{name} r{i}"
+
+    source, kinds = table(0), []
     for i in range(1, len(rels)):
         on = [f"{column(rels[i:i+1])} = {column(rels[:i])}" for _ in range(rng.choice([1, 1, 2]))]
         if rng.random() < 0.3:
@@ -60,7 +75,7 @@ def generate(rng):
         if rng.random() < 0.15:
             on.append(f"{column(rels[i:i+1])} = (select max(q.id) from t2 q where q.t1_id = {column(rels[:i])})")
         kinds.append(rng.choice(["join", "left join"]))
-        source += f" {kinds[-1]} {rels[i][0]} r{i} on {' and '.join(on)}"
+        source += f" {kinds[-1]} {table(i)} on {' and '.join(on)}"
     where = [condition(rels) for _ in range(rng.choice([0, 1, 1, 2]))]
     if where:
         source += " where " + " and ".join(where)
@@ -68,6 +83,9 @@ def generate(rng):
     order = [f"{column(rels)}{rng.choice(['', ' desc'])}" for _ in range(rng.choice([0, 1, 1, 2]))]
     extra = column(rels)
     head = ", ".join(group + [extra, "count(*)"]) if group else extra
+    if not group and rng.random() < 0.2:
+        # MySQL wants the sort keys of a DISTINCT query among its columns.
+        head = "distinct " + ", ".join([extra] + [o.split()[0] for o in order])
     tail = (f" group by {', '.join(group)}" if group else "") + (f" order by {', '.join(order)}" if order else "")
     return dict(source=source, group=group, extra=extra, order=order, rels=rels,
                 sql=f"select {head} from {source}{tail} limit 3", head=head, tail=tail)
@@ -107,7 +125,11 @@ def main():
 
     batch = ["set sql_mode = '';"]
     for i, (q, r) in enumerate(zip(queries, report)):
-        q["codes"] = {d["code"] for d in r["diagnostics"] if d["severity"] != "unknown"}
+        # A DISTINCT inside a derived table can be redundant too. That is not about this GROUP BY.
+        q["codes"] = {d["code"] for d in r["diagnostics"]
+                      if d["severity"] != "unknown" and not d["message"].startswith("DISTINCT")}
+        # The keys of a derived table that is not merged are not worked out, so nothing is claimed.
+        q["opaque"] = "distinct" in q["source"] or "union" in q["source"]
         q["unknown"] = [d["message"] for d in r["diagnostics"] if d["severity"] == "unknown"]
         ask = lambda tag, sql: batch.append(f"select '#{i} {tag}'; {sql};")
         if q["group"]:
@@ -116,11 +138,14 @@ def main():
             ask("values", f"select coalesce(max(n), 0) from (select count(distinct {q['extra']}) + max({q['extra']} is null) n from {q['source']} group by {keys}) z")
             ask("groups", f"select count(*) from (select 1 from {q['source']} group by {keys}) z")
         scans = [re.findall(r"`(\w+)`", d["message"]) for d in r["diagnostics"] if d["code"] == "full-scan"]
-        q["scans"] = [names for names in scans if "q" not in names]
+        q["scans"] = [names for names in scans if not {n[0] for n in names} & {"q", "d", "e"}]
         inner = q["source"]
         for d in r["diagnostics"]:
             if d["code"] == "outer-join-nullified":
-                name = re.search(r"`(\w+)`", d["message"]).group(1)
+                found = re.search(r"`(\w+)`", d["message"])
+                name = found.group(1)
+                if name[0] == "d":  # merged: the table inside the derived one
+                    inner = re.sub(rf"left join (\(select {name}\.)", r"join \1", inner)
                 inner = re.sub(rf"left join (\w+ {name} )", r"join \1", inner)
         if inner != q["source"]:
             ask("outer", f"select count(*) from {q['source']}")
@@ -157,7 +182,7 @@ def main():
                 claims["redundant-aggregate"] += 1
                 if not single:
                     wrong.append(("redundant-aggregate, but a group has several rows", q))
-            elif "arbitrary-value" not in codes:
+            elif "arbitrary-value" not in codes and not q["opaque"]:
                 claims["value is determined"] += 1
                 if int(a["values"][0]) > 1:
                     wrong.append(("no arbitrary-value, but a group has several values", q))
@@ -165,7 +190,9 @@ def main():
             claims["outer-join-nullified"] += 1
             if a["outer"] != a["inner"]:
                 wrong.append(("outer-join-nullified, but the row counts differ", q))
-        streams = any(not re.search(r"Sort|temporary", plan, re.I) for plan in a["plan"])
+        # "Limit table size" means that removing duplicates stops early.
+        streams = any("Limit table size" in plan or not re.search(r"Sort|temporary|Materialize", plan, re.I)
+                      for plan in a["plan"])
         # An empty or one-row input needs no sort whatever the indexes are.
         trivial = any(re.search(r"Zero rows|Rows fetched before execution", plan) for plan in a["plan"])
         if q["group"] and int(a["groups"][0]) <= 1:

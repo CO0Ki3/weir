@@ -6,6 +6,7 @@ use sqlparser::ast::{self, BinaryOperator as Bin, SetExpr, TableFactor, UnaryOpe
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
+use std::collections::BTreeMap;
 
 const DIALECT: MySqlDialect = MySqlDialect {};
 
@@ -270,6 +271,8 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 relations: vec![],
                 scopes: vec![],
                 ignored: vec![],
+                ctes: vec![],
+                merged: BTreeMap::new(),
             };
             let mut write = None;
             let root = match chunk.parse() {
@@ -301,6 +304,8 @@ pub fn lower_expression(expr: &ast::Expr, table: &str, catalog: &Catalog) -> Exp
         relations: vec![],
         scopes: vec![vec![]],
         ignored: vec![],
+        ctes: vec![],
+        merged: BTreeMap::new(),
     };
     lower.relation(table.to_string(), Some(table.to_string()));
     lower.expr(expr)
@@ -348,7 +353,14 @@ struct Lower<'a> {
     /// Innermost query last.
     scopes: Vec<Scope>,
     ignored: Vec<String>,
+    /// Common table expressions in reach, innermost last.
+    ctes: Vec<ast::Cte>,
+    /// Derived tables that were merged, with what each output column stands for.
+    merged: BTreeMap<RelId, Vec<(String, Expr)>>,
 }
+
+/// CTEs that use each other twice double the plan with every step.
+const MAX_RELATIONS: usize = 1000;
 
 impl Lower<'_> {
     fn update(&mut self, update: &ast::Update, write: &mut Option<Write>) -> Op {
@@ -541,22 +553,25 @@ impl Lower<'_> {
     }
 
     fn query(&mut self, query: &ast::Query) -> Op {
+        let outer = self.ctes.len();
+        if let Some(with) = &query.with {
+            self.ctes.extend(with.cte_tables.iter().cloned());
+        }
         self.scopes.push(vec![]);
         let op = self.query_in_scope(query);
         self.scopes.pop();
+        self.ctes.truncate(outer);
         op
     }
 
     fn query_in_scope(&mut self, query: &ast::Query) -> Op {
-        if query.with.is_some() {
-            return unknown_op("common table expressions are not supported yet", query);
-        }
         let select = match &*query.body {
             SetExpr::Select(select) => select,
             SetExpr::Query(inner) if query.order_by.is_none() && query.limit_clause.is_none() => {
-                return self.query_in_scope(inner);
+                return self.query(inner);
             }
-            _ => return unknown_op("set operations are not supported yet", query),
+            SetExpr::SetOperation { .. } => return self.union(query),
+            _ => return unknown_op("this kind of query is not supported", query),
         };
         self.ignored
             .extend(query.locks.iter().map(|l| l.to_string()));
@@ -567,9 +582,11 @@ impl Lower<'_> {
             return unknown_op("SELECT without FROM", query);
         };
         if let Some(predicate) = &select.selection {
+            let predicate = self.expr(predicate);
+            push_down(&mut op, &predicate);
             op = Op::Filter {
                 input: Box::new(op),
-                predicate: self.expr(predicate),
+                predicate,
             };
         }
 
@@ -580,16 +597,8 @@ impl Lower<'_> {
         };
         let keys: Vec<Expr> = group.iter().map(|k| self.key(k, &items, false)).collect();
         let having = select.having.as_ref().map(|h| self.aliased(h, &items));
-        let sort = match query.order_by.as_ref().map(|o| &o.kind) {
-            None => vec![],
-            Some(ast::OrderByKind::Expressions(list)) => list
-                .iter()
-                .map(|o| SortKey {
-                    expr: self.key(&o.expr, &items, true),
-                    desc: matches!(o.options.sort, Some(ast::OrderBySort::Desc)),
-                })
-                .collect(),
-            Some(_) => return unknown_op("ORDER BY ALL is not MySQL", query),
+        let Some(sort) = self.sort_keys(query, &items) else {
+            return unknown_op("ORDER BY ALL is not MySQL", query);
         };
 
         let mut aggregates = vec![];
@@ -634,6 +643,28 @@ impl Lower<'_> {
                 keys: sort,
             };
         }
+        op = self.limited(op, query);
+        Op::Project {
+            input: Box::new(op),
+            items,
+        }
+    }
+
+    /// `None` for an ORDER BY that MySQL does not have.
+    fn sort_keys(&mut self, query: &ast::Query, items: &[Item]) -> Option<Vec<SortKey>> {
+        let list = match query.order_by.as_ref().map(|o| &o.kind) {
+            None => return Some(vec![]),
+            Some(ast::OrderByKind::Expressions(list)) => list,
+            Some(_) => return None,
+        };
+        let keys = list.iter().map(|o| SortKey {
+            expr: self.key(&o.expr, items, true),
+            desc: matches!(o.options.sort, Some(ast::OrderBySort::Desc)),
+        });
+        Some(keys.collect())
+    }
+
+    fn limited(&mut self, mut op: Op, query: &ast::Query) -> Op {
         let (count, offset) = match &query.limit_clause {
             None => (None, None),
             Some(ast::LimitClause::OffsetCommaLimit { offset, limit }) => {
@@ -650,16 +681,13 @@ impl Lower<'_> {
                 offset: offset.map(|o| self.expr(o)),
             };
         }
-        Op::Project {
-            input: Box::new(op),
-            items,
-        }
+        op
     }
 
     fn from(&mut self, from: &[ast::TableWithJoins]) -> Option<Op> {
         let mut result: Option<Op> = None;
         for item in from {
-            let op = self.joins(item);
+            let op = self.joins(item, from.len() > 1);
             result = Some(match result {
                 None => op,
                 Some(left) => Op::Join {
@@ -673,11 +701,12 @@ impl Lower<'_> {
         result
     }
 
-    fn joins(&mut self, item: &ast::TableWithJoins) -> Op {
+    fn joins(&mut self, item: &ast::TableWithJoins, joined: bool) -> Op {
+        let joined = joined || !item.joins.is_empty();
         use ast::JoinOperator as J;
-        let mut left = self.source(&item.relation);
+        let mut left = self.source(&item.relation, joined);
         for join in &item.joins {
-            let right = self.source(&join.relation);
+            let right = self.source(&join.relation, joined);
             let (kind, swap, constraint) = match &join.join_operator {
                 J::Join(c) | J::Inner(c) | J::CrossJoin(c) => (JoinKind::Inner, false, c),
                 J::StraightJoin(c) => {
@@ -748,8 +777,162 @@ impl Lower<'_> {
         }
     }
 
-    fn source(&mut self, factor: &TableFactor) -> Op {
+    fn find_cte(&self, name: &str) -> Option<usize> {
+        self.ctes
+            .iter()
+            .rposition(|c| c.alias.name.value.to_lowercase() == name)
+    }
+
+    /// A query in FROM. `joined` says whether other tables stand next to it.
+    fn derived(
+        &mut self,
+        query: &ast::Query,
+        alias: &ast::TableAlias,
+        lateral: bool,
+        joined: bool,
+    ) -> Op {
+        // Without LATERAL it does not see the tables in front of it.
+        let siblings =
+            (!lateral).then(|| std::mem::take(self.scopes.last_mut().expect("inside a query")));
+        let body = self.query(query);
+        if let Some(siblings) = siblings {
+            *self.scopes.last_mut().expect("inside a query") = siblings;
+        }
+        let rel = self.relation(alias.name.value.to_lowercase(), None);
+        let mut names = output_names(&body);
+        if !alias.columns.is_empty() {
+            names = Some(
+                alias
+                    .columns
+                    .iter()
+                    .map(|c| c.name.value.to_lowercase())
+                    .collect(),
+            );
+        }
+        self.relations[rel.0].columns = names.clone();
+        match (body, names) {
+            (Op::Project { input, items }, Some(names))
+                if !lateral && is_mergeable(&input, &items, joined) =>
+            {
+                let exprs = items.into_iter().map(|i| i.expr);
+                self.merged
+                    .insert(rel, names.into_iter().zip(exprs).collect());
+                match *input {
+                    // An ORDER BY without LIMIT means nothing in here.
+                    Op::Sort { input, .. } => *input,
+                    other => other,
+                }
+            }
+            (body, _) => Op::Derived {
+                rel,
+                queries: vec![body],
+                distinct: false,
+                materialized: true,
+            },
+        }
+    }
+
+    fn union(&mut self, query: &ast::Query) -> Op {
+        let mut distinct = false;
+        let mut branches = vec![];
+        let mut open = vec![&*query.body];
+        while let Some(part) = open.pop() {
+            match part {
+                SetExpr::SetOperation {
+                    left,
+                    op,
+                    set_quantifier,
+                    right,
+                } => {
+                    distinct |= *op != ast::SetOperator::Union
+                        || *set_quantifier != ast::SetQuantifier::All;
+                    open.push(right);
+                    open.push(left);
+                }
+                SetExpr::Query(inner) => branches.push(self.query(inner)),
+                other => {
+                    let mut single = query.clone();
+                    single.with = None;
+                    single.order_by = None;
+                    single.limit_clause = None;
+                    *single.body = other.clone();
+                    branches.push(self.query(&single));
+                }
+            }
+        }
+        let names = branches.first().and_then(output_names);
+        let rel = self.relation("union".into(), None);
+        self.relations[rel.0].columns = names.clone();
+        let Some(names) = names else {
+            return Op::Derived {
+                rel,
+                queries: branches,
+                distinct,
+                materialized: false,
+            };
+        };
+        let items: Vec<Item> = names
+            .into_iter()
+            .map(|name| Item {
+                expr: Expr::Column(ColumnRef {
+                    rel,
+                    name: name.clone(),
+                }),
+                name: Some(name),
+            })
+            .collect();
+        let mut op = Op::Derived {
+            rel,
+            queries: branches,
+            distinct,
+            materialized: false,
+        };
+        let Some(sort) = self.sort_keys(query, &items) else {
+            return unknown_op("ORDER BY ALL is not MySQL", query);
+        };
+        if !sort.is_empty() {
+            op = Op::Sort {
+                input: Box::new(op),
+                keys: sort,
+            };
+        }
+        op = self.limited(op, query);
+        Op::Project {
+            input: Box::new(op),
+            items,
+        }
+    }
+
+    fn source(&mut self, factor: &TableFactor, joined: bool) -> Op {
         match factor {
+            TableFactor::Table { name, alias, .. }
+                if name.0.len() == 1 && self.find_cte(&last_name(name)).is_some() =>
+            {
+                let name = last_name(name);
+                let at = self.find_cte(&name).expect("just found");
+                let cte = self.ctes[at].clone();
+                let mut label = cte.alias.clone();
+                if let Some(alias) = alias {
+                    label.name = alias.name.clone();
+                }
+                let text = cte.query.to_string().to_lowercase();
+                let recursive = text
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|w| w == name);
+                if recursive || self.relations.len() > MAX_RELATIONS {
+                    let rel = self.relation(label.name.value.to_lowercase(), None);
+                    return Op::Unknown {
+                        reason: format!("recursive or very large CTE `{name}` is not supported"),
+                        sql: cte.to_string(),
+                        rel: Some(rel),
+                    };
+                }
+                // A CTE sees only those defined before it.
+                let later = self.ctes.split_off(at);
+                let op = self.derived(&cte.query, &label, false, joined);
+                self.ctes.extend(later);
+                op
+            }
             TableFactor::Table {
                 name,
                 alias,
@@ -782,16 +965,13 @@ impl Lower<'_> {
             TableFactor::NestedJoin {
                 table_with_joins,
                 alias: None,
-            } => self.joins(table_with_joins),
-            TableFactor::Derived { alias, .. } => {
-                let alias = alias.as_ref().map(|a| a.name.value.to_lowercase());
-                let rel = self.relation(alias.unwrap_or_else(|| "derived".into()), None);
-                Op::Unknown {
-                    reason: "derived tables are not supported yet".into(),
-                    sql: factor.to_string(),
-                    rel: Some(rel),
-                }
-            }
+            } => self.joins(table_with_joins, true),
+            TableFactor::Derived {
+                lateral,
+                subquery,
+                alias: Some(alias),
+                ..
+            } => self.derived(subquery, alias, *lateral, joined),
             other => {
                 let rel = self.relation("unknown".into(), None);
                 Op::Unknown {
@@ -814,6 +994,7 @@ impl Lower<'_> {
         self.relations.push(Relation {
             name,
             table,
+            columns: None,
             index_hints: vec![],
         });
         self.scopes
@@ -824,15 +1005,32 @@ impl Lower<'_> {
     }
 
     fn has_column(&self, rel: RelId, name: &str) -> bool {
-        let table = self.relations[rel.0].table.as_deref();
-        table
-            .and_then(|t| self.catalog.table(t))
-            .is_some_and(|t| t.column(name).is_some())
+        self.columns(rel).is_some_and(|c| c.contains(&name))
     }
 
     fn is_known(&self, rel: RelId) -> bool {
-        let table = self.relations[rel.0].table.as_deref();
-        table.is_some_and(|t| self.catalog.table(t).is_some())
+        self.columns(rel).is_some()
+    }
+
+    fn columns(&self, rel: RelId) -> Option<Vec<&str>> {
+        let relation = &self.relations[rel.0];
+        if let Some(columns) = &relation.columns {
+            return Some(columns.iter().map(String::as_str).collect());
+        }
+        let table = self.catalog.table(relation.table.as_deref()?)?;
+        Some(table.columns.iter().map(|c| c.name.as_str()).collect())
+    }
+
+    /// A column of a relation in scope, seen through merged derived tables.
+    fn resolved(&self, rel: RelId, name: &str) -> Expr {
+        let merged = self.merged.get(&rel);
+        let expr = merged.and_then(|m| m.iter().find(|(n, _)| n == name));
+        expr.map(|(_, e)| e.clone()).unwrap_or_else(|| {
+            Expr::Column(ColumnRef {
+                rel,
+                name: name.to_string(),
+            })
+        })
     }
 
     fn items(&mut self, projection: &[ast::SelectItem]) -> Vec<Item> {
@@ -840,9 +1038,18 @@ impl Lower<'_> {
         for item in projection {
             let rels: Vec<RelId> = match item {
                 ast::SelectItem::UnnamedExpr(e) => {
+                    // Through a merged derived table the expression can be a
+                    // column of another name, so keep the one written here.
+                    let name = match e {
+                        ast::Expr::Identifier(i) => Some(i.value.to_lowercase()),
+                        ast::Expr::CompoundIdentifier(parts) => {
+                            parts.last().map(|i| i.value.to_lowercase())
+                        }
+                        _ => None,
+                    };
                     items.push(Item {
                         expr: self.expr(e),
-                        name: None,
+                        name,
                     });
                     continue;
                 }
@@ -879,14 +1086,10 @@ impl Lower<'_> {
                 continue;
             }
             for rel in rels {
-                let table = self.relations[rel.0].table.as_deref().unwrap_or_default();
-                let columns = self.catalog.table(table).map(|t| t.columns.as_slice());
-                items.extend(columns.unwrap_or_default().iter().map(|c| Item {
-                    expr: Expr::Column(ColumnRef {
-                        rel,
-                        name: c.name.clone(),
-                    }),
-                    name: None,
+                let columns = self.columns(rel).unwrap_or_default();
+                items.extend(columns.into_iter().map(|c| Item {
+                    expr: self.resolved(rel, c),
+                    name: Some(c.to_string()),
                 }));
             }
         }
@@ -955,7 +1158,7 @@ impl Lower<'_> {
                     if self.is_known(*rel) && !self.has_column(*rel, &name) {
                         return unknown("column is not in the schema", sql.to_string());
                     }
-                    return Expr::Column(ColumnRef { rel: *rel, name });
+                    return self.resolved(*rel, &name);
                 }
                 (None, _) if qualifier.is_none() => {
                     if scope.iter().any(|(_, r)| !self.is_known(*r)) {
@@ -1216,6 +1419,123 @@ impl Lower<'_> {
     }
 }
 
+/// Names that an outer query sees. `None` if one cannot be told.
+fn output_names(query: &Op) -> Option<Vec<String>> {
+    let Op::Project { items, .. } = query else {
+        return None;
+    };
+    let name = |i: &Item| match (&i.name, &i.expr) {
+        (Some(name), _) => Some(name.clone()),
+        (None, Expr::Column(c)) => Some(c.name.clone()),
+        (None, Expr::Unknown { .. }) => None,
+        // Reachable only by quoting the text of the expression.
+        (None, _) => Some(String::new()),
+    };
+    items.iter().map(name).collect()
+}
+
+/// Whether MySQL would merge a derived table into the query around it.
+fn is_mergeable(input: &Op, items: &[Item], joined: bool) -> bool {
+    fn is_plain(op: &Op) -> bool {
+        match op {
+            Op::Scan { .. } => true,
+            // A union is not merged, only a derived table inside this one.
+            Op::Derived { materialized, .. } => *materialized,
+            Op::Filter { input, .. } => is_plain(input),
+            Op::Join { left, right, .. } => is_plain(left) && is_plain(right),
+            _ => false,
+        }
+    }
+    let source = match input {
+        Op::Sort { input, .. } => input,
+        other => other,
+    };
+    // On the inner side of an outer join a computed column becomes NULL for
+    // unmatched rows, which the expression itself would not show.
+    let simple = |i: &Item| match &i.expr {
+        Expr::Column(_) => true,
+        other => {
+            let mut plain = !joined;
+            other.walk(&mut |e| {
+                plain &= e.subquery().is_none() && !matches!(e, Expr::Unknown { .. })
+            });
+            plain
+        }
+    };
+    is_plain(source) && items.iter().all(simple)
+}
+
+/// Copies conditions on a derived table into the queries behind it, as MySQL
+/// does, so that indexes inside can serve them.
+fn push_down(op: &mut Op, predicate: &Expr) {
+    match op {
+        Op::Filter { input, .. } => push_down(input, predicate),
+        Op::Join {
+            kind, left, right, ..
+        } => {
+            push_down(left, predicate);
+            if *kind == JoinKind::Inner {
+                push_down(right, predicate);
+            }
+        }
+        Op::Derived { rel, queries, .. } => {
+            let names: Option<Vec<String>> = queries.first().and_then(output_names);
+            let Some(names) = names else { return };
+            for part in predicate.conjuncts() {
+                let columns = part.columns();
+                let mut plain = !part.has_unknown() && !columns.is_empty();
+                part.walk(&mut |e| plain &= e.subquery().is_none());
+                if plain && columns.iter().all(|c| c.rel == *rel) {
+                    let used: Option<Vec<usize>> = columns
+                        .iter()
+                        .map(|c| names.iter().position(|n| *n == c.name))
+                        .collect();
+                    if let Some(used) = used {
+                        for query in queries.iter_mut() {
+                            push_into(query, part, &names, &used);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_into(query: &mut Op, predicate: &Expr, names: &[String], used: &[usize]) {
+    let Op::Project { input, items } = query else {
+        return;
+    };
+    // Below a LIMIT the condition would change which rows are kept, and below
+    // a GROUP BY only its keys are the same for the whole group.
+    let mut allowed = items.len() == names.len();
+    input.walk(&mut |op| match op {
+        Op::Limit { .. } | Op::Unknown { .. } => allowed = false,
+        Op::Aggregate { keys, .. } => {
+            allowed &= used.iter().all(|i| {
+                let key = items.get(*i).and_then(|i| i.expr.as_column());
+                key.is_some_and(|c| keys.iter().any(|k| k.as_column() == Some(c)))
+            });
+        }
+        _ => {}
+    });
+    if !allowed || used.iter().any(|i| items[*i].expr.has_unknown()) {
+        return;
+    }
+    let mut inner = predicate.clone();
+    inner.replace_columns(&|c| {
+        let at = names.iter().position(|n| *n == c.name)?;
+        Some(items[at].expr.clone())
+    });
+    let source = input.source_mut();
+    push_down(source, &inner);
+    let old = std::mem::replace(source, Op::Values { values: vec![] });
+    *source = Op::Filter {
+        input: Box::new(old),
+        predicate: inner,
+    };
+}
+
 fn find_alias(name: &str, items: &[Item]) -> Option<Expr> {
     let name = name.to_lowercase();
     items
@@ -1247,23 +1567,28 @@ fn literal(value: &ast::Value) -> Expr {
 fn binary(op: &Bin, left: Expr, right: Expr) -> Expr {
     let compare = |op| (op, Box::new(left.clone()), Box::new(right.clone()));
     let (op, left, right) = match op {
+        // Appended in place: a chain of thousands arrives one operand at a time.
         Bin::And => {
-            let args = [left, right].into_iter().flat_map(|e| match e {
+            let mut args = match left {
                 Expr::And { args } => args,
                 other => vec![other],
-            });
-            return Expr::And {
-                args: args.collect(),
             };
+            match right {
+                Expr::And { args: more } => args.extend(more),
+                other => args.push(other),
+            }
+            return Expr::And { args };
         }
         Bin::Or => {
-            let args = [left, right].into_iter().flat_map(|e| match e {
+            let mut args = match left {
                 Expr::Or { args } => args,
                 other => vec![other],
-            });
-            return Expr::Or {
-                args: args.collect(),
             };
+            match right {
+                Expr::Or { args: more } => args.extend(more),
+                other => args.push(other),
+            }
+            return Expr::Or { args };
         }
         Bin::Eq => compare(CompareOp::Eq),
         Bin::NotEq => compare(CompareOp::Ne),

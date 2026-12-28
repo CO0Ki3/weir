@@ -126,7 +126,7 @@ fn simplify(
             input: Box::new(simplify(input, rejected, cx, found)),
             items: items.clone(),
         },
-        Op::Scan { .. } | Op::Values { .. } | Op::Unknown { .. } => op.clone(),
+        Op::Scan { .. } | Op::Values { .. } | Op::Unknown { .. } | Op::Derived { .. } => op.clone(),
     }
 }
 
@@ -409,7 +409,10 @@ fn is_pure(expr: &Expr) -> bool {
         if let Some(query) = e.subquery() {
             query.walk(&mut |op| {
                 // LIMIT may pick any of several tied rows.
-                pure &= !matches!(op, Op::Limit { .. } | Op::Unknown { .. });
+                pure &= !matches!(
+                    op,
+                    Op::Limit { .. } | Op::Unknown { .. } | Op::Derived { .. }
+                );
             });
         }
     });
