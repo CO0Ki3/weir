@@ -141,11 +141,17 @@ pub enum Grouping {
     Rollup,
     /// CUBE or GROUPING SETS, which need several orders.
     Sets,
+    /// PIVOT, which also turns rows into columns.
+    Pivot,
 }
 
 impl Grouping {
     pub fn is_plain(&self) -> bool {
         *self == Grouping::Plain
+    }
+
+    pub fn has_totals(&self) -> bool {
+        matches!(self, Grouping::Rollup | Grouping::Sets)
     }
 }
 

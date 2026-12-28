@@ -142,6 +142,7 @@ impl Printer<'_> {
                         Grouping::Plain => "keys",
                         Grouping::Rollup => "rollup",
                         Grouping::Sets => "sets of",
+                        Grouping::Pivot => "pivot",
                     };
                     format!(
                         "aggregate {input}, {how} [{keys}], [{}]",

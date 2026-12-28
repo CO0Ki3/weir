@@ -128,6 +128,8 @@ pub struct Table {
     /// The primary key, if any, comes first.
     pub indexes: Vec<Index>,
     pub fulltext: Vec<Vec<String>>,
+    /// Kept by MyISAM or Aria instead of InnoDB.
+    pub myisam: bool,
     /// Never used for reading, but unique ones still hold.
     pub invisible: Vec<Index>,
     pub foreign_keys: Vec<ForeignKey>,
@@ -410,7 +412,13 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
         Engine::PostgreSql | Engine::SqlServer | Engine::Sqlite => rules.default_collation.into(),
     };
     let name = last_name(&create.name);
+    let options = create
+        .table_options
+        .to_string()
+        .to_lowercase()
+        .replace(' ', "");
     let mut table = Table {
+        myisam: options.contains("engine=myisam") || options.contains("engine=aria"),
         schema: schema_of(&create.name),
         ..Table::default()
     };

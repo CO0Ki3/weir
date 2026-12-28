@@ -4,7 +4,7 @@
 use crate::access;
 use crate::catalog::{Catalog, Column, Index, Method, Table, TypeClass};
 use crate::facts::{Columns, Context, Facts, simplify_joins};
-use crate::lower::{MATCH, ROW};
+use crate::lower::{MATCH, MATCH_BOOLEAN, ROW};
 use crate::plan::*;
 use crate::print;
 use crate::rules::{Other, Rules, WIDE};
@@ -425,7 +425,8 @@ impl Reporter<'_> {
                 let message = format!("{reason}: `{sql}`");
                 self.add(Severity::Unknown, "not-understood", message, vec![]);
             }
-            Expr::Call { name, args } if name == MATCH => self.full_text(args),
+            Expr::Call { name, args } if name == MATCH => self.full_text(args, false),
+            Expr::Call { name, args } if name == MATCH_BOOLEAN => self.full_text(args, true),
             Expr::Scalar { query } => self.correlated(query),
             Expr::Or { args } if filters => self.or(expr, args),
             Expr::Like { arg, pattern } if filters && arg.as_column().is_some() => {
@@ -440,7 +441,8 @@ impl Reporter<'_> {
                 for (side, other) in [(left, right), (right, left)] {
                     let seeks =
                         |name: &str| self.cx.catalog.rules.seeking_functions.contains(&name);
-                    let wrapped = matches!(&**side, Expr::Call { name, .. } if name != ROW && !seeks(name))
+                    let searches = |name: &str| [MATCH, MATCH_BOOLEAN].contains(&name);
+                    let wrapped = matches!(&**side, Expr::Call { name, .. } if name != ROW && !searches(name) && !seeks(name))
                         && !self.has_expression_index(side);
                     if wrapped && !side.columns().is_empty() && other.columns().is_empty() {
                         let message = format!("`{}` cannot use a plain index", self.show(expr));
@@ -461,12 +463,16 @@ impl Reporter<'_> {
     }
 
     /// MATCH (a, b) AGAINST needs an index on exactly these columns.
-    fn full_text(&mut self, columns: &[Expr]) {
+    fn full_text(&mut self, columns: &[Expr], boolean: bool) {
         let columns: Option<Vec<&ColumnRef>> = columns.iter().map(Expr::as_column).collect();
         let Some(columns) = columns else { return };
         let Some(table) = columns.first().and_then(|c| self.cx.table(c.rel)) else {
             return;
         };
+        // MyISAM searches in boolean mode without one.
+        if boolean && table.myisam {
+            return;
+        }
         let wanted: BTreeSet<&String> = columns.iter().map(|c| &c.name).collect();
         let mut indexes = table.fulltext.iter();
         if !indexes.any(|i| i.iter().collect::<BTreeSet<_>>() == wanted) {
@@ -667,6 +673,12 @@ impl Reporter<'_> {
                 .take(always)
                 .filter_map(|k| k.as_column().cloned());
             &self.fixed_by_primary_keys(&whole.collect(), input) | &columns
+        } else if grouping.has_totals() {
+            let whole = keys
+                .iter()
+                .take(always)
+                .filter_map(|k| k.as_column().cloned());
+            &facts.closure(&whole.collect()) | &columns
         } else {
             facts.closure(&columns)
         };
@@ -811,7 +823,7 @@ impl Reporter<'_> {
                     grouping: how,
                     ..
                 } => {
-                    if !how.is_plain() {
+                    if how.has_totals() {
                         grouping = Some((*how, keys));
                     }
                     aggregates.push((keys, *distinct));

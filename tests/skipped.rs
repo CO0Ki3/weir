@@ -114,8 +114,10 @@ fn full_text() {
     silent("mysql", &search("s", ""));
     silent("mysql", &search("t.s", "in boolean mode"));
     assert_eq!(codes("mysql", &search("s, a", "")), ["missing-index"]);
-    // MyISAM needs no index for this one.
-    silent("mysql", &search("s, a", "in boolean mode"));
+    assert_eq!(
+        codes("mysql", &search("s, a", "in boolean mode")),
+        ["missing-index"]
+    );
     silent("sqlserver", "select id from t where contains(s, 'x')");
 }
 
@@ -260,4 +262,168 @@ fn words_that_only_look_like_syntax() {
     ] {
         silent(database, sql);
     }
+}
+
+// The rest are cases that a review found, each confirmed on a real server.
+
+fn codes_in(database: &str, schema: &str, sql: &str) -> Vec<&'static str> {
+    let catalog = Catalog::read(schema, Rules::named(database).unwrap()).unwrap();
+    let statements = lower_script(sql, "q.sql", &catalog).unwrap();
+    analyze(&statements[0], &catalog)
+        .iter()
+        .map(|d| d.code)
+        .collect()
+}
+
+#[test]
+fn a_pivot_is_no_group_by() {
+    silent(
+        "sqlserver",
+        "select * from (select id, g, a from t) s pivot (sum(a) for g in ([1], [2])) p",
+    );
+    silent(
+        "sqlserver",
+        "select id, v from t unpivot (v for k in (a, b)) u where u.id = 5 and v = 1",
+    );
+    let schema = "create table t (id int, a int, b int);";
+    let sql = "select id, v from t unpivot (v for k in (a, b)) u where u.id = 5";
+    assert_eq!(codes_in("sqlserver", schema, sql), ["full-scan"]);
+}
+
+#[test]
+fn the_short_not_binds_tighter() {
+    for condition in [
+        "!(c.n) is null",
+        "!c.n is null",
+        "!c.n = 1",
+        "!isnull(c.n) = 0",
+    ] {
+        let sql = format!("select t.id from t left join c on c.t_id = t.id where {condition}");
+        for database in ["mysql", "mariadb"] {
+            assert!(
+                !codes(database, &sql).contains(&"outer-join-nullified"),
+                "{sql}"
+            );
+        }
+    }
+    let sql = "select t.id from t left join c on c.t_id = t.id where !(c.n in (1, 2)) limit 5";
+    assert!(codes("mysql", sql).contains(&"outer-join-nullified"));
+    silent(
+        "mysql",
+        "select !a, !isnull(a), !exists(select 1 from c where c.id = 1) from t where g = 1 and !a order by id",
+    );
+}
+
+#[test]
+fn searches_that_an_index_answers() {
+    silent(
+        "mysql",
+        "select id from t where match (s) against ('x') > 0.5",
+    );
+    let schema = "create table m (id int not null primary key, j json, key mv ((cast(json_extract(`j`,_utf8mb4'$.a') as unsigned array))));";
+    for condition in [
+        "5 member of (j->'$.a')",
+        "json_contains(j->'$.a', '[1]')",
+        "json_overlaps(j->'$.a', '[1]')",
+    ] {
+        let sql = format!("select id from m where {condition}");
+        assert!(codes_in("mysql", schema, &sql).is_empty(), "{sql}");
+        assert_eq!(
+            codes_in(
+                "mysql",
+                "create table m (id int not null primary key, j json);",
+                &sql
+            ),
+            ["full-scan"]
+        );
+    }
+    let boolean = "select id from m where match (s) against ('x' in boolean mode)";
+    let table = |engine: &str| {
+        format!("create table m (id int not null primary key, s text) ENGINE={engine};")
+    };
+    assert_eq!(
+        codes_in("mysql", &table("InnoDB"), boolean),
+        ["missing-index"]
+    );
+    assert!(codes_in("mysql", &table("MyISAM"), boolean).is_empty());
+}
+
+#[test]
+fn names_that_are_keywords_elsewhere() {
+    let schema =
+        "create table e (id int not null primary key, `mod` int, `lock` int, key m (`mod`));";
+    assert!(
+        codes_in(
+            "mysql",
+            schema,
+            "select e.mod, e.lock from e where e.mod = 3"
+        )
+        .is_empty()
+    );
+    silent(
+        "postgresql",
+        "select x.id from (select id, t_id from c where id = 1) cycle join t x using (id)",
+    );
+    silent(
+        "postgresql",
+        "select count(*) cycle from t join c using (id) where t.id = 1",
+    );
+    let with = "create table cy (id int primary key, cycle int, status int);";
+    let sql = "update cy set status = 1 where cycle = 5 and id = 1";
+    assert!(codes_in("postgresql", with, sql).is_empty());
+    assert_eq!(
+        codes_in("postgresql", &with.replace(", status int", ""), sql),
+        ["not-understood"]
+    );
+}
+
+#[test]
+fn totals_over_a_primary_key() {
+    let sql = "select id, s, count(*) from t group by id with rollup";
+    assert_eq!(codes("mysql", sql), ["arbitrary-value"]);
+    silent(
+        "mysql",
+        "select id, count(*) from t group by id with rollup",
+    );
+}
+
+#[test]
+fn more_common_statements() {
+    for sql in [
+        "select id from t (nolock) where g = 1",
+        "select x.id from t x (nolock) join c (nolock) on c.t_id = x.id where x.g = 1",
+    ] {
+        assert!(
+            codes("sqlserver", sql).iter().all(|c| *c == "not-modelled"),
+            "{sql}"
+        );
+    }
+    silent("sqlserver", "select next value for sq");
+    silent(
+        "mysql",
+        "update t, c set t.a = c.n where c.t_id = t.id and t.g = 1",
+    );
+    silent(
+        "postgresql",
+        "select array(select id from c where c.t_id = 1)",
+    );
+}
+
+#[test]
+fn long_inserts_stay_fast() {
+    let rows = vec!["(interval(3, 1, 2), char(65), !(1))"; 10_000].join(", ");
+    let start = std::time::Instant::now();
+    codes(
+        "mysql",
+        &format!("insert into c (id, t_id, n) values {rows}"),
+    );
+    assert!(start.elapsed().as_secs() < 5);
+}
+
+#[test]
+fn text_that_ends_too_early() {
+    assert_eq!(
+        codes("postgresql", "select id from t for no key"),
+        ["not-understood"]
+    );
 }

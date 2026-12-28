@@ -396,7 +396,8 @@ impl Chunk {
         for (n, (i, word)) in words.iter().enumerate().rev() {
             let next = |k: usize| words.get(n + k).map(|w| w.1.as_str());
             // FOR NO KEY UPDATE and FOR KEY SHARE lock less, which is not modelled.
-            if word == "FOR" && next(1) == Some("NO") && next(2) == Some("KEY") {
+            if word == "FOR" && next(1) == Some("NO") && next(2) == Some("KEY") && next(3).is_some()
+            {
                 self.tokens.drain(words[n + 1].0..words[n + 3].0);
             } else if word == "FOR" && next(1) == Some("KEY") && next(2) == Some("SHARE") {
                 self.tokens.drain(words[n + 1].0..words[n + 2].0);
@@ -471,26 +472,68 @@ impl Chunk {
 
     /// Columns that SEARCH and CYCLE clauses of PostgreSQL add to a CTE.
     fn added_columns(&self) -> Vec<String> {
-        let words: Vec<String> = self.words().map(|(_, w)| w).collect();
-        let clause =
-            |w: &[String]| w[0] == "SEARCH" && ["DEPTH", "BREADTH"].contains(&w[1].as_str());
-        let used = words.windows(2).any(clause) || words.iter().any(|w| w == "CYCLE");
-        if !used || !self.rules.is_postgres() {
+        if !self.rules.is_postgres() {
             return vec![];
         }
-        let after = words
-            .windows(2)
-            .filter(|w| w[0] == "SET" || w[0] == "USING");
-        after.map(|w| w[1].to_lowercase()).collect()
+        let words = self.words().map(|(i, _)| i);
+        words
+            .filter_map(|i| self.walk_order(i))
+            .flat_map(|(names, _)| names)
+            .collect()
+    }
+
+    /// If a SEARCH or CYCLE clause starts here, the columns that it adds and
+    /// its last token.
+    fn walk_order(&self, at: usize) -> Option<(Vec<String>, usize)> {
+        let is = |t: &Token, text: &str| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(text));
+        let first = &self.tokens[at].token;
+        let (search, cycle) = (is(first, "search"), is(first, "cycle"));
+        if !(search || cycle) || !matches!(self.beside(at, true), Some((_, Token::RParen))) {
+            return None;
+        }
+        // Before the names there are only words, values and commas.
+        let find = |from: usize, text: &str| {
+            let mut i = from;
+            loop {
+                let (next, token) = self.beside(i, false)?;
+                match token {
+                    t if is(t, text) => return Some(next),
+                    Token::Word(_)
+                    | Token::Comma
+                    | Token::Number(..)
+                    | Token::SingleQuotedString(_) => {
+                        i = next;
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        let name = |at: usize| match self.beside(at, false) {
+            Some((i, Token::Word(w))) => Some((i, w.value.to_lowercase())),
+            _ => None,
+        };
+        let (end, set) = name(find(at, "set")?)?;
+        if search {
+            return Some((vec![set], end));
+        }
+        let (end, path) = name(find(end, "using")?)?;
+        Some((vec![set, path], end))
     }
 
     /// Token at the end of the group that opens at `open`.
     fn end_of(&self, open: usize) -> usize {
-        let depths = self.depths();
-        let rest = self.tokens.iter().enumerate().skip(open + 1);
-        let mut ends =
-            rest.filter(|(i, t)| t.token == Token::RParen && depths[*i] == depths[open] + 1);
-        ends.next().map_or(self.tokens.len() - 1, |(i, _)| i)
+        let mut depth = 0;
+        for (i, t) in self.tokens.iter().enumerate().skip(open) {
+            match t.token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return i;
+            }
+        }
+        self.tokens.len() - 1
     }
 
     /// The token before or after one, leaving out space.
@@ -535,6 +578,19 @@ impl Chunk {
             let new = new.map(|token| TokenWithSpan { token, span });
             self.tokens.splice(at..=at, new);
         }
+        // UPDATE t, c SET ... joins them.
+        if mysql && self.starts_with(&["UPDATE"]) {
+            let depths = self.depths();
+            let set = self.words().find(|(i, w)| w == "SET" && depths[*i] == 0);
+            for i in (0..set.map_or(0, |(i, _)| i)).rev() {
+                if self.tokens[i].token == Token::Comma && depths[i] == 0 {
+                    let span = self.tokens[i].span;
+                    let new = [space(), word("CROSS"), space(), word("JOIN"), space()];
+                    let new = new.map(|token| TokenWithSpan { token, span });
+                    self.tokens.splice(i..=i, new);
+                }
+            }
+        }
         let words: Vec<(usize, String)> = self.words().collect();
         let deleting = words.first().is_some_and(|w| w.1 == "DELETE");
         for (n, (i, text)) in words.iter().enumerate().rev() {
@@ -545,6 +601,10 @@ impl Chunk {
             };
             let before = n.checked_sub(1).map_or("", |m| words[m].1.as_str());
             let end = |k: usize| words[n + k].0;
+            // `x.mod` is a column, whatever it is called.
+            if matches!(self.beside(i, true), Some((_, Token::Period))) {
+                continue;
+            }
             let group = self.group_at(i + 1);
             match text.as_str() {
                 "LOCK" if mysql && has(1, &["IN", "SHARE", "MODE"]) => {
@@ -569,10 +629,16 @@ impl Chunk {
                 // The function INTERVAL(a, 1, 10), not a span of time.
                 "INTERVAL" if mysql && group.is_some() => {
                     let open = group.expect("just checked");
-                    let (last, depths) = (self.end_of(open), self.depths());
-                    let mut inside = open + 1..last;
-                    let inner = depths[open] + 1;
-                    if inside.any(|j| self.tokens[j].token == Token::Comma && depths[j] == inner) {
+                    let mut depth = 0;
+                    let several = self.tokens[open..=self.end_of(open)].iter().any(|t| {
+                        match t.token {
+                            Token::LParen => depth += 1,
+                            Token::RParen => depth -= 1,
+                            _ => {}
+                        }
+                        depth == 1 && t.token == Token::Comma
+                    });
+                    if several {
                         self.tokens[i].token = word("interval_index");
                     }
                 }
@@ -598,23 +664,33 @@ impl Chunk {
                         self.tokens.drain(i..=last);
                     }
                 }
-                "NEXT" if mysql && has(1, &["VALUE", "FOR"]) && words.len() > n + 3 => {
+                "NEXT"
+                    if (mysql || sqlserver) && has(1, &["VALUE", "FOR"]) && words.len() > n + 3 =>
+                {
                     self.tokens.drain(i + 1..=end(3));
                     self.tokens[i].token = word("NULL");
                 }
                 "SYMMETRIC" if postgres && before == "BETWEEN" => {
                     self.tokens.remove(i);
                 }
-                "SEARCH" if postgres && (has(1, &["DEPTH"]) || has(1, &["BREADTH"])) => {
-                    let set = words[n..].iter().position(|(_, w)| w == "SET");
-                    if let Some(last) = set.and_then(|s| words.get(n + s + 1)) {
-                        self.tokens.drain(i..=last.0);
+                "SEARCH" | "CYCLE" if postgres => {
+                    if let Some((_, last)) = self.walk_order(i) {
+                        self.tokens.drain(i..=last);
                     }
                 }
-                "CYCLE" if postgres && matches!(self.beside(i, true), Some((_, Token::RParen))) => {
-                    let using = words[n..].iter().position(|(_, w)| w == "USING");
-                    if let Some(last) = using.and_then(|s| words.get(n + s + 1)) {
-                        self.tokens.drain(i..=last.0);
+                // FROM t (nolock), without the WITH that newer code writes.
+                "NOLOCK" | "READPAST" | "UPDLOCK" | "HOLDLOCK" | "ROWLOCK" | "TABLOCK"
+                | "READUNCOMMITTED"
+                    if sqlserver =>
+                {
+                    if let Some((open, Token::LParen)) = self.beside(i, true)
+                        && before != "WITH"
+                        && let Some((_, Token::Word(_))) = self.beside(open, true)
+                    {
+                        let span = self.tokens[i].span;
+                        let new = [space(), word("WITH"), space()];
+                        let new = new.map(|token| TokenWithSpan { token, span });
+                        self.tokens.splice(open..open, new);
                     }
                 }
                 "TOP" if sqlserver && ["UPDATE", "DELETE"].contains(&before) => {
@@ -695,24 +771,71 @@ impl Chunk {
 
     /// MariaDB dumps `NOT EXISTS (...)` as `!exists(...)`.
     fn spell_out_not(&mut self) {
+        let ends = [
+            "and", "or", "xor", "from", "where", "group", "having", "order", "limit", "union",
+            "then", "else", "end", "when", "as", "for", "on", "join", "left", "right", "inner",
+        ];
+        // Inserted at once, since a long statement can have thousands.
+        let mut added: BTreeMap<usize, Vec<Token>> = BTreeMap::new();
         for i in 0..self.tokens.len() {
-            let next = self.tokens.get(i + 1).map(|t| &t.token);
-            let whole = match next {
-                Some(Token::LParen) => true,
-                Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("exists") => true,
-                // `!a = b` compares `!a`, unlike NOT.
-                Some(Token::Word(_)) => match self.beside(i + 1, false) {
-                    None | Some((_, Token::Comma | Token::RParen | Token::EOF)) => true,
-                    Some((_, Token::Word(w))) => {
-                        ["and", "or", "from"].contains(&w.value.to_lowercase().as_str())
+            if self.tokens[i].token != Token::ExclamationMark {
+                continue;
+            }
+            // Up to the end of a group, a column or a call.
+            let mut last = i;
+            while let Some((at, token)) = self.beside(last, false) {
+                let first = last == i;
+                match token {
+                    Token::LParen if first => {
+                        last = self.end_of(at);
+                        break;
                     }
-                    _ => false,
-                },
+                    Token::LParen => last = self.end_of(at),
+                    Token::Word(_) | Token::Number(..) | Token::Placeholder(_) if first => {
+                        last = at
+                    }
+                    Token::Period => match self.beside(at, false) {
+                        Some((next, _)) => last = next,
+                        None => break,
+                    },
+                    _ => break,
+                }
+            }
+            if last == i {
+                continue;
+            }
+            // `!a = b` compares `!a`, unlike NOT.
+            let plain = match self.beside(last, false) {
+                None | Some((_, Token::Comma | Token::RParen | Token::EOF)) => true,
+                Some((_, Token::Word(w))) => ends.contains(&w.value.to_lowercase().as_str()),
                 _ => false,
             };
-            if self.tokens[i].token == Token::ExclamationMark && whole {
+            if plain {
                 self.tokens[i].token = Token::make_word("NOT", None);
+                let space = Token::Whitespace(Whitespace::Space);
+                added.entry(i + 1).or_default().push(space);
+            } else {
+                self.tokens[i].token = Token::make_word(NEGATED, None);
+                added.entry(i + 1).or_default().push(Token::LParen);
+                added.entry(last + 1).or_default().insert(0, Token::RParen);
             }
+        }
+        if added.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.tokens);
+        let end = old.len();
+        for (i, t) in old.into_iter().enumerate() {
+            let span = t.span;
+            let new = added.remove(&i).into_iter().flatten();
+            self.tokens
+                .extend(new.map(|token| TokenWithSpan { token, span }));
+            self.tokens.push(t);
+        }
+        if let (Some(new), Some(last)) = (added.remove(&end), self.tokens.last()) {
+            let span = last.span;
+            self.tokens
+                .extend(new.into_iter().map(|token| TokenWithSpan { token, span }));
         }
     }
 
@@ -2898,7 +3021,7 @@ impl Lower<'_> {
                         keys,
                         aggregates,
                         distinct: false,
-                        grouping: Grouping::Plain,
+                        grouping: Grouping::Pivot,
                         always: 0,
                     }),
                     items,
@@ -2923,7 +3046,7 @@ impl Lower<'_> {
                 for name in [name.value.to_lowercase(), value.to_string().to_lowercase()] {
                     items.push(Item {
                         expr: Expr::Call {
-                            name: "unpivot".into(),
+                            name: UNPIVOT.into(),
                             args: turned.clone(),
                         },
                         name: Some(name),
@@ -2933,11 +3056,7 @@ impl Lower<'_> {
                     input: Box::new(input),
                     items,
                 };
-                let mut op = self.place(body, alias, false, true, true);
-                if let Op::Derived { fence, .. } = &mut op {
-                    *fence = true;
-                }
-                op
+                self.place(body, alias, false, true, true)
             }
             other => {
                 let rel = self.relation("unknown".into(), None);
@@ -3756,7 +3875,10 @@ impl Lower<'_> {
         let mut distinct = false;
         match &f.args {
             ast::FunctionArguments::None => {}
-            ast::FunctionArguments::Subquery(_) => return unknown("unsupported argument", f),
+            // array(select id from c)
+            ast::FunctionArguments::Subquery(query) => args.push(Expr::Scalar {
+                query: Box::new(self.query(query)),
+            }),
             ast::FunctionArguments::List(list) => {
                 distinct = matches!(
                     list.duplicate_treatment,
@@ -4016,7 +4138,7 @@ fn push_into(query: &mut Op, predicate: &Expr, names: &[String], used: &[usize],
     let mut allowed = items.len() == names.len();
     input.walk(&mut |op| match op {
         Op::Limit { .. } | Op::Unknown { .. } => allowed = false,
-        Op::Aggregate { grouping, .. } if !grouping.is_plain() => allowed = false,
+        Op::Aggregate { grouping, .. } if grouping.has_totals() => allowed = false,
         Op::Aggregate { keys, .. } => {
             allowed &= used.iter().all(|i| {
                 let key = items.get(*i).and_then(|i| i.expr.as_column());
@@ -4066,6 +4188,10 @@ fn push_into(query: &mut Op, predicate: &Expr, names: &[String], used: &[usize],
         let at = names.iter().position(|n| *n == c.name)?;
         Some(items[at].expr.clone())
     });
+    let turned = |i: &usize| matches!(&items[*i].expr, Expr::Call { name, .. } if name == UNPIVOT);
+    if used.iter().any(turned) {
+        return;
+    }
     // With each level of nesting the condition can grow several times over.
     let mut size = 0;
     inner.walk(&mut |_| size += 1);
@@ -4109,6 +4235,12 @@ pub const MATCH_BOOLEAN: &str = "match_against_boolean";
 
 /// Stands for GROUPING SETS where the parser takes only functions.
 const GROUPING_SETS: &str = "weir_grouping_sets";
+
+/// Name of the calls that stand for the columns UNPIVOT makes.
+const UNPIVOT: &str = "unpivot";
+
+/// Name of the call for `!a` where NOT would mean something else.
+const NEGATED: &str = "weir_negated";
 
 /// Columns that nothing is known about, from `x.*` over a function.
 const COLUMNS: &str = "*";

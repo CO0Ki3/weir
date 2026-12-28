@@ -1,6 +1,6 @@
 //! Which indexes can narrow the read of each table.
 
-use crate::catalog::{Index, Method, TypeClass};
+use crate::catalog::{Index, Method, SeekPart, Table, TypeClass};
 use crate::facts::{Context, Facts, simplify_joins};
 use crate::lower::ROW;
 use crate::lower::{MATCH, MATCH_BOOLEAN};
@@ -116,7 +116,29 @@ fn collect(root: &Op, cx: &Context, found: &mut Vec<Block>) {
 /// for MySQL, which rejects the query without it.
 fn is_full_text(expr: &Expr) -> bool {
     let names = [MATCH, MATCH_BOOLEAN, "contains", "freetext"];
-    matches!(expr, Expr::Call { name, .. } if names.contains(&name.as_str()))
+    let mut found = false;
+    expr.walk(&mut |e| {
+        found |= matches!(e, Expr::Call { name, .. } if names.contains(&name.as_str()));
+    });
+    found
+}
+
+/// A search in a JSON array that a multi-valued index of MySQL answers.
+fn is_in_array(expr: &Expr, table: Option<&Table>) -> bool {
+    let names = ["member_of", "json_contains", "json_overlaps"];
+    let Expr::Call { name, .. } = expr else {
+        return false;
+    };
+    let columns = expr.columns();
+    let serves = |s: &SeekPart| {
+        let label = s.label.to_lowercase();
+        label.contains("array") && columns.iter().any(|c| label.contains(&c.name))
+    };
+    let mut parts = table
+        .into_iter()
+        .flat_map(|t| &t.indexes)
+        .filter_map(|i| i.seek.first());
+    names.contains(&name.as_str()) && parts.any(serves)
 }
 
 /// Access to the tables of one FROM clause. Expects simplified joins.
@@ -148,7 +170,7 @@ pub fn of_block(root: &Op, cx: &Context) -> Block {
             {
                 let columns = expr.columns().into_iter().filter(|c| c.rel == *rel);
                 restricted.extend(columns);
-                if is_full_text(expr) {
+                if is_full_text(expr) || is_in_array(expr, cx.table(*rel)) {
                     merged.insert(*rel);
                 }
                 if let Expr::Or { args } = expr
