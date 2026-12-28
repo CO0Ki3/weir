@@ -1,0 +1,41 @@
+name: Weir
+description: Finds SQL queries that a pull request makes slower
+inputs:
+  before-schema:
+    description: Schema of the base commit, from mysqldump --no-data
+    required: true
+  after-schema:
+    description: Schema of the pull request
+    required: true
+  before-log:
+    description: MySQL general log of the tests on the base commit
+    required: true
+  after-log:
+    description: MySQL general log of the tests on the pull request
+    required: true
+  strict:
+    description: Also fail if a new query has problems
+    default: "false"
+  comment:
+    description: Post the report as a pull request comment. Needs pull-requests write permission
+    default: "true"
+  github-token:
+    description: Token for the comment
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: cargo build --release --quiet --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" --target-dir "$RUNNER_TEMP/weir"
+    - shell: bash
+      env:
+        BEFORE_SCHEMA: ${{ inputs.before-schema }}
+        AFTER_SCHEMA: ${{ inputs.after-schema }}
+        BEFORE_LOG: ${{ inputs.before-log }}
+        AFTER_LOG: ${{ inputs.after-log }}
+        STRICT: ${{ inputs.strict }}
+        COMMENT: ${{ inputs.comment }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR: ${{ github.event.pull_request.number }}
+        WEIR: ${{ runner.temp }}/weir/release/weir
+      run: bash "$GITHUB_ACTION_PATH/scripts/report.sh"
