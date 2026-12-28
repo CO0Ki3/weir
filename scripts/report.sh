@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Runs the comparison for action.yml and publishes the report.
+set -euo pipefail
+
+work=$(mktemp -d)
+"$WEIR" collect "$BEFORE_LOG" > "$work/before-queries.sql"
+"$WEIR" collect "$AFTER_LOG" > "$work/after-queries.sql"
+args=(--before "$BEFORE_SCHEMA" --after "$AFTER_SCHEMA"
+  --before-queries "$work/before-queries.sql" --after-queries "$work/after-queries.sql")
+if [ "$STRICT" = true ]; then args+=(--strict); fi
+
+code=0
+"$WEIR" diff "${args[@]}" > "$work/text" || code=$?
+if [ "$code" -gt 1 ]; then exit "$code"; fi
+"$WEIR" diff "${args[@]}" --mermaid > "$work/diagram" || true
+
+marker="<!-- weir -->"
+{
+  echo "$marker"
+  if [ "$code" -eq 0 ]; then echo "### Weir: no query got worse"; else echo "### Weir: queries got worse"; fi
+  echo
+  # Four backticks, because SQL can contain three. Comments hold 65536 characters.
+  echo '````'
+  sed "s|$work/||g" "$work/text" | head -c 40000
+  echo
+  echo '````'
+  if [ -s "$work/diagram" ] && [ "$(wc -c < "$work/diagram")" -lt 20000 ]; then
+    echo '```mermaid'
+    cat "$work/diagram"
+    echo '```'
+  fi
+} > "$work/report.md"
+cat "$work/text"
+cat "$work/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+if [ "$COMMENT" = true ] && [ -n "$PR" ]; then
+  comments="repos/$GITHUB_REPOSITORY/issues/$PR/comments"
+  # Pull requests from forks get a read-only token. The summary still has the report.
+  id=$(gh api --paginate "$comments" --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n 1) || id=
+  if [ -n "$id" ]; then
+    gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@"$work/report.md" > /dev/null || echo "::warning::could not update the comment"
+  else
+    gh api "$comments" -F body=@"$work/report.md" > /dev/null || echo "::warning::could not post the comment"
+  fi
+fi
+exit "$code"
