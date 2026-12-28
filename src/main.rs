@@ -13,7 +13,7 @@ usage: weir check --schema <schema.sql> [--json] <query.sql>...
 A schema file holds CREATE TABLE statements or the output of mysqldump --no-data.
 Queries given to map add the relations that their joins suggest.
 
-collect prints the distinct SELECT statements in a MySQL general log.
+collect prints the distinct statements in a MySQL general log.
 
 diff exits with 1 if a query got worse, or with --strict if a new query has problems. Any error exits with 2.";
 
@@ -162,12 +162,6 @@ fn collect(args: Args) -> Result<ExitCode, String> {
         println!("{query};\n");
     }
     eprintln!("{} distinct queries", found.queries.len());
-    if found.writes > 0 {
-        eprintln!(
-            "{} writes skipped, they are not supported yet",
-            found.writes
-        );
-    }
     if found.unreadable > 0 {
         eprintln!("{} statements could not be read", found.unreadable);
     }
@@ -281,7 +275,7 @@ fn compare(args: Args) -> Result<ExitCode, String> {
         println!();
     }
     println!("{} queries compared, {worse} got worse", new.len());
-    let unknown = new.iter().filter(|s| s.root.has_unknown()).count();
+    let unknown = new.iter().filter(|s| s.has_unknown()).count();
     if unknown > 0 {
         println!("{unknown} not fully understood, so problems there can be missed");
     }

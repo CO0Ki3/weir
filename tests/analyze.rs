@@ -167,7 +167,7 @@ fn or_on_one_column_is_fine() {
 #[test]
 fn unsupported_input_is_reported() {
     for sql in [
-        "update users set bio = '' where id = 1",
+        "truncate table users",
         "select id from users union select id from orders",
         "with x as (select 1) select * from x",
         "select missing from users",

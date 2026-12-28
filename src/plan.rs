@@ -40,9 +40,49 @@ pub struct Statement {
     pub sql: String,
     /// Indexed by `RelId`; covers nested queries too.
     pub relations: Vec<Relation>,
+    /// For a write, the rows it reads. The assigned values are its projection.
     pub root: Op,
+    pub write: Option<Write>,
     /// Clauses that were read but are not represented, such as locks and hints.
     pub ignored: Vec<String>,
+}
+
+impl Statement {
+    pub fn has_unknown(&self) -> bool {
+        let columns = self.write.iter().flat_map(|w| &w.columns);
+        self.root.has_unknown() || columns.into_iter().any(Expr::has_unknown)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum WriteKind {
+    Insert,
+    Replace,
+    Update,
+    Delete,
+}
+
+impl WriteKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            WriteKind::Insert => "INSERT",
+            WriteKind::Replace => "REPLACE",
+            WriteKind::Update => "UPDATE",
+            WriteKind::Delete => "DELETE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Write {
+    pub kind: WriteKind,
+    /// Changed tables, by name in the schema.
+    pub tables: Vec<String>,
+    /// Columns that are written. Empty for an INSERT that names none.
+    pub columns: Vec<Expr>,
+    /// Values per row of an INSERT, if that is known.
+    pub width: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -87,6 +127,10 @@ pub enum Op {
     Project {
         input: Box<Op>,
         items: Vec<Item>,
+    },
+    /// Rows written out in the statement. Nothing is read.
+    Values {
+        values: Vec<Expr>,
     },
     /// Something the frontend could not lower. Never dropped silently.
     Unknown {
@@ -301,7 +345,7 @@ impl Expr {
 impl Op {
     pub fn inputs(&self) -> Vec<&Op> {
         match self {
-            Op::Scan { .. } | Op::Unknown { .. } => vec![],
+            Op::Scan { .. } | Op::Values { .. } | Op::Unknown { .. } => vec![],
             Op::Join { left, right, .. } => vec![left, right],
             Op::Filter { input, .. }
             | Op::Aggregate { input, .. }
@@ -314,6 +358,7 @@ impl Op {
     pub fn exprs(&self) -> Vec<&Expr> {
         match self {
             Op::Scan { .. } | Op::Unknown { .. } => vec![],
+            Op::Values { values } => values.iter().collect(),
             Op::Filter { predicate, .. } => vec![predicate],
             Op::Join { on, .. } => on.iter().collect(),
             Op::Aggregate {

@@ -25,11 +25,12 @@ fn keeps_each_application_query_once() {
     assert_eq!(
         found.queries,
         [
+            "insert into users values (1, 'a')",
             "select id from orders\nwhere user_id = 1",
             "select id from users where email = 'a;b'",
         ]
     );
-    assert_eq!((found.writes, found.unreadable), (1, 0));
+    assert_eq!(found.unreadable, 0);
 }
 
 fn same(a: &str, b: &str) -> bool {

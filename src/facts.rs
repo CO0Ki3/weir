@@ -126,7 +126,7 @@ fn simplify(
             input: Box::new(simplify(input, rejected, cx, found)),
             items: items.clone(),
         },
-        Op::Scan { .. } | Op::Unknown { .. } => op.clone(),
+        Op::Scan { .. } | Op::Values { .. } | Op::Unknown { .. } => op.clone(),
     }
 }
 

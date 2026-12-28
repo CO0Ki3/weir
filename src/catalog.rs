@@ -4,6 +4,7 @@
 use crate::mysql::{last_name, lower_expression, split_statements};
 use crate::print;
 use sqlparser::ast::{self, ColumnOption, Statement, TableConstraint};
+use sqlparser::tokenizer::Token;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,9 +25,16 @@ pub struct Column {
     /// As written in the schema, such as `varchar(20)`.
     pub data_type: String,
     pub nullable: bool,
+    /// MySQL can fill it in: a default, AUTO_INCREMENT, or a generated value.
+    pub has_default: bool,
 }
 
 impl Column {
+    /// True if every INSERT has to give a value.
+    pub fn is_required(&self) -> bool {
+        !self.nullable && !self.has_default
+    }
+
     pub fn collation(&self) -> Option<&str> {
         match &self.class {
             TypeClass::String(collation) => Some(collation),
@@ -168,6 +176,7 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
     for def in &create.columns {
         let name = def.name.value.to_lowercase();
         let mut nullable = true;
+        let mut has_default = false;
         let mut collation = None;
         let mut charset = None;
         for option in &def.options {
@@ -186,6 +195,11 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
             };
             match &option.option {
                 ColumnOption::NotNull => nullable = false,
+                ColumnOption::Default(_) | ColumnOption::Generated { .. } => has_default = true,
+                ColumnOption::DialectSpecific(tokens) => {
+                    let auto = |t: &Token| t.to_string().eq_ignore_ascii_case("auto_increment");
+                    has_default |= tokens.iter().any(auto);
+                }
                 ColumnOption::PrimaryKey(_) => primary = Some(own_index("PRIMARY", true)),
                 ColumnOption::Unique(_) => others.push(own_index(&name, true)),
                 ColumnOption::Collation(c) => collation = Some(c.to_string().to_lowercase()),
@@ -206,6 +220,7 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
             class,
             data_type,
             nullable,
+            has_default,
         });
     }
 
