@@ -1,13 +1,12 @@
 # Roadmap
 
-Weir should answer one question in a pull request: **which queries get worse if
-this is merged?** That takes a map of the queries on each side and a comparison
-between the two.
+Weir should answer two questions in a pull request: **how does the database
+structure change, and which queries get worse because of it?**
 
 ```
-base:   schema + queries -> map --+
-                                  +--> diff -> report, exit code
-branch: schema + queries -> map --+
+base:   migrations -> empty MySQL -> schema map --+
+                                                  +--> schema diff --> affected queries
+branch: migrations -> empty MySQL -> schema map --+
 ```
 
 ## Status
@@ -17,54 +16,56 @@ branch: schema + queries -> map --+
 | Analyze queries against one schema | Done |
 | Compare the same queries across two schemas | In review, #1 |
 | Load partitioned tables and invisible indexes | Planned, #2 |
-| Query map | Planned, #5 |
-| Compare maps, so changed queries count too | Planned, #3 |
+| Schema map | Planned, #5 |
+| Compare changed queries, not only changed schemas | Planned, #3 |
 | Collect queries from an application | Not designed |
 | Row counts from production | Not designed |
 
-## Query map
+## Schema map
 
-`weir map --schema schema.sql queries.sql > map.json`
+A schema map is the structure of one database, written to a file:
 
-One entry per query:
+- tables, columns, types, collations, and nullability
+- primary keys, unique keys, and indexes, with column order and direction
+- relations between tables
 
-| Field | Purpose |
-|---|---|
-| `id` | Matches the query with its other version |
-| `loc` | File and line, shown in reports |
-| `sql` | The text, so a report can show what changed |
-| `tables`, `columns` | What breaks if this column is dropped? |
-| `paths` | Index prefixes the query can seek on |
-| `diagnostics` | Problems on this side |
-| `unknown` | Parts that were not understood |
+Relations come from foreign keys. Many databases do not declare them, so joins
+in the queries can suggest more. The map marks those as inferred, because a join
+does not prove a relation.
 
-The map also stores the version of Weir and the schema it was built from.
+The map holds structure only, never rows, so it is safe to keep as a CI artifact.
 
-The `paths` are what the schema allows. Which one MySQL picks depends on row
-counts, so the map must not present them as the plan.
+### Where it comes from
+
+The pull request job starts an empty MySQL, applies the branch's migrations, and
+reads the result. This works with any migration tool and needs no access to a
+real database. `SHOW CREATE TABLE` output already loads today; what is missing is
+reading it from a running server, and keeping foreign keys.
 
 ## Baseline
 
-The baseline is the map of the commit that the branch started from, not of the
-latest `main`. Otherwise other people's merges show up as changes in this pull
+A map means little alone. It is compared with a baseline:
+
+| Baseline | Shows |
+|---|---|
+| The commit the branch started from | What this pull request changes |
+| Production | Drift, such as an index someone added by hand |
+
+The first one decides whether the check fails. It is built in the same job, by
+running the migrations of that commit against a second empty MySQL. The latest
+`main` would not do: other people's merges would show up as changes in this pull
 request.
 
-Both maps are built in the same CI run by the same version of Weir. A map stored
-earlier could come from an older version, and new diagnostics would then look
-like regressions. Stored maps are still useful for history, and `diff` should
-refuse to compare maps from different versions.
+The production baseline is optional and only informs. It needs a schema dump
+from someone with access, and no connection from CI.
 
-## Matching queries
+## Report
 
-A query on one side is matched with the other side by the first rule that applies:
+The pull request comment shows only what changed:
 
-1. The same name, from a `-- name: recent_orders` comment above the query.
-2. The same text, ignoring whitespace, letter case of keywords, and literal values.
-3. The same file and position between two matched queries.
-
-What is left counts as added or removed. An added query has no baseline, so its
-problems are reported but do not fail the check by default. A project can choose
-to be stricter.
+1. A diagram of the changed tables and their direct neighbors.
+2. The list of added, dropped, and changed columns, indexes, and relations.
+3. The queries that get worse, each next to the change that causes it.
 
 ## Open questions
 
