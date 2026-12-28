@@ -12,7 +12,7 @@ usage: weir check --schema <schema.sql> [--json] <query.sql>...
        weir map --schema <schema.sql> [--mermaid] [query.sql]...
 
 Every command takes --database mysql (the default), mariadb, postgresql,
-sqlserver or sqlite.
+sqlserver, sqlite or oracle.
 
 A schema file holds CREATE TABLE statements or the output of mysqldump --no-data
 or pg_dump --schema-only, of scripts/mssql-schema.sql, or of .schema in sqlite3.

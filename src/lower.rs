@@ -552,6 +552,7 @@ impl Chunk {
     fn simplify_query(&mut self) {
         let (mysql, postgres) = (self.rules.is_mysql(), self.rules.is_postgres());
         let (sqlserver, sqlite) = (self.rules.is_sqlserver(), self.rules.is_sqlite());
+        let oracle = self.rules.is_oracle();
         let word = |text: &str| Token::make_word(text, None);
         let space = || Token::Whitespace(Whitespace::Space);
         if mysql {
@@ -759,6 +760,36 @@ impl Chunk {
                         self.tokens.drain(i + 1..=end(1));
                         self.tokens[i].token = word(GROUPING_SETS);
                     }
+                }
+                // FOR UPDATE WAIT 5
+                "WAIT" if oracle => {
+                    if let Some((last, Token::Number(..))) = self.beside(i, false) {
+                        self.tokens.drain(i..=last);
+                    }
+                }
+                // RETURNING id INTO :1
+                "INTO"
+                    if oracle
+                        && words[..n]
+                            .iter()
+                            .any(|w| w.1 == "RETURNING" || w.1 == "RETURN") =>
+                {
+                    self.tokens.truncate(i);
+                }
+                // MAX(a) KEEP (DENSE_RANK FIRST ORDER BY b)
+                "KEEP" if oracle && has(1, &["DENSE_RANK"]) => {
+                    if let Some(open) = group {
+                        let last = self.end_of(open);
+                        self.tokens.drain(i..=last);
+                    }
+                }
+                "UNIQUE" if oracle && before == "SELECT" => self.tokens[i].token = word("DISTINCT"),
+                // DELETE t WHERE ...
+                "DELETE" if oracle && n == 0 && !has(1, &["FROM"]) => {
+                    let span = self.tokens[i].span;
+                    let new = [space(), word("FROM")];
+                    let new = new.map(|token| TokenWithSpan { token, span });
+                    self.tokens.splice(i + 1..i + 1, new);
                 }
                 "MATERIALIZED" if sqlite && ["AS", "NOT"].contains(&before) && group.is_some() => {
                     let from = if before == "NOT" { words[n - 1].0 } else { i };
@@ -1244,6 +1275,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 open_views: vec![],
                 recursions: vec![],
                 functions: BTreeSet::new(),
+                prior: None,
                 extra: added,
                 last_scope: vec![],
             };
@@ -1340,6 +1372,7 @@ fn new_lower(catalog: &Catalog) -> Lower<'_> {
         open_views: vec![],
         recursions: vec![],
         functions: BTreeSet::new(),
+        prior: None,
         extra: vec![],
         last_scope: vec![],
     }
@@ -1431,6 +1464,8 @@ struct Lower<'a> {
     common: BTreeSet<(RelId, String)>,
     /// Views that were expanded, with the relations each brought.
     views: Vec<(String, std::ops::Range<usize>)>,
+    /// In CONNECT BY, the table and its row above.
+    prior: Option<(RelId, RelId)>,
     /// Functions in FROM, whose columns may not be known.
     functions: BTreeSet<RelId>,
     /// Columns that a SEARCH or CYCLE clause adds.
@@ -2081,10 +2116,44 @@ impl Lower<'_> {
         self.ignored
             .extend(select.optimizer_hints.iter().map(|h| h.to_string()));
 
-        let mut op = self
-            .from(&select.from)
-            .unwrap_or(Op::Values { values: vec![] });
-        if let Some(predicate) = &select.selection {
+        let source = match select.connect_by.is_empty() {
+            true => self.from(&select.from),
+            false => match self.hierarchy(&select.from, &select.connect_by) {
+                Some(op) => Some(op),
+                None => return unknown_op("this form of CONNECT BY is not supported", query),
+            },
+        };
+        let mut op = source.unwrap_or(Op::Values { values: vec![] });
+        let mut wanted = None;
+        let selection = match (&select.selection, self.catalog.rules.is_oracle()) {
+            (Some(selection), true) => {
+                let mut parts = vec![];
+                conjuncts(selection, &mut parts);
+                let limits = |p: &&ast::Expr| rows_wanted(p).is_none();
+                wanted = parts.iter().find_map(|p| rows_wanted(p));
+                parts.retain(limits);
+                let marked = parts.iter().filter(|p| !outer_columns(p).is_empty());
+                let marked: Vec<ast::Expr> = marked.map(|p| (*p).clone()).collect();
+                parts.retain(|p| outer_columns(p).is_empty());
+                let rest = parts
+                    .into_iter()
+                    .cloned()
+                    .reduce(|a, b| ast::Expr::BinaryOp {
+                        left: Box::new(a),
+                        op: Bin::And,
+                        right: Box::new(b),
+                    });
+                if !marked.is_empty() {
+                    match self.outer_joins(op, &marked) {
+                        Some(joined) => op = joined,
+                        None => return unknown_op("this use of (+) is not supported", query),
+                    }
+                }
+                rest
+            }
+            (selection, _) => selection.clone(),
+        };
+        if let Some(predicate) = &selection {
             let predicate = self.expr(predicate);
             push_down(&mut op, &predicate, self.catalog.rules);
             op = Op::Filter {
@@ -2093,6 +2162,14 @@ impl Lower<'_> {
             };
         }
 
+        // ROWNUM counts rows before anything groups or sorts them.
+        if let Some(count) = wanted {
+            op = Op::Limit {
+                input: Box::new(op),
+                count: self.expr(&count),
+                offset: None,
+            };
+        }
         let items = self.items(&select.projection);
         let Some((group, grouping, always)) = self.grouping(&select.group_by) else {
             return unknown_op("this form of GROUP BY is not supported", query);
@@ -2186,6 +2263,141 @@ impl Lower<'_> {
             input: Box::new(op),
             items,
         }
+    }
+
+    /// `a.x = b.y (+)` keeps the rows of `a` that have no match in `b`.
+    fn outer_joins(&mut self, mut op: Op, conditions: &[ast::Expr]) -> Option<Op> {
+        let mut waiting: BTreeMap<RelId, Vec<Expr>> = BTreeMap::new();
+        for condition in conditions {
+            let mut rels = BTreeSet::new();
+            for marked in outer_columns(condition) {
+                rels.extend(self.expr(marked).columns().into_iter().map(|c| c.rel));
+            }
+            let mut rels = rels.into_iter();
+            let (Some(rel), None) = (rels.next(), rels.next()) else {
+                return None;
+            };
+            let condition = self.expr(condition);
+            waiting.entry(rel).or_default().push(condition);
+        }
+        let mut tables = BTreeMap::new();
+        let mut rest = Some(op);
+        for rel in waiting.keys() {
+            let (remains, table) = take_table(rest?, *rel)?;
+            tables.insert(*rel, table);
+            rest = remains;
+        }
+        op = rest?;
+        // A table goes on once those that its conditions read are there.
+        while !waiting.is_empty() {
+            let ready = waiting.iter().find(|(rel, conditions)| {
+                let mut read = conditions.iter().flat_map(|c| c.columns());
+                read.all(|c| c.rel == **rel || !waiting.contains_key(&c.rel))
+            });
+            let rel = *ready?.0;
+            op = Op::Join {
+                kind: JoinKind::Left,
+                left: Box::new(op),
+                right: Box::new(tables.remove(&rel)?),
+                on: Some(Expr::And {
+                    args: waiting.remove(&rel)?,
+                }),
+            };
+        }
+        Some(op)
+    }
+
+    /// START WITH and CONNECT BY over one table, which walk it like a recursive CTE.
+    fn hierarchy(
+        &mut self,
+        from: &[ast::TableWithJoins],
+        clauses: &[ast::ConnectByKind],
+    ) -> Option<Op> {
+        let [item] = from else { return None };
+        let TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            ..
+        } = &item.relation
+        else {
+            return None;
+        };
+        if !item.joins.is_empty() {
+            return None;
+        }
+        if last_name(name) == "dual" {
+            return self.from(from);
+        }
+        let mut start = vec![];
+        let mut steps = vec![];
+        for clause in clauses {
+            match clause {
+                ast::ConnectByKind::StartWith { condition, .. } => start.push(&**condition),
+                ast::ConnectByKind::ConnectBy { relationships, .. } => steps.extend(relationships),
+            }
+        }
+        let label = alias
+            .as_ref()
+            .map_or_else(|| last_name(name), |a| a.name.value.to_lowercase());
+        let all = [ast::SelectItem::Wildcard(Default::default())];
+        let filtered = |op: Op, args: Vec<Expr>| match args.is_empty() {
+            true => op,
+            false => Op::Filter {
+                input: Box::new(op),
+                predicate: Expr::And { args },
+            },
+        };
+
+        self.scopes.push(vec![]);
+        let roots = self.source(&item.relation, false);
+        let conditions = self.exprs(start);
+        let items = self.items(&all);
+        self.scopes.pop();
+        let first = Op::Project {
+            input: Box::new(filtered(roots, conditions)),
+            items,
+        };
+        let names = output_names(&first);
+
+        self.scopes.push(vec![]);
+        let prior = self.relation(format!("prior {label}"), None);
+        self.relations[prior.0].columns = names.clone();
+        self.scopes.last_mut()?.clear();
+        let children = self.source(&item.relation, true);
+        let here = self.scopes.last()?.first()?.1;
+        let around = self.prior.replace((here, prior));
+        let args = self.exprs(steps);
+        self.prior = around;
+        let items = self.items(&all);
+        self.scopes.pop();
+        let above = Op::Derived {
+            rel: prior,
+            queries: vec![],
+            distinct: false,
+            materialized: false,
+            fence: true,
+            recursive: true,
+        };
+        let next = Op::Project {
+            input: Box::new(Op::Join {
+                kind: JoinKind::Inner,
+                left: Box::new(above),
+                right: Box::new(children),
+                on: Some(Expr::And { args }),
+            }),
+            items,
+        };
+        let rel = self.relation(label, None);
+        self.relations[rel.0].columns = names;
+        Some(Op::Derived {
+            rel,
+            queries: vec![first, next],
+            distinct: false,
+            materialized: false,
+            fence: true,
+            recursive: true,
+        })
     }
 
     /// The keys of a GROUP BY, each once, the groups that they make, and how
@@ -2337,10 +2549,11 @@ impl Lower<'_> {
             let right = match &join.relation {
                 // Sees the tables in front of it, like LATERAL.
                 TableFactor::Derived {
-                    subquery,
-                    alias: Some(alias),
-                    ..
-                } if apply => self.derived(subquery, alias, true, joined),
+                    subquery, alias, ..
+                } if apply => {
+                    let alias = alias.clone().unwrap_or_else(nameless);
+                    self.derived(subquery, &alias, true, joined)
+                }
                 other => self.source(other, joined),
             };
             let (kind, swap, constraint) = match &join.join_operator {
@@ -2627,7 +2840,8 @@ impl Lower<'_> {
         joined: bool,
         fenced: bool,
     ) -> Op {
-        let postgres = self.catalog.rules.is_postgres();
+        // ROWNUM around a sorted subquery takes its first rows.
+        let ordered = self.catalog.rules.is_postgres() || self.catalog.rules.is_oracle();
         let rel = self.relation(alias.name.value.to_lowercase(), None);
         let mut names = output_names(&body);
         if !alias.columns.is_empty() {
@@ -2648,7 +2862,7 @@ impl Lower<'_> {
             (Op::Project { input, items }, Some(names))
                 if !lateral
                     && !fenced
-                    && !(postgres && matches!(*input, Op::Sort { .. }))
+                    && !(ordered && matches!(*input, Op::Sort { .. }))
                     && !items.iter().any(|i| self.catalog.may_multiply(&i.expr))
                     && is_mergeable(&input, &items, joined) =>
             {
@@ -2793,7 +3007,8 @@ impl Lower<'_> {
                 }
                 let text = cte.query.to_string().to_lowercase();
                 // Without RECURSIVE its own name means a table or an earlier CTE.
-                let keyword = !self.catalog.rules.is_sqlserver() && !self.catalog.rules.is_sqlite();
+                let rules = self.catalog.rules;
+                let keyword = !rules.is_sqlserver() && !rules.is_sqlite() && !rules.is_oracle();
                 let recursive = (recursive || !keyword)
                     && text
                         .split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -2909,9 +3124,17 @@ impl Lower<'_> {
             TableFactor::Derived {
                 lateral,
                 subquery,
-                alias: Some(alias),
+                alias,
                 ..
-            } => self.derived(subquery, alias, *lateral, joined),
+            } => {
+                let alias = alias.clone().unwrap_or_else(nameless);
+                self.derived(subquery, &alias, *lateral, joined)
+            }
+            // TABLE(f(1, 2))
+            TableFactor::TableFunction { expr, alias } => {
+                let args = self.exprs([expr]);
+                self.table_function("table", args, alias.as_ref())
+            }
             TableFactor::Table {
                 name,
                 alias,
@@ -2986,9 +3209,10 @@ impl Lower<'_> {
                 aggregate_functions,
                 value_column,
                 value_source: ast::PivotValueSource::List(values),
-                alias: Some(alias),
+                alias,
                 ..
             } => {
+                let alias = &alias.clone().unwrap_or_else(nameless);
                 self.scopes.push(vec![]);
                 let input = self.source(table, false);
                 let used = aggregate_functions
@@ -3033,9 +3257,10 @@ impl Lower<'_> {
                 value,
                 name,
                 columns,
-                alias: Some(alias),
+                alias,
                 ..
             } => {
+                let alias = &alias.clone().unwrap_or_else(nameless);
                 self.scopes.push(vec![]);
                 let input = self.source(table, false);
                 let turned = self.exprs(columns.iter().map(|c| &c.expr));
@@ -3266,6 +3491,7 @@ impl Lower<'_> {
                         return unknown("ambiguous column", sql.to_string());
                     }
                     let system: &[&str] = match self.catalog.rules.engine {
+                        Engine::Oracle => &["rowid", "ora_rowscn"],
                         Engine::PostgreSql => &["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"],
                         Engine::Sqlite => &["rowid", "oid", "_rowid_"],
                         _ => &[],
@@ -3295,6 +3521,29 @@ impl Lower<'_> {
         let rowid = ["rowid", "oid", "_rowid_"];
         if self.catalog.rules.is_sqlite() && rowid.contains(&name.as_str()) {
             return self.rowid(qualifier.as_deref());
+        }
+        if self.catalog.rules.is_oracle() {
+            let pseudo = [
+                "rownum",
+                "rowid",
+                "level",
+                "sysdate",
+                "systimestamp",
+                "user",
+                "uid",
+                "nextval",
+                "currval",
+                "ora_rowscn",
+                "connect_by_isleaf",
+                "connect_by_iscycle",
+                "current_date",
+                "current_timestamp",
+                "localtimestamp",
+                "column_value",
+            ];
+            if pseudo.contains(&name.as_str()) {
+                return Expr::Call { name, args: vec![] };
+            }
         }
         if self.catalog.rules.is_postgres() {
             // Every table has these, and a table name alone means its whole row.
@@ -3336,7 +3585,15 @@ impl Lower<'_> {
             E::Nested(inner) => self.expr(inner),
             E::Value(v) => literal(&v.value),
             E::TypedString(t) => Expr::Literal {
-                kind: LiteralKind::String,
+                kind: match self.catalog.rules.is_oracle()
+                    && t.data_type
+                        .to_string()
+                        .to_uppercase()
+                        .starts_with("TIMESTAMP")
+                {
+                    true => LiteralKind::Timestamp,
+                    false => LiteralKind::String,
+                },
                 value: t.value.value.to_string(),
             },
             E::Interval(i) => {
@@ -3548,6 +3805,22 @@ impl Lower<'_> {
                 }
             }
             E::Prefixed { value, .. } => self.expr(value),
+            E::OuterJoin(inner) => self.expr(inner),
+            // The same column of the row above.
+            E::Prior(inner) => {
+                let mut above = self.expr(inner);
+                if let Some((here, prior)) = self.prior {
+                    above.replace_columns(&|c| {
+                        (c.rel == here).then(|| {
+                            Expr::Column(ColumnRef {
+                                rel: prior,
+                                name: c.name.clone(),
+                            })
+                        })
+                    });
+                }
+                above
+            }
             E::IsNormalized { expr: arg, .. } => Expr::Call {
                 name: "is_normalized".into(),
                 args: vec![self.expr(arg)],
@@ -3858,6 +4131,15 @@ impl Lower<'_> {
         let ranks_all = ranks_all
             || (picks && to_the_end && !rules.is_postgres())
             || (func == "lead" && rules.is_sqlite());
+        // Oracle keeps all rows for anything but ranks and frames of rows that
+        // end at the current one.
+        let ends_here = frame.is_some_and(|f| {
+            let end = &f.end_bound;
+            f.units == ast::WindowFrameUnits::Rows
+                && matches!(end, None | Some(ast::WindowFrameBound::CurrentRow))
+        });
+        let ranks = ["row_number", "rank", "dense_rank"].contains(&func.as_str());
+        let ranks_all = ranks_all || (rules.is_oracle() && !ranks && !ends_here);
         let whole =
             ranks_all || (!running && (to_the_end || (order.is_empty() && frame.is_none())));
         Expr::Window {
@@ -3960,6 +4242,113 @@ impl Lower<'_> {
     }
 }
 
+/// For a subquery in FROM without a name. No column can be asked of it by one.
+fn nameless() -> ast::TableAlias {
+    ast::TableAlias {
+        explicit: false,
+        name: ast::Ident::new("(subquery)"),
+        columns: vec![],
+        at: None,
+    }
+}
+
+/// Splits a condition at its ANDs.
+fn conjuncts<'b>(expr: &'b ast::Expr, out: &mut Vec<&'b ast::Expr>) {
+    match expr {
+        ast::Expr::BinaryOp {
+            left,
+            op: Bin::And,
+            right,
+        } => {
+            conjuncts(left, out);
+            conjuncts(right, out);
+        }
+        ast::Expr::Nested(inner) => conjuncts(inner, out),
+        other => out.push(other),
+    }
+}
+
+/// The count in `ROWNUM <= 10`.
+fn rows_wanted(expr: &ast::Expr) -> Option<ast::Expr> {
+    let counts = |e: &ast::Expr| matches!(e, ast::Expr::Identifier(i) if i.value.eq_ignore_ascii_case("rownum"));
+    match expr {
+        ast::Expr::BinaryOp {
+            left,
+            op: Bin::Lt | Bin::LtEq | Bin::Eq,
+            right,
+        } if counts(left) => Some((**right).clone()),
+        ast::Expr::BinaryOp {
+            left,
+            op: Bin::Gt | Bin::GtEq,
+            right,
+        } if counts(right) => Some((**left).clone()),
+        _ => None,
+    }
+}
+
+/// Expressions marked with `(+)`.
+fn outer_columns(expr: &ast::Expr) -> Vec<&ast::Expr> {
+    use ast::Expr as E;
+    let mut open = vec![expr];
+    let mut found = vec![];
+    while let Some(e) = open.pop() {
+        match e {
+            E::OuterJoin(inner) => found.push(&**inner),
+            E::BinaryOp { left, right, .. } => open.extend([&**left, &**right]),
+            E::Nested(e) | E::IsNull(e) | E::IsNotNull(e) => open.push(e),
+            E::UnaryOp { expr, .. } | E::Cast { expr, .. } => open.push(expr),
+            E::Between {
+                expr, low, high, ..
+            } => open.extend([&**expr, &**low, &**high]),
+            E::Like { expr, pattern, .. } => open.extend([&**expr, &**pattern]),
+            E::In { expr, .. } => open.push(expr),
+            E::Function(f) => {
+                if let ast::FunctionArguments::List(list) = &f.args {
+                    open.extend(list.args.iter().filter_map(|a| match a {
+                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e),
+                        _ => None,
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Takes one table out of a list of tables. `None` in front if it was alone.
+fn take_table(op: Op, rel: RelId) -> Option<(Option<Op>, Op)> {
+    match op {
+        Op::Join {
+            kind: JoinKind::Inner,
+            left,
+            right,
+            on: None,
+        } => {
+            let rest = |a: Option<Op>, b: Op| match a {
+                Some(a) => Op::Join {
+                    kind: JoinKind::Inner,
+                    left: Box::new(a),
+                    right: Box::new(b),
+                    on: None,
+                },
+                None => b,
+            };
+            if left.relations().contains(&rel) {
+                let (remains, found) = take_table(*left, rel)?;
+                Some((Some(rest(remains, *right)), found))
+            } else {
+                let (remains, found) = take_table(*right, rel)?;
+                Some((Some(rest(remains, *left)), found))
+            }
+        }
+        other if other.relations().contains(&rel) && other.relations().len() == 1 => {
+            Some((None, other))
+        }
+        _ => None,
+    }
+}
+
 /// What stands behind the target of a write.
 enum Behind {
     /// It is no view.
@@ -3987,6 +4376,8 @@ fn is_read_only(op: &Op, kind: WriteKind, rules: &Rules) -> bool {
     body.walk(&mut |op| {
         found |= match op {
             Op::Aggregate { .. } => true,
+            // Not measured for other views.
+            _ if rules.is_oracle() => false,
             Op::Join { .. } => rules.is_postgres() || kind == WriteKind::Delete,
             Op::Limit { .. } => !rules.is_sqlserver(),
             Op::Derived { queries, .. } => {
@@ -4163,6 +4554,16 @@ fn push_into(query: &mut Op, predicate: &Expr, names: &[String], used: &[usize],
     let left_alone = (rules.is_sqlite() && mixed)
         || (rules.engine == Engine::MariaDb && !windows.is_empty() && has_groups(input));
     if left_alone {
+        return;
+    }
+    // The numbers that ROWNUM gives depend on which rows are left.
+    let numbered = |i: &Item| {
+        let mut found = false;
+        i.expr
+            .walk(&mut |e| found |= matches!(e, Expr::Call { name, .. } if name == "rownum"));
+        found
+    };
+    if items.iter().any(numbered) {
         return;
     }
     // A window has to see all rows of a partition, or none.

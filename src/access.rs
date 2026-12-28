@@ -58,6 +58,8 @@ enum Kind {
     One,
     /// Several exact values. The next index column stays usable.
     Many,
+    /// IS NULL, which not every index can answer.
+    Null,
     Range,
     /// LIKE with a fixed start.
     Prefix,
@@ -68,7 +70,7 @@ enum Kind {
 impl Kind {
     /// Leaves the next index column usable.
     fn is_exact(self) -> bool {
-        matches!(self, Kind::One | Kind::Many)
+        matches!(self, Kind::One | Kind::Many | Kind::Null)
     }
 }
 
@@ -384,6 +386,19 @@ pub fn has_every_row(index: &Index, rel: RelId, held: &Held) -> bool {
     parts.all(|part| implied(part, rel, held))
 }
 
+/// Whether reading the whole index finds every row the query wants.
+pub fn holds_all(index: &Index, rel: RelId, held: &Held, cx: &Context) -> bool {
+    let present = |column: &String| {
+        let table = cx.table(rel).and_then(|t| t.column(column));
+        table.is_some_and(|c| !c.nullable)
+            || held
+                .iter()
+                .any(|(r, condition)| *r == rel && rejects_null(condition, rel, column))
+    };
+    has_every_row(index, rel, held)
+        && (!cx.catalog.rules.null_keys_left_out || index.parts.iter().any(|p| present(&p.column)))
+}
+
 fn implied(part: &Expr, rel: RelId, held: &Held) -> bool {
     if let Expr::Or { args } = part
         && args
@@ -606,7 +621,7 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
             add(left, kind, &[right]);
             add(right, kind, &[left]);
         }
-        Expr::IsNull { arg } => add(arg, Kind::Many, &[]),
+        Expr::IsNull { arg } => add(arg, Kind::Null, &[]),
         Expr::InList { arg, list } => add(arg, Kind::Many, &list.iter().collect::<Vec<_>>()),
         Expr::InQuery { arg, .. } => add(arg, Kind::Many, &[]),
         // Turned into a join, which can start inside: the rows found there say
@@ -709,6 +724,7 @@ pub fn type_of<'a>(expr: &'a Expr, cx: &Context<'a>) -> Option<Other<'a>> {
             LiteralKind::Boolean => Some(Other::Boolean),
             LiteralKind::String => Some(Other::Text),
             LiteralKind::WideString => Some(Other::WideText),
+            LiteralKind::Timestamp => Some(Other::Timestamp),
             LiteralKind::Null | LiteralKind::Other => None,
         },
         Expr::Param { class, .. } => class.as_ref().map(Other::Column),
@@ -804,6 +820,15 @@ fn paths_from(rel: RelId, seeks: &[&Seek], held: &Held, cx: &Context) -> Vec<Pat
                         .seek
                         .get(at)
                         .is_some_and(|s| s.pattern || s.like.is_some())
+            }
+            // Something else in the key has to keep the row in the index.
+            (Method::Ordered, Kind::Null) if cx.catalog.rules.null_keys_left_out => {
+                index.parts.iter().any(|p| {
+                    let other = |s: &&&Seek| s.column.name == p.column && s.kind != Kind::Null;
+                    p.column != seek.column.name
+                        && (table.column(&p.column).is_some_and(|c| !c.nullable)
+                            || seeks.iter().find(other).is_some())
+                })
             }
             (Method::Ordered, Kind::Range) => index.seek.get(at).is_none_or(|s| !s.pattern),
             (Method::Ordered, _) => true,

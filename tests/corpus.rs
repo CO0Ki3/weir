@@ -1,7 +1,7 @@
 //! Statements that each database accepts. Weir has to understand all of them.
 //!
-//! They were run on MySQL 8.4, MariaDB 11.4, PostgreSQL 17, SQL Server 2022 and
-//! SQLite 3.53. The full-text search of SQL Server needs a component that its
+//! They were run on MySQL 8.4, MariaDB 11.4, PostgreSQL 17, SQL Server 2022,
+//! SQLite 3.53 and Oracle Database Free 23. The full-text search of SQL Server needs a component that its
 //! container does not have.
 
 use weir::analyze::{Severity, analyze};
@@ -12,7 +12,14 @@ use weir::rules::Rules;
 #[test]
 fn nothing_is_skipped() {
     let mut skipped = vec![];
-    for database in ["mysql", "mariadb", "postgresql", "sqlserver", "sqlite"] {
+    for database in [
+        "mysql",
+        "mariadb",
+        "postgresql",
+        "sqlserver",
+        "sqlite",
+        "oracle",
+    ] {
         let read =
             |name: &str| std::fs::read_to_string(format!("tests/corpus/{name}.sql")).unwrap();
         let schema = read(&format!("{database}-schema"));

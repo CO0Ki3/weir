@@ -2,7 +2,9 @@
 //! measured on a real server; docs/support.md has the comparison.
 
 use crate::catalog::TypeClass;
-use sqlparser::dialect::{Dialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::dialect::{
+    Dialect, MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect, SQLiteDialect,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
@@ -11,6 +13,7 @@ pub enum Engine {
     PostgreSql,
     SqlServer,
     Sqlite,
+    Oracle,
 }
 
 /// The other side of a comparison.
@@ -21,8 +24,10 @@ pub enum Other<'a> {
     Boolean,
     /// A quoted value, which takes the type of the column in PostgreSQL.
     Text,
-    /// `N'...'` of SQL Server, which has a wider type than `varchar`.
+    /// `N'...'` of SQL Server and Oracle, which has a wider type than `varchar`.
     WideText,
+    /// `TIMESTAMP '...'` of Oracle, which is finer than its DATE.
+    Timestamp,
 }
 
 #[derive(Debug)]
@@ -37,6 +42,8 @@ pub struct Rules {
     pub sort_knows_keys: bool,
     /// `a IS NULL` fixes `a` for sorting and grouping, as `a = 1` does.
     pub null_is_constant: bool,
+    /// A row whose key is all NULL is not in the index.
+    pub null_keys_left_out: bool,
     /// GROUP BY without aggregates stops as DISTINCT does.
     pub group_stops_early: bool,
     /// A unique index allows a single NULL.
@@ -100,8 +107,13 @@ impl Rules {
             "postgresql" => Some(&POSTGRESQL),
             "sqlserver" => Some(&SQLSERVER),
             "sqlite" => Some(&SQLITE),
+            "oracle" => Some(&ORACLE),
             _ => None,
         }
+    }
+
+    pub fn is_oracle(&self) -> bool {
+        self.engine == Engine::Oracle
     }
 
     pub fn is_sqlite(&self) -> bool {
@@ -128,6 +140,7 @@ const MYSQL_RULES: Rules = Rules {
     implied_key: true,
     sort_knows_keys: false,
     null_is_constant: false,
+    null_keys_left_out: false,
     group_stops_early: false,
     unique_null: false,
     group_by_key: true,
@@ -206,6 +219,7 @@ pub static POSTGRESQL: Rules = Rules {
     implied_key: false,
     sort_knows_keys: false,
     null_is_constant: false,
+    null_keys_left_out: false,
     group_stops_early: false,
     unique_null: false,
     group_by_key: true,
@@ -264,7 +278,7 @@ pub fn postgres_compares(own: &TypeClass, other: Other) -> bool {
         Other::Column(c) => family(c).is_none_or(|other| own == other),
         Other::Number(_) => own == "number",
         Other::Boolean => own == "boolean",
-        Other::Text | Other::WideText => true,
+        Other::Text | Other::WideText | Other::Timestamp => true,
     }
 }
 
@@ -278,6 +292,7 @@ pub static SQLSERVER: Rules = Rules {
     implied_key: true,
     sort_knows_keys: true,
     null_is_constant: true,
+    null_keys_left_out: false,
     group_stops_early: true,
     unique_null: true,
     group_by_key: false,
@@ -352,6 +367,7 @@ pub static SQLITE: Rules = Rules {
     implied_key: true,
     sort_knows_keys: true,
     null_is_constant: true,
+    null_keys_left_out: false,
     group_stops_early: false,
     unique_null: false,
     group_by_key: true,
@@ -386,6 +402,64 @@ fn sqlite_index_serves(own: &TypeClass, other: Other) -> bool {
     match other {
         Other::Column(TypeClass::Other) => true,
         Other::Column(other) => !text(own) || text(other),
+        _ => true,
+    }
+}
+
+pub static ORACLE: Rules = Rules {
+    engine: Engine::Oracle,
+    name: "Oracle",
+    dialect: &OracleDialect {},
+    implied_key: false,
+    sort_knows_keys: false,
+    null_is_constant: false,
+    null_keys_left_out: true,
+    group_stops_early: false,
+    unique_null: false,
+    group_by_key: false,
+    nulls_last: true,
+    incremental_sort: false,
+    // It reads everything, even with an index on the column.
+    distinct_stops_early: false,
+    union_stops_early: false,
+    windows_use_indexes: true,
+    bare_window_streams: true,
+    row_number_stops: true,
+    ungrouped: "Oracle rejects this query",
+    seeking_functions: &[],
+    default_collation: "binary",
+    like_uses_any_index: true,
+    like_collations: &[],
+    exists_joins: true,
+    derived_streams: true,
+    short_insert: false,
+    scan_locks: None,
+    required_column: "the column is NOT NULL without a default, so Oracle rejects this",
+    skips_generated: false,
+    compares: |_, _| true,
+    index_serves: oracle_index_serves,
+};
+
+/// Text gives way to numbers and dates, `varchar2` to `nvarchar2`, and DATE to
+/// TIMESTAMP.
+fn oracle_index_serves(own: &TypeClass, other: Other) -> bool {
+    let wide = |c: &str| c.starts_with(WIDE);
+    let is_timestamp =
+        |c: &TypeClass| matches!(c, TypeClass::Named(n) if n.starts_with("timestamp"));
+    match own {
+        TypeClass::String(own) => match other {
+            Other::Number(_) | Other::Timestamp => false,
+            Other::WideText => wide(own),
+            Other::Column(TypeClass::String(other)) => wide(own) || !wide(other),
+            Other::Column(TypeClass::Other) => true,
+            Other::Column(_) => false,
+            Other::Boolean | Other::Text => true,
+        },
+        TypeClass::Named(name) if name == "date" => match other {
+            Other::Timestamp => false,
+            Other::Column(other) => !is_timestamp(other),
+            _ => true,
+        },
         _ => true,
     }
 }

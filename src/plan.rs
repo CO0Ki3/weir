@@ -245,8 +245,10 @@ pub enum LiteralKind {
     /// A number in MySQL, a type of its own in PostgreSQL.
     Boolean,
     String,
-    /// `N'...'` of SQL Server.
+    /// `N'...'` of SQL Server and Oracle.
     WideString,
+    /// `TIMESTAMP '...'` of Oracle.
+    Timestamp,
     Null,
     Other,
 }

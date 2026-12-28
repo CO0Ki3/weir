@@ -65,7 +65,7 @@ pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
     let read = match rules.engine {
         Engine::PostgreSql => postgres_statements,
         Engine::SqlServer => sqlserver_statements,
-        Engine::Sqlite => plain_statements,
+        Engine::Sqlite | Engine::Oracle => plain_statements,
         Engine::MySql | Engine::MariaDb => statements,
     };
     let internal = |names: &[String]| is_internal(names, rules);
@@ -108,6 +108,34 @@ pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
     found
 }
 
+/// Starts of names in the dictionary of Oracle. `user_` alone would also match
+/// tables of an application.
+const ORACLE_SYSTEM: &[&str] = &[
+    "all_",
+    "dba_",
+    "v$",
+    "gv$",
+    "v_$",
+    "nls_",
+    "user_tables",
+    "user_tab_",
+    "user_cons",
+    "user_indexes",
+    "user_ind_",
+    "user_objects",
+    "user_sequences",
+    "user_views",
+    "user_synonyms",
+    "user_mviews",
+    "user_triggers",
+    "user_users",
+    "user_role_privs",
+    "user_sys_privs",
+    "user_tablespaces",
+    "user_recyclebin",
+    "product_component_version",
+];
+
 fn is_internal(names: &[String], rules: &Rules) -> bool {
     let postgres = rules.is_postgres();
     let system = if postgres { POSTGRES_SYSTEM } else { SYSTEM };
@@ -117,6 +145,7 @@ fn is_internal(names: &[String], rules: &Rules) -> bool {
             // Catalog tables such as pg_class are often read without a schema.
             || (postgres && n.starts_with("pg_"))
             || (rules.is_sqlite() && n.starts_with("sqlite_"))
+            || (rules.is_oracle() && ORACLE_SYSTEM.iter().any(|s| n.starts_with(s)))
     })
 }
 

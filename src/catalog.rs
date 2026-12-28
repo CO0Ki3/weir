@@ -332,7 +332,7 @@ impl Catalog {
     pub fn read(sql: &str, rules: &'static Rules) -> Result<Catalog, String> {
         match rules.engine {
             Engine::MySql | Engine::MariaDb => Catalog::parse_mysql(sql, rules),
-            Engine::PostgreSql | Engine::SqlServer | Engine::Sqlite => {
+            Engine::PostgreSql | Engine::SqlServer | Engine::Sqlite | Engine::Oracle => {
                 Catalog::parse_definitions(sql, rules)
             }
         }
@@ -409,7 +409,9 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
         Engine::MySql | Engine::MariaDb => {
             table_collation(&create.table_options.to_string(), rules)
         }
-        Engine::PostgreSql | Engine::SqlServer | Engine::Sqlite => rules.default_collation.into(),
+        Engine::PostgreSql | Engine::SqlServer | Engine::Sqlite | Engine::Oracle => {
+            rules.default_collation.into()
+        }
     };
     let name = last_name(&create.name);
     let options = create
@@ -463,7 +465,8 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
                     generation_expr, ..
                 } => {
                     has_default = true;
-                    identity = generation_expr.is_none() && rules.is_sqlserver();
+                    identity =
+                        generation_expr.is_none() && (rules.is_sqlserver() || rules.is_oracle());
                     generated = !identity;
                 }
                 ColumnOption::DialectSpecific(tokens) => {
@@ -491,7 +494,7 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
             .or(charset)
             .map(|c| match rules.engine {
                 Engine::MySql | Engine::MariaDb => full_collation(&c, rules),
-                Engine::PostgreSql | Engine::SqlServer | Engine::Sqlite => {
+                Engine::PostgreSql | Engine::SqlServer | Engine::Sqlite | Engine::Oracle => {
                     c.rsplit('.').next().unwrap_or(&c).replace('"', "")
                 }
             })
@@ -738,10 +741,10 @@ pub fn classify(data_type: &str, collation: String) -> TypeClass {
         | "bigserial" | "smallserial" => TypeClass::Integer,
         // An integer in MySQL, but a type of its own in PostgreSQL.
         "boolean" => TypeClass::Named(head),
-        "decimal" | "numeric" | "dec" => TypeClass::Decimal,
+        "decimal" | "numeric" | "dec" | "number" => TypeClass::Decimal,
         "bit" => TypeClass::Integer,
         "nchar" | "nvarchar" | "ntext" | "char" | "varchar" | "character" | "tinytext" | "text"
-        | "mediumtext" | "longtext" | "enum" => TypeClass::String(collation),
+        | "mediumtext" | "longtext" | "enum" | "nclob" | "clob" => TypeClass::String(collation),
         "date" | "datetime" | "datetimeoffset" | "smalldatetime" | "year" | "uuid" | "inet"
         | "uniqueidentifier" => TypeClass::Named(head),
         "timestamp" | "timestamptz" | "time" | "timetz" => {

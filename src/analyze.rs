@@ -382,6 +382,9 @@ impl Reporter<'_> {
         let what = match with {
             Other::Number(_) | Other::Boolean => "a number",
             Other::WideText => "nvarchar",
+            Other::Timestamp => "a timestamp",
+            Other::Column(TypeClass::Named(n)) if n.starts_with("timestamp") => "a timestamp",
+            Other::Column(TypeClass::Integer | TypeClass::Decimal) => "a number",
             Other::Column(TypeClass::String(c)) if c.starts_with(WIDE) => "nvarchar",
             // Whether two collations compare at all depends on more than this.
             Other::Column(TypeClass::String(_)) => return,
@@ -627,7 +630,7 @@ impl Reporter<'_> {
 
         let rules = self.cx.catalog.rules;
         // Which queries the database accepts, instead of which make sense.
-        let strict = rules.is_postgres() || rules.is_sqlserver();
+        let strict = rules.is_postgres() || rules.is_sqlserver() || rules.is_oracle();
         // `unnest` and its like repeat a row for each element.
         let mut multiplied = keys.iter().any(|k| self.cx.catalog.may_multiply(k));
         op.walk(&mut |op| {
@@ -683,10 +686,33 @@ impl Reporter<'_> {
             facts.closure(&columns)
         };
         let mut loose = BTreeSet::new();
+        // Oracle leaves out of ORDER BY what WHERE compares with a value.
+        let direct = |e: &&Expr| match e {
+            Expr::Compare {
+                op: CompareOp::Eq,
+                left,
+                right,
+            } if right.columns().is_empty() => left.as_column().cloned(),
+            _ => None,
+        };
+        let settled = match rules.is_oracle() {
+            true => {
+                let own = match &**input {
+                    Op::Filter { predicate, .. } => predicate.conjuncts(),
+                    _ => vec![],
+                };
+                &fixed | &own.iter().filter_map(direct).collect()
+            }
+            false => fixed.clone(),
+        };
         op.walk(&mut |op| {
             if let Op::Project { .. } | Op::Sort { .. } = op {
+                let fixed = match op {
+                    Op::Sort { .. } => &settled,
+                    _ => &fixed,
+                };
                 for expr in op.exprs() {
-                    ungrouped(expr, keys, &fixed, &self.cx, &mut loose);
+                    ungrouped(expr, keys, fixed, &self.cx, &mut loose);
                 }
             }
         });
@@ -922,7 +948,7 @@ impl Reporter<'_> {
     /// The order of a subquery with window functions, asked for from outside.
     fn through(&self, source: &Op, sort: &[SortKey]) -> Option<Order> {
         let rules = self.cx.catalog.rules;
-        if sort.is_empty() || !(rules.is_postgres() || rules.is_sqlserver()) {
+        if sort.is_empty() || !(rules.is_postgres() || rules.is_sqlserver() || rules.is_oracle()) {
             return None;
         }
         let mut op = source;
@@ -1016,7 +1042,9 @@ impl Reporter<'_> {
                     rules.name
                 ));
             }
-            if *whole && partition.iter().all(|p| p.columns().is_subset(&constants)) {
+            // Oracle keeps all partitions, not only the first.
+            let all = partition.iter().all(|p| p.columns().is_subset(&constants));
+            if *whole && (all || rules.is_oracle()) {
                 return Order::Blocked(format!("`{text}` needs every matching row first"));
             }
             let keys = partition.iter().map(|p| SortKey {
@@ -1208,8 +1236,11 @@ impl Reporter<'_> {
             let bounded = matches!(inner, Op::Limit { .. });
             // PostgreSQL knows of every function that only grows.
             let grows = ["rank", "dense_rank", "count"].contains(&func.as_str());
-            let counts =
-                func == "row_number" || (grows && !whole && self.cx.catalog.rules.is_postgres());
+            let ranks = ["rank", "dense_rank"].contains(&func.as_str())
+                && self.cx.catalog.rules.is_oracle();
+            let counts = func == "row_number"
+                || ranks
+                || (grows && !whole && self.cx.catalog.rules.is_postgres());
             if !counts || !partition.is_empty() || bounded || !done.insert(column) {
                 continue;
             }
@@ -1368,6 +1399,15 @@ impl Reporter<'_> {
         if needed.is_empty() && grouped.is_empty() {
             return Order::Free;
         }
+        if self.cx.catalog.rules.is_oracle()
+            && group.is_some()
+            && let Some((c, _)) = needed.iter().find(|(_, (desc, _))| *desc)
+        {
+            let name = print::column(c, self.cx.relations);
+            return Order::Blocked(format!(
+                "Oracle groups in ascending order, so all groups are sorted by `{name}` again"
+            ));
+        }
 
         let all = needed.iter().map(|(c, _)| c).chain(&grouped);
         // A derived table is known to have no index with an order.
@@ -1388,7 +1428,7 @@ impl Reporter<'_> {
                 continue;
             };
             let ordered = table.indexes.iter().filter(|i| i.method.is_ordered());
-            for index in ordered.filter(|i| access::has_every_row(i, rel, &held)) {
+            for index in ordered.filter(|i| access::holds_all(i, rel, &held, &self.cx)) {
                 let mut parts = index.parts.clone();
                 if self.cx.catalog.rules.implied_key
                     && index.complete
