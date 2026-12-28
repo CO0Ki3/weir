@@ -597,6 +597,19 @@ impl Reporter<'_> {
         if distinct || (redundant && !strict) {
             return;
         }
+        // Next to a single min or max, SQLite takes the other columns from the
+        // row that has it.
+        let mut extremes = vec![];
+        op.walk(&mut |op| {
+            if let Op::Aggregate { aggregates, .. } = op {
+                extremes.extend(aggregates.iter().map(
+                    |a| matches!(a, Expr::Aggregate { func, .. } if func == "min" || func == "max"),
+                ));
+            }
+        });
+        if rules.is_sqlite() && extremes == [true] {
+            return;
+        }
         let fixed = if !rules.group_by_key {
             columns.clone()
         } else if strict {
@@ -955,8 +968,8 @@ impl Reporter<'_> {
                         (p.desc, p.nulls_first),
                     )
                 });
-                let incremental = self.cx.catalog.rules.incremental_sort;
-                if yields(parts, &needed, &grouped, &constants, facts, incremental) {
+                let rules = self.cx.catalog.rules;
+                if yields(parts, &needed, &grouped, &constants, facts, rules) {
                     return Order::Index {
                         rel,
                         index: index.name.clone(),
@@ -989,15 +1002,15 @@ impl Reporter<'_> {
 /// Descending, and NULL first.
 type Direction = (bool, bool);
 
-/// Whether an index with `parts` gives the order. With `incremental`, it is
-/// enough that the first key comes in order: the rest is sorted in batches.
+/// Whether an index with `parts` gives the order. With an incremental
+/// sort, it is enough that the first key comes in order: the rest is sorted in batches.
 fn yields(
     parts: impl Iterator<Item = (ColumnRef, Direction)>,
     needed: &[(ColumnRef, Direction)],
     grouped: &Columns,
     constants: &Columns,
     facts: &Facts,
-    incremental: bool,
+    rules: &Rules,
 ) -> bool {
     let mut needed = needed.iter().peekable();
     let mut grouped = grouped.clone();
@@ -1024,7 +1037,7 @@ fn yields(
         } else if needed.peek().is_none()
             && !same.is_disjoint(&grouped)
             // PostgreSQL groups in the usual order only.
-            && (!incremental || direction.0 == direction.1)
+            && (!rules.is_postgres() || direction.0 == direction.1)
         {
             grouped = &grouped - &same;
             started = true;
@@ -1032,7 +1045,7 @@ fn yields(
             break;
         }
     }
-    (incremental && started) || (needed.peek().is_none() && grouped.is_empty())
+    (rules.incremental_sort && started) || (needed.peek().is_none() && grouped.is_empty())
 }
 
 /// Columns that a predicate restricts in a way an index range could use.

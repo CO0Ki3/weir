@@ -309,6 +309,11 @@ impl Facts {
                     self.not_null.extend(left.as_column().cloned());
                     self.not_null.extend(right.as_column().cloned());
                 }
+                // PostgreSQL still sorts by a column that is always NULL.
+                Expr::IsNull { arg } if !cx.catalog.rules.is_postgres() => {
+                    let always = arg.as_column().cloned().into_iter().collect();
+                    self.dependencies.push((Columns::new(), always));
+                }
                 Expr::Not { arg } => {
                     if let Expr::IsNull { arg } = &**arg {
                         self.not_null.extend(arg.as_column().cloned());
@@ -358,7 +363,9 @@ impl Facts {
             Expr::Param { class: given, .. } => match (given, class) {
                 (Some(TypeClass::String(_)), TypeClass::String(_)) => true,
                 (Some(given), _) => given == class,
-                (None, TypeClass::String(_)) => cx.catalog.rules.is_postgres(),
+                (None, TypeClass::String(_)) => {
+                    cx.catalog.rules.is_postgres() || cx.catalog.rules.is_sqlite()
+                }
                 (None, _) => true,
             },
             Expr::Scalar { query } => is_pure(source) && scalar_class(query, cx) == Some(class),

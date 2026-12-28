@@ -1,0 +1,9 @@
+query loc("query.sql:3") {
+  %0 = scan @users as users
+  %1 = filter %0, users.name like 'Kim%'
+  %2 = project %1, [users.id]
+}
+
+warning[full-scan]: no index can narrow the read of `users`
+  - no index narrows the first read by: users.name
+

@@ -1,0 +1,14 @@
+query loc("query.sql:3") {
+  %0 = scan @orders as orders
+  $q0 = subquery(orders.user_id) {
+    %1 = scan @users as users
+    %2 = filter %1, users.id = orders.user_id and users.email = 'a@example.com'
+    %3 = project %2, [1]
+  }
+  %4 = filter %0, exists $q0 and orders.status = 'PAID'
+  %5 = project %4, [orders.id]
+}
+
+warning[full-scan]: no index can narrow the read of `orders`
+  - no index narrows the first read by: orders.status, orders.user_id
+

@@ -23,7 +23,7 @@ Only verified combinations are listed as supported.
 | 1 | PostgreSQL 15 or later | `pg_dump` | JSON log | Verified on 17 |
 | 2 | MariaDB | `mariadb-dump` | general log | Verified on 11.4 |
 | 3 | SQL Server 2017 or later | `scripts/mssql-schema.sql` | Extended Events | Verified on 2022 |
-| 4 | SQLite | `sqlite_schema` | undecided, it has no log | #18 |
+| 4 | SQLite | `.schema` | trace hook of the driver | Verified on 3.53 |
 | Later | Oracle | | | |
 
 PostgreSQL comes first because developer surveys put it ahead of every other
@@ -38,6 +38,7 @@ SQL, such as MongoDB, are out of scope: the analysis depends on relational plans
 | 1 | Hibernate with Liquibase, on PostgreSQL | Verified |
 | 2 | Drizzle, Prisma, TypeORM, each with its own migrations, on PostgreSQL | Verified |
 | 3 | SQLAlchemy with Alembic, Django, on PostgreSQL | Verified |
+| 3 | SQLAlchemy with Alembic, on SQLite | Verified |
 | 4 | EF Core, Active Record, Eloquent, each with its own migrations, on PostgreSQL | Verified |
 | 4 | EF Core with its migrations, on SQL Server | Verified |
 | 5 | GORM with goose, on PostgreSQL | Verified |
@@ -82,6 +83,11 @@ SQL Server 2022 differs again. It knows that `ORDER BY id, s` needs no sort by `
 stops early for `GROUP BY` without aggregates, never accepts a column that is not
 grouped, allows one NULL in a unique index, and does not use an index on a
 `varchar` column for an `nvarchar` value.
+
+SQLite 3.53 sorts in batches like PostgreSQL and knows keys like SQL Server. `LIKE`
+needs an index that ignores case, `UNION` and `GROUP BY` read every row before
+`LIMIT` applies, and `EXISTS` is checked for every row instead of becoming a join.
+A value is converted to the type of the column, so no comparison loses an index.
 
 An answer for one is often wrong for the other, so these rules are kept in one
 place per database, and each has to be confirmed on a real server.

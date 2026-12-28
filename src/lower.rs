@@ -209,6 +209,8 @@ impl Chunk {
                         && ["ONLY", "IF", "NOT", "EXISTS"]
                             .contains(&w.value.to_uppercase().as_str()) => {}
                 Token::Word(w) => name = Some(w.value.to_lowercase()),
+                // SQLite writes the tables behind a virtual one like this.
+                Token::SingleQuotedString(s) if name.is_none() => name = Some(s.to_lowercase()),
                 Token::Period => {}
                 _ => break,
             }
@@ -600,7 +602,11 @@ pub fn split_definitions(sql: &str, rules: &'static Rules) -> Result<Vec<Chunk>,
         let continued = open > 0;
         let mut before = "";
         for (i, word) in words.iter().enumerate() {
-            let atomic = word == "BEGIN" && words.get(i + 1).is_some_and(|w| w == "ATOMIC");
+            let trigger = words.starts_with(&["CREATE".into(), "TRIGGER".into()])
+                || words.starts_with(&["CREATE".into(), "TEMP".into(), "TRIGGER".into()]);
+            let atomic = word == "BEGIN"
+                && (words.get(i + 1).is_some_and(|w| w == "ATOMIC")
+                    || (rules.is_sqlite() && trigger));
             if atomic || (word == "CASE" && open > 0 && before != "END") {
                 open += 1;
             } else if word == "END" && open > 0 {
@@ -1054,7 +1060,7 @@ impl Lower<'_> {
             conflict,
             overriding: insert.overriding.is_some(),
             defaulted,
-            ignore: insert.ignore,
+            ignore: insert.ignore || matches!(insert.or, Some(ast::SqliteOnConflict::Ignore)),
         });
         projected(projected(source, items), returning)
     }
@@ -1851,7 +1857,8 @@ impl Lower<'_> {
                 self.relations[rel.0].index_hints = index_directives
                     .iter()
                     .filter_map(|d| match d {
-                        ast::TableIndexDirective::MySql(h) => Some(&h.index_names),
+                        ast::TableIndexDirective::MySql(h) => Some(h.index_names.clone()),
+                        ast::TableIndexDirective::IndexedBy(name) => Some(vec![name.clone()]),
                         _ => None,
                     })
                     .flatten()

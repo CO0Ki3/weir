@@ -566,7 +566,7 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
             let kind = match op {
                 // PostgreSQL has no index lookup for IS NOT DISTINCT FROM.
                 CompareOp::NullSafeEq if postgres => return,
-                CompareOp::Ne if postgres => return,
+                CompareOp::Ne if postgres || cx.catalog.rules.is_sqlite() => return,
                 CompareOp::Eq | CompareOp::NullSafeEq => Kind::One,
                 _ => Kind::Range,
             };
@@ -578,7 +578,7 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
         Expr::InQuery { arg, .. } => add(arg, Kind::Many, &[]),
         // Turned into a join, which can start inside: the rows found there say
         // what to look up here. NOT EXISTS has to look at every row.
-        Expr::Exists { query } => {
+        Expr::Exists { query } if cx.catalog.rules.exists_joins => {
             let source = query.source();
             let mut inside = vec![];
             conditions_of(source, &source.relations(), &mut inside);
@@ -592,6 +592,14 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
                     add(left, Kind::Many, &[right]);
                     add(right, Kind::Many, &[left]);
                 }
+            }
+        }
+        // GLOB 'a*' of SQLite minds the case, so any index on the column serves it.
+        Expr::Call { name, args } if name.eq_ignore_ascii_case("glob") => {
+            if let [arg, pattern] = args.as_slice()
+                && !matches!(pattern, Expr::Literal { value, .. } if ["'*", "'?", "'["].iter().any(|p| value.starts_with(p)))
+            {
+                add(arg, Kind::Range, &[pattern]);
             }
         }
         Expr::Between { arg, low, high } => add(arg, Kind::Range, &[low, high]),
@@ -753,9 +761,10 @@ fn paths_from(rel: RelId, seeks: &[&Seek], held: &Held, cx: &Context) -> Vec<Pat
             (Method::Hash, kind) => kind == Kind::One,
             (Method::Block, kind) => kind != Kind::Prefix,
             (Method::Ordered, Kind::Prefix) => {
-                let c_collation = cx
-                    .class(&seek.column)
-                    .is_some_and(|c| matches!(c, TypeClass::String(c) if c == "c" || c == "posix"));
+                let fitting = cx.catalog.rules.like_collations;
+                let c_collation = cx.class(&seek.column).is_some_and(
+                    |c| matches!(c, TypeClass::String(c) if fitting.contains(&c.as_str())),
+                );
                 any_index || c_collation || index.seek.get(at).is_some_and(|s| s.pattern)
             }
             (Method::Ordered, Kind::Range) => index.seek.get(at).is_none_or(|s| !s.pattern),

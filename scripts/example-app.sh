@@ -2,7 +2,7 @@
 # Migrates and runs an application from examples/apps on a throwaway server,
 # once for each side, and leaves the four files that the action takes.
 #
-# usage: scripts/example-app.sh APP mysql|postgresql|sqlserver
+# usage: scripts/example-app.sh APP mysql|postgresql|sqlserver|sqlite
 set -euo pipefail
 
 app=examples/apps/$1
@@ -75,5 +75,13 @@ case "$database" in
       query -d "$side" -y 0 -i /dev/stdin < scripts/mssql-schema.sql > "$side.sql"
     done
     ;;
-  *) echo "usage: $0 APP mysql|postgresql|sqlserver" >&2; exit 2 ;;
+  sqlite)
+    # Only the SQLAlchemy example runs on it. Its URL names a file.
+    for side in base branch; do
+      rm -f "$side.db" "$side.log"
+      (cd "$app" && WEIR_LOG="$OLDPWD/$side.log" "$env/bin/python" app.py "sqlite:///$OLDPWD/$side.db" "$side")
+      sqlite3 "$side.db" .schema > "$side.sql"
+    done
+    ;;
+  *) echo "usage: $0 APP mysql|postgresql|sqlserver|sqlite" >&2; exit 2 ;;
 esac

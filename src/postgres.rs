@@ -1,5 +1,6 @@
 //! Reads the schema of a PostgreSQL database from `pg_dump --schema-only`, and
-//! that of SQL Server from the output of `scripts/mssql-schema.sql`.
+//! those of SQL Server from the output of `scripts/mssql-schema.sql` and of
+//! SQLite from `.schema`.
 
 use crate::catalog::{
     Catalog, Index, IndexPart, Method, SeekPart, Table, read_foreign_key, read_table,
@@ -110,7 +111,32 @@ fn note(chunk: &Chunk, catalog: &mut Catalog) {
     }
 }
 
+/// Whether a statement of a SQLite schema says nothing about a table. Virtual
+/// tables keep their data in others, whose names start with their own.
+fn is_sqlite_detail(chunk: &Chunk, catalog: &mut Catalog) -> bool {
+    if chunk.starts_with(&["CREATE", "VIRTUAL", "TABLE"]) {
+        catalog.views.extend(chunk.name_after("TABLE"));
+        return true;
+    }
+    let skipped = ["PRAGMA", "BEGIN", "COMMIT", "INSERT", "ANALYZE"];
+    if skipped.iter().any(|w| chunk.starts_with(&[w])) {
+        return true;
+    }
+    let Some(name) = chunk
+        .starts_with(&["CREATE", "TABLE"])
+        .then(|| chunk.name_after("TABLE"))
+        .flatten()
+    else {
+        return false;
+    };
+    let mut virtual_tables = catalog.views.iter();
+    name.starts_with("sqlite_") || virtual_tables.any(|v| name.starts_with(&format!("{v}_")))
+}
+
 fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
+    if catalog.rules.is_sqlite() && is_sqlite_detail(&chunk, catalog) {
+        return Ok(());
+    }
     if SKIPPED.iter().any(|w| chunk.starts_with(w)) || chunk.is_create_view() {
         note(&chunk, catalog);
         return Ok(());
@@ -342,6 +368,12 @@ fn read_index(create: &ast::CreateIndex, table: &str, catalog: &Catalog) -> Inde
         let class = column.operator_class.as_ref().map(last_name);
         let key = match &part.expr {
             ast::Expr::Identifier(i) => i.value.to_lowercase(),
+            // `email COLLATE NOCASE` is about the column all the same.
+            ast::Expr::Collate { expr, .. } => expr
+                .to_string()
+                .replace(['"', '`', '['], "")
+                .replace(']', "")
+                .to_lowercase(),
             other => print::key(&lower_expression(other, table, catalog)),
         };
         let label = column
@@ -364,7 +396,9 @@ fn read_index(create: &ast::CreateIndex, table: &str, catalog: &Catalog) -> Inde
         seek.push(SeekPart {
             key,
             label,
-            pattern: class.is_some_and(|c| c.ends_with("_pattern_ops")),
+            pattern: class.is_some_and(|c| c.ends_with("_pattern_ops"))
+                || matches!(&part.expr, ast::Expr::Collate { collation, .. }
+                    if catalog.rules.like_collations.contains(&last_name(collation).as_str())),
         });
     }
     Index {

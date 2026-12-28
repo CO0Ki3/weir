@@ -65,6 +65,7 @@ pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
     let read = match rules.engine {
         Engine::PostgreSql => postgres_statements,
         Engine::SqlServer => sqlserver_statements,
+        Engine::Sqlite => plain_statements,
         Engine::MySql | Engine::MariaDb => statements,
     };
     let internal = |names: &[String]| is_internal(names, rules);
@@ -115,6 +116,7 @@ fn is_internal(names: &[String], rules: &Rules) -> bool {
             || system.contains(&n.as_str())
             // Catalog tables such as pg_class are often read without a schema.
             || (postgres && n.starts_with("pg_"))
+            || (rules.is_sqlite() && n.starts_with("sqlite_"))
     })
 }
 
@@ -137,6 +139,17 @@ fn postgres_statements(log: &str) -> Vec<Logged> {
         }
     }
     found
+}
+
+/// One JSON object with the key `sql` per line. SQLite has no server that could
+/// write a log, so the driver of the application has to, through its trace hook.
+fn plain_statements(log: &str) -> Vec<Logged> {
+    let entries = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+    entries
+        .filter_map(|e| Some(e.get("sql")?.as_str()?.to_string().into()))
+        .collect()
 }
 
 /// Statements in the output of `scripts/mssql-log-read.sql`. Drivers pass a

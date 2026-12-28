@@ -2,7 +2,7 @@
 //! measured on a real server; docs/support.md has the comparison.
 
 use crate::catalog::TypeClass;
-use sqlparser::dialect::{Dialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect};
+use sqlparser::dialect::{Dialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
@@ -10,6 +10,7 @@ pub enum Engine {
     MariaDb,
     PostgreSql,
     SqlServer,
+    Sqlite,
 }
 
 /// The other side of a comparison.
@@ -59,6 +60,10 @@ pub struct Rules {
     /// Whether an index on a text column serves `LIKE 'x%'` without having been
     /// made for it.
     pub like_uses_any_index: bool,
+    /// Collations whose index does serve it, if not every one does.
+    pub like_collations: &'static [&'static str],
+    /// EXISTS is turned into a join, which can start inside.
+    pub exists_joins: bool,
     /// A subquery in FROM hands on its rows as they come, unless its own work
     /// keeps it from doing so. Otherwise it is written out first.
     pub derived_streams: bool,
@@ -85,8 +90,13 @@ impl Rules {
             "mariadb" => Some(&MARIADB),
             "postgresql" => Some(&POSTGRESQL),
             "sqlserver" => Some(&SQLSERVER),
+            "sqlite" => Some(&SQLITE),
             _ => None,
         }
+    }
+
+    pub fn is_sqlite(&self) -> bool {
+        self.engine == Engine::Sqlite
     }
 
     pub fn is_sqlserver(&self) -> bool {
@@ -119,6 +129,8 @@ const MYSQL_RULES: Rules = Rules {
     seeking_functions: &[],
     default_collation: "utf8mb4_0900_ai_ci",
     like_uses_any_index: true,
+    like_collations: &[],
+    exists_joins: true,
     derived_streams: false,
     short_insert: false,
     scan_locks: Some(
@@ -189,6 +201,8 @@ pub static POSTGRESQL: Rules = Rules {
     default_collation: "default",
     // Unless the database uses the C collation, which a dump does not tell.
     like_uses_any_index: false,
+    like_collations: &["c", "posix"],
+    exists_joins: true,
     derived_streams: true,
     short_insert: true,
     // Only the rows that match.
@@ -254,6 +268,8 @@ pub static SQLSERVER: Rules = Rules {
     seeking_functions: &["cast_date"],
     default_collation: "default",
     like_uses_any_index: true,
+    like_collations: &[],
+    exists_joins: true,
     derived_streams: true,
     short_insert: false,
     // READ COMMITTED, the default, lets go of rows that do not match.
@@ -303,3 +319,35 @@ fn sqlserver_index_serves(own: &TypeClass, other: Other) -> bool {
         _ => false,
     }
 }
+
+pub static SQLITE: Rules = Rules {
+    engine: Engine::Sqlite,
+    name: "SQLite",
+    dialect: &SQLiteDialect {},
+    // The rowid, which an INTEGER PRIMARY KEY is another name for.
+    implied_key: true,
+    sort_knows_keys: true,
+    group_stops_early: false,
+    unique_null: false,
+    group_by_key: true,
+    nulls_last: false,
+    incremental_sort: true,
+    distinct_stops_early: true,
+    union_stops_early: false,
+    ungrouped: "SQLite accepts this query and takes the value from some row",
+    seeking_functions: &[],
+    default_collation: "binary",
+    // LIKE ignores case, so it needs an index that does.
+    like_uses_any_index: false,
+    like_collations: &["nocase"],
+    exists_joins: false,
+    derived_streams: true,
+    short_insert: false,
+    // A write locks the whole database either way.
+    scan_locks: None,
+    required_column: "the column is NOT NULL without a default, so SQLite rejects this",
+    skips_generated: true,
+    compares: |_, _| true,
+    // The value is converted to the type of the column, not the other way round.
+    index_serves: |_, _| true,
+};

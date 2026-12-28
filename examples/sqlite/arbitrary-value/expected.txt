@@ -1,0 +1,9 @@
+query loc("query.sql:2") {
+  %0 = scan @orders as orders
+  %1 = aggregate %0, keys [orders.user_id], [count(*)]
+  %2 = project %1, [orders.user_id, orders.status, count(*)]
+}
+
+warning[arbitrary-value]: `orders.status` is not determined by GROUP BY, so its value is arbitrary
+  - SQLite accepts this query and takes the value from some row
+

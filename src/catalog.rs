@@ -271,7 +271,9 @@ impl Catalog {
     pub fn read(sql: &str, rules: &'static Rules) -> Result<Catalog, String> {
         match rules.engine {
             Engine::MySql | Engine::MariaDb => Catalog::parse_mysql(sql, rules),
-            Engine::PostgreSql | Engine::SqlServer => Catalog::parse_definitions(sql, rules),
+            Engine::PostgreSql | Engine::SqlServer | Engine::Sqlite => {
+                Catalog::parse_definitions(sql, rules)
+            }
         }
     }
 
@@ -341,7 +343,7 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
         Engine::MySql | Engine::MariaDb => {
             table_collation(&create.table_options.to_string(), rules)
         }
-        Engine::PostgreSql | Engine::SqlServer => rules.default_collation.into(),
+        Engine::PostgreSql | Engine::SqlServer | Engine::Sqlite => rules.default_collation.into(),
     };
     let name = last_name(&create.name);
     let mut table = Table::default();
@@ -389,7 +391,10 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
                     generated = !identity;
                 }
                 ColumnOption::DialectSpecific(tokens) => {
-                    let auto = |t: &Token| t.to_string().eq_ignore_ascii_case("auto_increment");
+                    let auto = |t: &Token| {
+                        let text = t.to_string().to_lowercase();
+                        text == "auto_increment" || text == "autoincrement"
+                    };
                     has_default |= tokens.iter().any(auto);
                 }
                 ColumnOption::PrimaryKey(_) => {
@@ -410,7 +415,7 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
             .or(charset)
             .map(|c| match rules.engine {
                 Engine::MySql | Engine::MariaDb => full_collation(&c, rules),
-                Engine::PostgreSql | Engine::SqlServer => {
+                Engine::PostgreSql | Engine::SqlServer | Engine::Sqlite => {
                     c.rsplit('.').next().unwrap_or(&c).replace('"', "")
                 }
             })
@@ -473,7 +478,24 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
         }
     }
 
-    if let Some(key) = &primary {
+    if rules.is_sqlite() {
+        let mut parts = primary.iter().flat_map(|k| &k.parts);
+        let rowid = match (parts.next(), parts.next()) {
+            (Some(only), None) => table.columns.iter_mut().find(|c| c.name == only.column),
+            _ => None,
+        };
+        // INTEGER PRIMARY KEY is the rowid, and SQLite numbers it by itself.
+        let options = create.to_string().to_uppercase();
+        let mut stored = options.trim_end_matches(';').ends_with("WITHOUT ROWID")
+            || options.contains(") WITHOUT ROWID");
+        if let Some(c) = rowid.filter(|c| c.data_type == "integer") {
+            c.has_default = true;
+            stored = true;
+        }
+        table.heap = !stored;
+    }
+    // Only SQLite lets other primary keys hold NULL.
+    if let Some(key) = primary.as_ref().filter(|_| !table.heap) {
         for part in &key.parts {
             if let Some(c) = table.columns.iter_mut().find(|c| c.name == part.column) {
                 c.nullable = false;
