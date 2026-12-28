@@ -1,7 +1,7 @@
 use weir::catalog::Catalog;
 use weir::collect::collect;
 use weir::diff::{Match, find};
-use weir::mysql::lower_script;
+use weir::lower::lower_script;
 
 const LOG: &str = "/usr/sbin/mysqld, Version: 8.4.13 (MySQL Community Server - GPL). started with:
 Tcp port: 3306  Unix socket: /var/run/mysqld/mysqld.sock

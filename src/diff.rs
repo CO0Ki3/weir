@@ -2,7 +2,7 @@
 
 use crate::access::{self, Block, Path};
 use crate::analyze::{Diagnostic, Severity, analyze, full_scan};
-use crate::catalog::{Catalog, Index, SeekPart, Table};
+use crate::catalog::{Catalog, Index, Table};
 use crate::facts::Context;
 use crate::plan::{RelId, Statement};
 use serde::Serialize;
@@ -288,11 +288,10 @@ fn table_changes(name: &str, before: &Catalog, after: &Catalog) -> Vec<String> {
     changes
 }
 
-fn shape(index: &Index) -> (bool, &[SeekPart]) {
-    (index.unique, &index.seek)
+fn shape(index: &Index) -> (bool, bool, String) {
+    (index.unique, index.nulls_distinct, index.describe())
 }
 
 fn describe(index: &Index) -> String {
-    let parts: Vec<&str> = index.seek.iter().map(|p| p.label.as_str()).collect();
-    format!("{} ({})", index.name, parts.join(", "))
+    format!("{} {}", index.name, index.describe())
 }

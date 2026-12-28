@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 use weir::plan::Statement;
-use weir::{analyze, catalog::Catalog, collect, diff, map, map::Map, mysql, print};
+use weir::{analyze, catalog::Catalog, collect, diff, lower, map, map::Map, print};
 
 const USAGE: &str = "\
 usage: weir check --schema <schema.sql> [--json] <query.sql>...
@@ -8,7 +8,7 @@ usage: weir check --schema <schema.sql> [--json] <query.sql>...
        weir diff --before <schema.sql> --after <schema.sql>
                  --before-queries <query.sql> --after-queries <query.sql> [--strict] [--json|--mermaid]
        weir collect <general.log>...
-       weir map --schema <schema.sql> [--mermaid] [query.sql]...
+       weir map --schema <schema.sql> [--database mysql|postgresql] [--mermaid] [query.sql]...
 
 A schema file holds CREATE TABLE statements or the output of mysqldump --no-data.
 Queries given to map add the relations that their joins suggest.
@@ -39,6 +39,7 @@ fn main() -> ExitCode {
 #[derive(Default)]
 struct Args {
     schema: Option<String>,
+    postgres: bool,
     before: Option<String>,
     after: Option<String>,
     before_queries: Option<String>,
@@ -68,6 +69,13 @@ fn run() -> Result<ExitCode, String> {
             ("diff", "--strict") => parsed.strict = true,
             ("check" | "diff", "--json") => parsed.json = true,
             ("diff" | "map", "--mermaid") => parsed.mermaid = true,
+            ("map", "--database") => {
+                parsed.postgres = match value()?.as_str() {
+                    "mysql" => false,
+                    "postgresql" => true,
+                    other => return Err(format!("unknown database {other}\n{USAGE}")),
+                }
+            }
             (_, "-h" | "--help") => {
                 println!("{USAGE}");
                 return Ok(ExitCode::SUCCESS);
@@ -100,7 +108,7 @@ fn load(path: Option<String>, flag: &str) -> Result<Catalog, String> {
 }
 
 fn lower(file: &str, catalog: &Catalog) -> Result<Vec<Statement>, String> {
-    mysql::lower_script(&read(file)?, file, catalog).map_err(|e| format!("{file}: {e}"))
+    lower::lower_script(&read(file)?, file, catalog).map_err(|e| format!("{file}: {e}"))
 }
 
 fn print_json(value: &impl serde::Serialize) -> Result<(), String> {
@@ -140,7 +148,14 @@ fn lower_all(files: &[String], catalog: &Catalog) -> Result<Vec<Statement>, Stri
 }
 
 fn draw(args: Args) -> Result<ExitCode, String> {
-    let catalog = load(args.schema, "--schema")?;
+    let catalog = if args.postgres {
+        let path = args
+            .schema
+            .ok_or(format!("--schema is required\n{USAGE}"))?;
+        Catalog::parse_postgres(&read(&path)?).map_err(|e| format!("{path}: {e}"))?
+    } else {
+        load(args.schema, "--schema")?
+    };
     let map = Map::new(&catalog, &lower_all(&args.files, &catalog)?);
     if args.mermaid {
         print!("{}", map.mermaid());

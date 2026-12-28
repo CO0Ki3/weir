@@ -1,6 +1,6 @@
 use weir::catalog::Catalog;
 use weir::diff::{Change, compare};
-use weir::mysql::lower_script;
+use weir::lower::lower_script;
 
 const SCHEMA: &str = "
 CREATE TABLE users (id bigint NOT NULL PRIMARY KEY, email varchar(100) NOT NULL, UNIQUE KEY uk_email (email));

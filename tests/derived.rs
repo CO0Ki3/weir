@@ -1,7 +1,7 @@
 use weir::analyze::analyze;
 use weir::catalog::Catalog;
 use weir::diff::compare;
-use weir::mysql::lower_script;
+use weir::lower::lower_script;
 
 const SCHEMA: &str = "
 create table users (id bigint primary key, email varchar(100) not null, unique key uk (email));

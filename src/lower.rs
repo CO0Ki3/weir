@@ -1,14 +1,12 @@
-//! MySQL frontend: lowers parsed statements into the logical plan.
+//! Turns the statements of a script into logical plans.
 
 use crate::catalog::Catalog;
 use crate::plan::*;
+use crate::rules::Rules;
 use sqlparser::ast::{self, BinaryOperator as Bin, SetExpr, TableFactor, UnaryOperator};
-use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
 use std::collections::{BTreeMap, BTreeSet};
-
-const DIALECT: MySqlDialect = MySqlDialect {};
 
 const AGGREGATES: &[&str] = &[
     "count",
@@ -36,11 +34,12 @@ const AGGREGATES: &[&str] = &[
 pub struct Chunk {
     pub line: u64,
     tokens: Vec<TokenWithSpan>,
+    rules: &'static Rules,
 }
 
 impl Chunk {
     pub fn parse(self) -> Result<ast::Statement, String> {
-        let mut parser = Parser::new(&DIALECT).with_tokens_with_locations(self.tokens);
+        let mut parser = Parser::new(self.rules.dialect).with_tokens_with_locations(self.tokens);
         let statement = parser.parse_statement().map_err(|e| e.to_string())?;
         match parser.peek_token().token {
             Token::EOF => Ok(statement),
@@ -62,6 +61,34 @@ impl Chunk {
     pub fn starts_with(&self, words: &[&str]) -> bool {
         let mut found = self.words().map(|(_, w)| w);
         words.iter().all(|w| found.next().as_deref() == Some(w))
+    }
+
+    /// True if `ALTER TABLE name` is followed by these words.
+    pub fn alters(&self, words: &[&str]) -> bool {
+        let mut tokens = self
+            .tokens
+            .iter()
+            .map(|t| &t.token)
+            .filter(|t| !matches!(t, Token::Whitespace(_)));
+        let is = |t: &Token, word: &str| match t {
+            Token::Word(w) => w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word),
+            _ => false,
+        };
+        // Up to the name, which ends at the first word not joined by a dot.
+        let mut rest = tokens
+            .by_ref()
+            .skip_while(|t| !is(t, "TABLE"))
+            .skip(1)
+            .peekable();
+        while rest
+            .next_if(|t| ["IF", "EXISTS", "ONLY"].iter().any(|w| is(t, w)))
+            .is_some()
+        {}
+        rest.next();
+        while rest.next_if(|t| **t == Token::Period).is_some() {
+            rest.next();
+        }
+        words.iter().all(|w| rest.next().is_some_and(|t| is(t, w)))
     }
 
     pub fn is_create_view(&self) -> bool {
@@ -87,14 +114,23 @@ impl Chunk {
     /// Removes a trailing `PARTITION BY`, which the parser does not know.
     pub fn cut_partitions(&mut self) -> bool {
         let depths = self.depths();
-        let start = self
-            .words()
-            .find(|(i, w)| w == "PARTITION" && depths[*i] == 0)
-            .map(|(i, _)| i);
+        let words: Vec<(usize, String)> = self.words().collect();
+        let start = words
+            .windows(2)
+            .find(|w| w[0].1 == "PARTITION" && w[1].1 == "BY" && depths[w[0].0] == 0)
+            .map(|w| w[0].0);
         if let Some(start) = start {
             self.tokens.truncate(start);
         }
         start.is_some()
+    }
+
+    /// Removes the sequence options after `ADD GENERATED ... AS IDENTITY`.
+    pub fn cut_identity(&mut self) {
+        let end = self.words().find(|(_, w)| w == "IDENTITY").map(|(i, _)| i);
+        if let Some(end) = end {
+            self.tokens.truncate(end + 1);
+        }
     }
 
     /// Removes `INVISIBLE` and `VISIBLE` from index definitions and returns
@@ -235,8 +271,8 @@ impl Chunk {
     }
 }
 
-pub fn split_statements(sql: &str) -> Result<Vec<Chunk>, String> {
-    let tokens = Tokenizer::new(&DIALECT, sql)
+pub fn split_statements(sql: &str, rules: &'static Rules) -> Result<Vec<Chunk>, String> {
+    let tokens = Tokenizer::new(rules.dialect, sql)
         .tokenize_with_location()
         .map_err(|e| e.to_string())?;
     Ok(tokens
@@ -248,6 +284,7 @@ pub fn split_statements(sql: &str) -> Result<Vec<Chunk>, String> {
             Some(Chunk {
                 line: first.span.start.line,
                 tokens: tokens.to_vec(),
+                rules,
             })
         })
         .collect())
@@ -264,7 +301,7 @@ pub fn last_name(name: &ast::ObjectName) -> String {
 /// Lowers every statement in `sql`. Statements that cannot be represented
 /// become `Op::Unknown`; only text that cannot be tokenized is an error.
 pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Statement>, String> {
-    Ok(split_statements(sql)?
+    Ok(split_statements(sql, catalog.rules)?
         .into_iter()
         .map(|chunk| {
             let loc = Loc {

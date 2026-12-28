@@ -1,6 +1,6 @@
 //! The structure of one database: tables, keys, indexes and relations.
 
-use crate::catalog::{Catalog, Table};
+use crate::catalog::{Catalog, Method, Table};
 use crate::diff::TableChange;
 use crate::facts::Context;
 use crate::plan::*;
@@ -38,6 +38,11 @@ pub struct IndexMap {
     pub parts: Vec<String>,
     pub unique: bool,
     pub visible: bool,
+    /// Condition of a partial index.
+    #[serde(rename = "where", skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<String>,
+    #[serde(skip_serializing_if = "Method::is_ordered")]
+    pub method: Method,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -213,6 +218,8 @@ fn table_map(table: &Table) -> TableMap {
         parts: i.seek.iter().map(|p| p.label.clone()).collect(),
         unique: i.unique,
         visible,
+        predicate: i.predicate.as_ref().map(crate::print::key),
+        method: i.method,
     };
     let secondary = table.indexes.iter().filter(|i| !i.primary);
     TableMap {

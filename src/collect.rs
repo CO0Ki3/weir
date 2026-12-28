@@ -1,7 +1,7 @@
 //! Finds the queries an application ran in the general log of MySQL. The log
 //! holds whatever reached the server, so the language and the ORM do not matter.
 
-use crate::mysql::split_statements;
+use crate::lower::split_statements;
 use std::collections::BTreeMap;
 
 /// Tables that migration tools keep for themselves.
@@ -28,7 +28,7 @@ pub fn collect(logs: &[String]) -> Collected {
     let mut found = Collected::default();
     let mut distinct: BTreeMap<String, String> = BTreeMap::new();
     for sql in logs.iter().flat_map(|log| statements(log)) {
-        let Ok(chunks) = split_statements(&sql) else {
+        let Ok(chunks) = split_statements(&sql, &crate::rules::MYSQL) else {
             found.unreadable += 1;
             continue;
         };

@@ -2,10 +2,19 @@
 //! measured on a real server; docs/support.md has the comparison.
 
 use crate::catalog::TypeClass;
+use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    MySql,
+    PostgreSql,
+}
 
 #[derive(Debug)]
 pub struct Rules {
+    pub engine: Engine,
     pub name: &'static str,
+    pub dialect: &'static (dyn Dialect + Sync),
     /// Secondary indexes end with the primary key without saying so.
     pub implied_primary_key: bool,
     /// Rows that arrive ordered by the first sort keys are sorted in small
@@ -23,7 +32,9 @@ pub struct Rules {
 }
 
 pub static MYSQL: Rules = Rules {
+    engine: Engine::MySql,
     name: "MySQL",
+    dialect: &MySqlDialect {},
     implied_primary_key: true,
     incremental_sort: false,
     distinct_stops_early: true,
@@ -55,3 +66,18 @@ fn mysql_text_index_serves(own: &str, other: Option<&TypeClass>) -> bool {
         charset(own) == "utf8mb4"
     }
 }
+
+pub static POSTGRESQL: Rules = Rules {
+    engine: Engine::PostgreSql,
+    name: "PostgreSQL",
+    dialect: &PostgreSqlDialect {},
+    implied_primary_key: false,
+    incremental_sort: true,
+    distinct_stops_early: false,
+    // Only the rows that match.
+    scan_locks: None,
+    required_column: "the column is NOT NULL without a default, so PostgreSQL rejects this",
+    // Text and numbers do not compare at all, and collations do not matter
+    // for equality.
+    text_index_serves: |_, other| matches!(other, Some(TypeClass::String(_) | TypeClass::Other)),
+};

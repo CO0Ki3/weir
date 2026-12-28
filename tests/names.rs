@@ -3,7 +3,7 @@
 use weir::analyze::analyze;
 use weir::catalog::Catalog;
 use weir::diff::{Change, compare};
-use weir::mysql::lower_script;
+use weir::lower::lower_script;
 
 const SCHEMA: &str = "
 create table users (id bigint primary key auto_increment, email varchar(100) null, order_id bigint, status int, unique key uk (email));

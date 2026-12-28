@@ -1,9 +1,11 @@
 //! Schema information, read from `CREATE TABLE` statements such as those
 //! printed by `SHOW CREATE TABLE`.
 
-use crate::mysql::{last_name, lower_expression, split_statements};
+use crate::lower::{last_name, lower_expression, split_statements};
+use crate::plan::Expr;
 use crate::print;
-use crate::rules::{self, Rules};
+use crate::rules::{self, Engine, Rules};
+use serde::Serialize;
 use sqlparser::ast::{self, ColumnOption, Statement, TableConstraint};
 use sqlparser::tokenizer::Token;
 use std::collections::BTreeMap;
@@ -14,8 +16,8 @@ pub enum TypeClass {
     Decimal,
     /// Carries the collation, since equality depends on it.
     String(String),
-    /// Carries the type name: `date` and `datetime` do not compare as one type.
-    Temporal(String),
+    /// Compares as itself only with the type of this name, such as `date` or `uuid`.
+    Named(String),
     Other,
 }
 
@@ -53,6 +55,23 @@ pub struct ForeignKey {
     pub references: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Method {
+    /// B-tree: exact values, ranges, and an order.
+    Ordered,
+    /// Exact values only.
+    Hash,
+    /// GIN, GiST and the like. What they serve depends on the operator.
+    Search,
+}
+
+impl Method {
+    pub fn is_ordered(&self) -> bool {
+        *self == Method::Ordered
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct IndexPart {
     pub column: String,
@@ -69,6 +88,11 @@ pub struct Index {
     pub parts: Vec<IndexPart>,
     /// False if `parts` was cut short, so a unique index proves nothing.
     pub complete: bool,
+    pub method: Method,
+    /// Condition of a partial index, over the table alone.
+    pub predicate: Option<Expr>,
+    /// False if a unique index allows only one NULL.
+    pub nulls_distinct: bool,
     /// All declared parts. A prefix or an expression gives no order, but a
     /// condition can still seek on it.
     pub seek: Vec<SeekPart>,
@@ -80,6 +104,8 @@ pub struct SeekPart {
     pub key: String,
     /// The part as declared, for people: `email(20)` or `created_at desc`.
     pub label: String,
+    /// Made for LIKE with a fixed start, and for no order.
+    pub pattern: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -92,6 +118,23 @@ pub struct Table {
     pub invisible: Vec<Index>,
     pub foreign_keys: Vec<ForeignKey>,
     pub partitioned: bool,
+}
+
+impl Index {
+    /// What sets this index apart, apart from its name.
+    pub fn describe(&self) -> String {
+        let parts: Vec<&str> = self.seek.iter().map(|p| p.label.as_str()).collect();
+        let mut text = format!("({})", parts.join(", "));
+        match self.method {
+            Method::Ordered => {}
+            Method::Hash => text.push_str(" using hash"),
+            Method::Search => text.push_str(" using a search method"),
+        }
+        if let Some(predicate) = &self.predicate {
+            text.push_str(&format!(" where {}", print::key(predicate)));
+        }
+        text
+    }
 }
 
 impl Table {
@@ -112,17 +155,29 @@ pub struct Catalog {
 
 impl Default for Catalog {
     fn default() -> Self {
-        Catalog {
-            rules: &rules::MYSQL,
-            tables: BTreeMap::new(),
-        }
+        Catalog::new(&rules::MYSQL)
     }
 }
 
 impl Catalog {
+    pub fn new(rules: &'static Rules) -> Catalog {
+        Catalog {
+            rules,
+            tables: BTreeMap::new(),
+        }
+    }
+
     /// Names are matched without case and without the database qualifier.
     pub fn table(&self, name: &str) -> Option<&Table> {
         self.tables.get(name)
+    }
+
+    pub fn table_mut(&mut self, name: &str) -> Option<&mut Table> {
+        self.tables.get_mut(name)
+    }
+
+    pub fn insert(&mut self, name: String, table: Table) -> Option<Table> {
+        self.tables.insert(name, table)
     }
 
     pub fn tables(&self) -> impl Iterator<Item = (&String, &Table)> {
@@ -132,7 +187,7 @@ impl Catalog {
     /// Reads `CREATE TABLE` statements, or a whole `mysqldump --no-data`.
     pub fn parse(sql: &str) -> Result<Catalog, String> {
         let mut catalog = Catalog::default();
-        for mut chunk in split_statements(sql)? {
+        for mut chunk in split_statements(sql, &rules::MYSQL)? {
             let at = chunk.line;
             // Session settings and views do not change any table. A query on a
             // view is reported as reading an unknown table.
@@ -151,7 +206,8 @@ impl Catalog {
             match chunk.parse() {
                 Ok(Statement::CreateTable(create)) => {
                     let name = last_name(&create.name);
-                    let mut table = read_table(&create).map_err(|e| format!("line {at}: {e}"))?;
+                    let mut table = read_table(&create, &rules::MYSQL)
+                        .map_err(|e| format!("line {at}: {e}"))?;
                     table.partitioned = partitioned;
                     let (hidden, usable) = std::mem::take(&mut table.indexes)
                         .into_iter()
@@ -180,8 +236,11 @@ impl Catalog {
     }
 }
 
-fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
-    let default_collation = table_collation(&create.table_options.to_string());
+pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Table, String> {
+    let default_collation = match rules.engine {
+        Engine::MySql => table_collation(&create.table_options.to_string()),
+        Engine::PostgreSql => "default".into(),
+    };
     let name = last_name(&create.name);
     let mut table = Table::default();
     let mut primary = None;
@@ -204,9 +263,13 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
                     desc: false,
                 }],
                 complete: true,
+                method: Method::Ordered,
+                predicate: None,
+                nulls_distinct: true,
                 seek: vec![SeekPart {
                     key: name.clone(),
                     label: name.clone(),
+                    pattern: false,
                 }],
             };
             match &option.option {
@@ -233,7 +296,10 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
         }
         let collation = collation
             .or(charset)
-            .map(|c| full_collation(&c))
+            .map(|c| match rules.engine {
+                Engine::MySql => full_collation(&c),
+                Engine::PostgreSql => c.rsplit('.').next().unwrap_or(&c).replace('"', ""),
+            })
             .unwrap_or_else(|| default_collation.clone());
         let data_type = def.data_type.to_string().to_lowercase();
         let class = classify(&data_type, collation);
@@ -249,7 +315,7 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
         });
     }
 
-    let mut shell = Catalog::default();
+    let mut shell = Catalog::new(rules);
     shell.tables.insert(name.clone(), table.clone());
     let read_index = |index: Option<String>, unique, columns: &[ast::IndexColumn]| {
         read_index(index, unique, columns, &name, &shell)
@@ -281,16 +347,7 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
                     .fulltext
                     .push(columns.into_iter().map(|p| p.column).collect())
             }
-            TableConstraint::ForeignKey(k) => {
-                let list = |names: &[ast::Ident]| -> Vec<String> {
-                    names.iter().map(|n| n.value.to_lowercase()).collect()
-                };
-                table.foreign_keys.push(ForeignKey {
-                    columns: list(&k.columns),
-                    table: last_name(&k.foreign_table),
-                    references: list(&k.referred_columns),
-                })
-            }
+            TableConstraint::ForeignKey(k) => table.foreign_keys.push(read_foreign_key(k)),
             _ => {}
         }
     }
@@ -343,6 +400,9 @@ fn read_index(
         unique,
         parts,
         complete,
+        method: Method::Ordered,
+        predicate: None,
+        nulls_distinct: true,
         seek,
     }
 }
@@ -357,12 +417,25 @@ fn seek_part(part: &ast::OrderByExpr, table: &str, shell: &Catalog) -> SeekPart 
         ast::Expr::Function(f) if is_prefix(f, table, shell) => last_name(&f.name),
         other => print::key(&lower_expression(other, table, shell)),
     };
-    SeekPart { key, label }
+    SeekPart {
+        key,
+        label,
+        pattern: false,
+    }
 }
 
 fn is_prefix(f: &ast::Function, table: &str, shell: &Catalog) -> bool {
     let columns = shell.table(table);
     columns.is_some_and(|t| t.column(&last_name(&f.name)).is_some())
+}
+
+pub fn read_foreign_key(key: &ast::ForeignKeyConstraint) -> ForeignKey {
+    let list = |names: &[ast::Ident]| names.iter().map(|n| n.value.to_lowercase()).collect();
+    ForeignKey {
+        columns: list(&key.columns),
+        table: last_name(&key.foreign_table),
+        references: list(&key.referred_columns),
+    }
 }
 
 fn table_collation(options: &str) -> String {
@@ -411,12 +484,23 @@ fn classify(data_type: &str, collation: String) -> TypeClass {
         .take_while(|c| c.is_ascii_alphabetic())
         .collect();
     match head.as_str() {
-        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "bool"
-        | "boolean" => TypeClass::Integer,
+        _ if data_type.ends_with(']') => TypeClass::Other,
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "bool" | "serial"
+        | "bigserial" | "smallserial" => TypeClass::Integer,
+        // An integer in MySQL, but a type of its own in PostgreSQL.
+        "boolean" => TypeClass::Named(head),
         "decimal" | "numeric" | "dec" => TypeClass::Decimal,
         "char" | "varchar" | "character" | "tinytext" | "text" | "mediumtext" | "longtext"
         | "enum" => TypeClass::String(collation),
-        "date" | "datetime" | "timestamp" | "time" | "year" => TypeClass::Temporal(head),
+        "date" | "datetime" | "year" | "uuid" => TypeClass::Named(head),
+        "timestamp" | "timestamptz" | "time" | "timetz" => {
+            let zone = head.ends_with("tz") || data_type.contains("with time zone");
+            TypeClass::Named(format!(
+                "{}{}",
+                head.trim_end_matches("tz"),
+                if zone { "tz" } else { "" }
+            ))
+        }
         _ => TypeClass::Other,
     }
 }

@@ -1,6 +1,6 @@
 use weir::analyze::{Diagnostic, Severity, analyze};
 use weir::catalog::Catalog;
-use weir::{mysql, print};
+use weir::{lower, print};
 
 const SHOP: &str = "
 CREATE TABLE users (
@@ -24,7 +24,7 @@ CREATE TABLE orders (
 
 fn run(schema: &str, sql: &str) -> Vec<Diagnostic> {
     let catalog = Catalog::parse(schema).unwrap();
-    let statements = mysql::lower_script(sql, "test.sql", &catalog).unwrap();
+    let statements = lower::lower_script(sql, "test.sql", &catalog).unwrap();
     assert_eq!(statements.len(), 1);
     analyze(&statements[0], &catalog)
 }
@@ -167,7 +167,7 @@ fn unsupported_input_is_reported() {
 fn a_broken_statement_does_not_hide_the_next_one() {
     let catalog = Catalog::parse(SHOP).unwrap();
     let sql = "selec 1;\n\nselect id from users;";
-    let statements = mysql::lower_script(sql, "test.sql", &catalog).unwrap();
+    let statements = lower::lower_script(sql, "test.sql", &catalog).unwrap();
     assert_eq!(statements.len(), 2);
     assert_eq!(statements[1].loc.line, 3);
     assert!(print::statement(&statements[1]).contains("scan @users"));

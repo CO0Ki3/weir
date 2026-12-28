@@ -1,8 +1,8 @@
 use weir::analyze::analyze;
 use weir::catalog::Catalog;
 use weir::diff::schema_changes;
+use weir::lower::lower_script;
 use weir::map::{Map, mermaid_changes};
-use weir::mysql::lower_script;
 
 /// Shortened output of `mysqldump --no-data` from MySQL 8.4.
 const DUMP: &str = "
