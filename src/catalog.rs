@@ -4,13 +4,13 @@
 use crate::lower::{last_name, lower_expression, split_statements};
 use crate::plan::Expr;
 use crate::print;
-use crate::rules::{self, Engine, Rules};
+use crate::rules::{self, Engine, Rules, WIDE};
 use serde::Serialize;
 use sqlparser::ast::{self, ColumnOption, Statement, TableConstraint};
 use sqlparser::tokenizer::Token;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TypeClass {
     Integer,
     Decimal,
@@ -42,7 +42,7 @@ impl Column {
 
     pub fn collation(&self) -> Option<&str> {
         match &self.class {
-            TypeClass::String(collation) => Some(collation),
+            TypeClass::String(c) => Some(c.strip_prefix(WIDE).unwrap_or(c)),
             _ => None,
         }
     }
@@ -85,6 +85,8 @@ pub struct IndexPart {
 pub struct Index {
     pub name: String,
     pub primary: bool,
+    /// SQL Server stores the rows in the order of this index.
+    pub clustered: bool,
     pub unique: bool,
     /// Leading parts that are whole columns. Parts from the first prefix or
     /// expression part onwards are cut, because they give no usable order.
@@ -123,6 +125,8 @@ pub struct Table {
     /// Names of constraints without an index that is read.
     pub constraints: BTreeSet<String>,
     pub partitioned: bool,
+    /// Stored in no order at all, which SQL Server allows.
+    pub heap: bool,
     /// Other tables add their rows to it, beyond the reach of its keys.
     pub inherited: bool,
     /// A trigger runs before an INSERT and may fill in columns.
@@ -150,6 +154,12 @@ impl Index {
 impl Table {
     pub fn column(&self, name: &str) -> Option<&Column> {
         self.columns.iter().find(|c| c.name == name)
+    }
+
+    /// The index that the rows are stored by.
+    pub fn ordering(&self) -> Option<&Index> {
+        let clustered = self.indexes.iter().find(|i| i.clustered);
+        clustered.or_else(|| self.primary().filter(|_| !self.heap))
     }
 
     pub fn primary(&self) -> Option<&Index> {
@@ -230,6 +240,13 @@ impl Catalog {
         found
     }
 
+    /// Tables of SQL Server without a clustered index.
+    pub fn mark_heaps(&mut self) {
+        for table in self.tables.values_mut() {
+            table.heap = !table.indexes.iter().any(|i| i.clustered);
+        }
+    }
+
     pub fn table_mut(&mut self, name: &str) -> Option<&mut Table> {
         self.tables.get_mut(name)
     }
@@ -246,7 +263,7 @@ impl Catalog {
     pub fn read(sql: &str, rules: &'static Rules) -> Result<Catalog, String> {
         match rules.engine {
             Engine::MySql | Engine::MariaDb => Catalog::parse_mysql(sql, rules),
-            Engine::PostgreSql => Catalog::parse_postgres(sql),
+            Engine::PostgreSql | Engine::SqlServer => Catalog::parse_definitions(sql, rules),
         }
     }
 
@@ -316,7 +333,7 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
         Engine::MySql | Engine::MariaDb => {
             table_collation(&create.table_options.to_string(), rules)
         }
-        Engine::PostgreSql => rules.default_collation.into(),
+        Engine::PostgreSql | Engine::SqlServer => rules.default_collation.into(),
     };
     let name = last_name(&create.name);
     let mut table = Table::default();
@@ -334,6 +351,7 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
             let own_index = |label: &str, unique| Index {
                 name: label.to_string(),
                 primary: false,
+                clustered: false,
                 unique,
                 parts: vec![IndexPart {
                     column: name.clone(),
@@ -376,10 +394,18 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
             .or(charset)
             .map(|c| match rules.engine {
                 Engine::MySql | Engine::MariaDb => full_collation(&c, rules),
-                Engine::PostgreSql => c.rsplit('.').next().unwrap_or(&c).replace('"', ""),
+                Engine::PostgreSql | Engine::SqlServer => {
+                    c.rsplit('.').next().unwrap_or(&c).replace('"', "")
+                }
             })
             .unwrap_or_else(|| default_collation.clone());
         let data_type = def.data_type.to_string().to_lowercase();
+        let wide = data_type.starts_with("nvarchar") || data_type.starts_with("nchar");
+        let collation = if wide {
+            format!("{WIDE}{collation}")
+        } else {
+            collation
+        };
         let class = classify(&data_type, collation);
         let is_enum = data_type.starts_with("enum");
         table.columns.push(Column {
@@ -477,6 +503,7 @@ fn read_index(
     Index {
         name,
         primary: false,
+        clustered: false,
         unique,
         parts,
         complete,
@@ -558,7 +585,7 @@ fn full_collation(name: &str, rules: &Rules) -> String {
     }
 }
 
-fn classify(data_type: &str, collation: String) -> TypeClass {
+pub fn classify(data_type: &str, collation: String) -> TypeClass {
     let head: String = data_type
         .chars()
         .take_while(|c| c.is_ascii_alphabetic())
@@ -570,9 +597,11 @@ fn classify(data_type: &str, collation: String) -> TypeClass {
         // An integer in MySQL, but a type of its own in PostgreSQL.
         "boolean" => TypeClass::Named(head),
         "decimal" | "numeric" | "dec" => TypeClass::Decimal,
-        "char" | "varchar" | "character" | "tinytext" | "text" | "mediumtext" | "longtext"
-        | "enum" => TypeClass::String(collation),
-        "date" | "datetime" | "year" | "uuid" | "inet" => TypeClass::Named(head),
+        "bit" => TypeClass::Integer,
+        "nchar" | "nvarchar" | "ntext" | "char" | "varchar" | "character" | "tinytext" | "text"
+        | "mediumtext" | "longtext" | "enum" => TypeClass::String(collation),
+        "date" | "datetime" | "datetimeoffset" | "smalldatetime" | "year" | "uuid" | "inet"
+        | "uniqueidentifier" => TypeClass::Named(head),
         "timestamp" | "timestamptz" | "time" | "timetz" => {
             let zone = head.ends_with("tz") || data_type.contains("with time zone");
             TypeClass::Named(format!(

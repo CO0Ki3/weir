@@ -1,9 +1,9 @@
 //! Turns the statements of a script into logical plans.
 
-use crate::catalog::{Catalog, TypeClass};
+use crate::catalog::{Catalog, TypeClass, classify};
 use crate::origin;
 use crate::plan::*;
-use crate::rules::Rules;
+use crate::rules::{Rules, WIDE};
 use sqlparser::ast::{self, BinaryOperator as Bin, SetExpr, TableFactor, UnaryOperator};
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
@@ -323,6 +323,15 @@ impl Chunk {
         }
     }
 
+    /// Removes `CLUSTERED` of SQL Server and tells whether it was there.
+    pub fn cut_clustered(&mut self) -> bool {
+        let at = self.words().find(|(_, w)| w == "CLUSTERED").map(|(i, _)| i);
+        at.into_iter().for_each(|i| {
+            self.tokens.remove(i);
+        });
+        at.is_some()
+    }
+
     /// Removes `WITH SYSTEM VERSIONING` of MariaDB from the end.
     pub fn cut_versioning(&mut self) {
         let depths = self.depths();
@@ -411,6 +420,29 @@ impl Chunk {
         self.comments().filter_map(read).collect()
     }
 
+    /// Types from the `-- params: @p0 nvarchar(4000), @p1 int` line that
+    /// `weir collect` writes for SQL Server.
+    fn params(&self) -> BTreeMap<String, TypeClass> {
+        let list = self
+            .comments()
+            .find_map(|c| c.trim().strip_prefix("params:"));
+        // Commas also stand inside `decimal(10,2)`.
+        let mut depth = 0;
+        let parts = list.unwrap_or_default().split(|c| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            c == ',' && depth == 0
+        });
+        let class = |t: &str| {
+            let wide = t.starts_with('n');
+            let collation = format!("{}default", if wide { WIDE } else { "" });
+            classify(t, collation)
+        };
+        let typed = parts.filter_map(|p| p.trim().split_once(' '));
+        typed
+            .map(|(name, t)| (name.to_lowercase(), class(&t.trim().to_lowercase())))
+            .collect()
+    }
+
     /// The text without comments that only carry tags.
     pub fn untagged(&self) -> String {
         let tagged = |t: &&TokenWithSpan| comment_of(&t.token).is_some_and(origin::is_tags);
@@ -431,7 +463,7 @@ impl Chunk {
                     format!("/*{c}*/")
                 }
                 Token::Whitespace(_) | Token::EOF => continue,
-                Token::Word(w) if w.quote_style.is_none() || w.quote_style == Some('`') => {
+                Token::Word(w) if matches!(w.quote_style, None | Some('`' | '[')) => {
                     let word = w.value.to_lowercase();
                     match word.as_str() {
                         "by" => positions = true,
@@ -442,7 +474,9 @@ impl Chunk {
                 }
                 Token::Number(..) if !positions => "?".into(),
                 Token::Placeholder(_) => "?".into(),
-                Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => {
+                Token::SingleQuotedString(s)
+                | Token::DoubleQuotedString(s)
+                | Token::NationalStringLiteral(s) => {
                     // Whether a pattern starts with a wildcard decides if an index helps.
                     let pattern = out.last().is_some_and(|w| w == "like");
                     if pattern && s.starts_with(['%', '_']) {
@@ -569,6 +603,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 relations: vec![],
                 scopes: vec![],
                 ignored: vec![],
+                params: chunk.params(),
                 ctes: vec![],
                 merged: BTreeMap::new(),
                 uses: BTreeMap::new(),
@@ -614,6 +649,7 @@ pub fn lower_expression(expr: &ast::Expr, table: &str, catalog: &Catalog) -> Exp
         relations: vec![],
         scopes: vec![vec![]],
         ignored: vec![],
+        params: BTreeMap::new(),
         ctes: vec![],
         merged: BTreeMap::new(),
         uses: BTreeMap::new(),
@@ -667,6 +703,8 @@ struct Lower<'a> {
     /// Innermost query last.
     scopes: Vec<Scope>,
     ignored: Vec<String>,
+    /// Types of `@p0` and so on, in lower case.
+    params: BTreeMap<String, TypeClass>,
     /// Common table expressions in reach, innermost last.
     ctes: Vec<Cte>,
     /// Relations that each use of a CTE created, by the text of the CTE.
@@ -702,15 +740,31 @@ impl Lower<'_> {
     fn update(&mut self, update: &ast::Update, write: &mut Option<Write>) -> Op {
         self.scopes.push(vec![]);
         let mut from = vec![update.table.clone()];
+        // UPDATE o SET ... FROM orders o: the target is one of the tables.
+        let target = update.table.to_string().to_lowercase();
+        let listed = |list: &[ast::TableWithJoins]| {
+            list.iter().any(|t| {
+                let joined = t.joins.iter().map(|j| &j.relation);
+                std::iter::once(&t.relation)
+                    .chain(joined)
+                    .any(|r| names_table(r, &target))
+            })
+        };
         if let Some(
             ast::UpdateTableFromKind::BeforeSet(more) | ast::UpdateTableFromKind::AfterSet(more),
         ) = &update.from
         {
+            if self.catalog.rules.is_sqlserver() && listed(more) {
+                from.clear();
+            }
             from.extend(more.iter().cloned());
         }
         let source = self.read(&from, &update.selection, &update.order_by, &update.limit);
         let (columns, items) = self.assignments(&update.assignments);
-        let returning = self.items(update.returning.as_deref().unwrap_or_default());
+        let returning = match &update.output {
+            Some(output) => self.output(output, columns.iter().find_map(|c| c.as_column())),
+            None => self.items(update.returning.as_deref().unwrap_or_default()),
+        };
         self.scopes.pop();
         let changed = columns.iter().filter_map(|c| c.as_column()).map(|c| c.rel);
         *write = Some(Write {
@@ -873,7 +927,10 @@ impl Lower<'_> {
                 self.scopes.remove(at);
             }
         }
-        let returning = self.items(insert.returning.as_deref().unwrap_or_default());
+        let returning = match &insert.output {
+            Some(output) => self.output_of(output, &table),
+            None => self.items(insert.returning.as_deref().unwrap_or_default()),
+        };
         if let Some(ast::OnInsert::DuplicateKeyUpdate(update)) = &insert.on {
             // The new values can use the tables of the SELECT and the alias of
             // the new row. The table itself comes first.
@@ -917,6 +974,27 @@ impl Lower<'_> {
             ignore: insert.ignore,
         });
         projected(projected(source, items), returning)
+    }
+
+    /// `OUTPUT INSERTED.id`, over the rows before and after a write.
+    fn output(&mut self, output: &ast::OutputClause, changed: Option<&ColumnRef>) -> Vec<Item> {
+        let table = changed.and_then(|c| self.relations[c.rel.0].table.clone());
+        self.output_of(output, &table.unwrap_or_default())
+    }
+
+    fn output_of(&mut self, output: &ast::OutputClause, table: &str) -> Vec<Item> {
+        let (ast::OutputClause::Output { select_items, .. }
+        | ast::OutputClause::Returning { select_items, .. }) = output;
+        self.scopes.push(vec![]);
+        for name in ["inserted", "deleted"] {
+            let rel = self.relation(name.into(), None);
+            let table = self.catalog.table(table);
+            self.relations[rel.0].columns =
+                table.map(|t| t.columns.iter().map(|c| c.name.clone()).collect());
+        }
+        let items = self.items(select_items);
+        self.scopes.pop();
+        items
     }
 
     /// The rows an UPDATE or DELETE looks at.
@@ -1133,6 +1211,20 @@ impl Lower<'_> {
             };
         }
         op = self.limited(op, query);
+        if let Some(quantity) = select.top.as_ref().and_then(|t| t.quantity.as_ref()) {
+            let count = match quantity {
+                ast::TopQuantity::Expr(e) => self.expr(e),
+                ast::TopQuantity::Constant(n) => Expr::Literal {
+                    kind: LiteralKind::Number,
+                    value: n.to_string(),
+                },
+            };
+            op = Op::Limit {
+                input: Box::new(op),
+                count,
+                offset: None,
+            };
+        }
         Op::Project {
             input: Box::new(op),
             items,
@@ -1154,10 +1246,10 @@ impl Lower<'_> {
         Some(keys.collect())
     }
 
-    /// PostgreSQL sorts NULL as the largest value and MySQL as the smallest.
+    /// Whether NULL comes first, which depends on how large it counts.
     fn nulls_first(&self, options: &ast::OrderByOptions) -> bool {
         let desc = is_desc(options);
-        let usual = desc == self.catalog.rules.is_postgres();
+        let usual = desc == self.catalog.rules.nulls_last;
         options.nulls_first.unwrap_or(usual)
     }
 
@@ -1206,7 +1298,16 @@ impl Lower<'_> {
         let mut left = self.source(&item.relation, joined);
         for join in &item.joins {
             let middle = self.scopes.last().map_or(0, |s| s.len());
-            let right = self.source(&join.relation, joined);
+            let apply = matches!(join.join_operator, J::CrossApply | J::OuterApply);
+            let right = match &join.relation {
+                // Sees the tables in front of it, like LATERAL.
+                TableFactor::Derived {
+                    subquery,
+                    alias: Some(alias),
+                    ..
+                } if apply => self.derived(subquery, alias, true, joined),
+                other => self.source(other, joined),
+            };
             let (kind, swap, constraint) = match &join.join_operator {
                 J::Join(c) | J::Inner(c) | J::CrossJoin(c) => (JoinKind::Inner, false, c),
                 J::StraightJoin(c) => {
@@ -1214,6 +1315,8 @@ impl Lower<'_> {
                     (JoinKind::Inner, false, c)
                 }
                 J::Left(c) | J::LeftOuter(c) => (JoinKind::Left, false, c),
+                J::CrossApply => (JoinKind::Inner, false, &ast::JoinConstraint::None),
+                J::OuterApply => (JoinKind::Left, false, &ast::JoinConstraint::None),
                 J::Right(c) | J::RightOuter(c) => (JoinKind::Left, true, c),
                 J::FullOuter(c) => (JoinKind::Full, false, c),
                 _ => {
@@ -1551,8 +1654,27 @@ impl Lower<'_> {
                 args: None,
                 index_directives,
                 partitions,
+                with_hints,
                 ..
             } => {
+                self.ignored
+                    .extend(with_hints.iter().map(|h| format!("WITH ({h})")));
+                // WITH (INDEX(name)) of SQL Server
+                let named = with_hints.iter().filter_map(|h| match h {
+                    ast::Expr::Function(f) if last_name(&f.name) == "index" => {
+                        Some(f.args.to_string())
+                    }
+                    _ => None,
+                });
+                let named: Vec<String> = named
+                    .flat_map(|n| {
+                        let list = n.trim_matches(['(', ')']).to_lowercase();
+                        list.split(',')
+                            .map(|i| i.trim().trim_matches(['[', ']']).to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|n| n.parse::<u32>().is_err())
+                    .collect();
                 if !partitions.is_empty() {
                     let names: Vec<_> = partitions.iter().map(|p| p.to_string()).collect();
                     self.ignored
@@ -1571,6 +1693,7 @@ impl Lower<'_> {
                     })
                     .flatten()
                     .map(|n| n.value.to_lowercase())
+                    .chain(named)
                     .collect();
                 Op::Scan { rel }
             }
@@ -1851,6 +1974,7 @@ impl Lower<'_> {
         match expr {
             E::Identifier(ident) if ident.value.starts_with('@') => Expr::Param {
                 name: ident.value.clone(),
+                class: self.params.get(&ident.value.to_lowercase()).cloned(),
             },
             E::Identifier(ident) if is_default(expr) => Expr::Call {
                 name: ident.value.to_lowercase(),
@@ -2267,6 +2391,17 @@ fn projected(input: Op, items: Vec<Item>) -> Op {
     }
 }
 
+/// Whether a table in FROM goes by this name.
+fn names_table(factor: &TableFactor, target: &str) -> bool {
+    match factor {
+        TableFactor::Table { name, alias, .. } => match alias {
+            Some(alias) => alias.name.to_string().to_lowercase() == target,
+            None => name.to_string().to_lowercase() == target || last_name(name) == target,
+        },
+        _ => false,
+    }
+}
+
 /// Names that an outer query sees. `None` if one cannot be told.
 fn output_names(query: &Op) -> Option<Vec<String>> {
     let Op::Project { items, .. } = query else {
@@ -2463,7 +2598,13 @@ fn literal(value: &ast::Value) -> Expr {
         V::SingleQuotedString(_) | V::DoubleQuotedString(_) => LiteralKind::String,
         V::Null => LiteralKind::Null,
         V::Boolean(_) => LiteralKind::Boolean,
-        V::Placeholder(name) => return Expr::Param { name: name.clone() },
+        V::NationalStringLiteral(_) => LiteralKind::WideString,
+        V::Placeholder(name) => {
+            return Expr::Param {
+                name: name.clone(),
+                class: None,
+            };
+        }
         _ => LiteralKind::Other,
     };
     Expr::Literal {

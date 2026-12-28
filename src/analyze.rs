@@ -366,10 +366,8 @@ impl Reporter<'_> {
             }
             Expr::Compare { left, right, .. } if filters => {
                 for (side, other) in [(left, right), (right, left)] {
-                    let seeks = |name: &str| {
-                        self.cx.catalog.rules.date_functions_seek
-                            && access::DATE_FUNCTIONS.contains(&name)
-                    };
+                    let seeks =
+                        |name: &str| self.cx.catalog.rules.seeking_functions.contains(&name);
                     let wrapped = matches!(&**side, Expr::Call { name, .. } if name != ROW && !seeks(name))
                         && !self.has_expression_index(side);
                     if wrapped && !side.columns().is_empty() && other.columns().is_empty() {
@@ -530,7 +528,9 @@ impl Reporter<'_> {
         let columns: Columns = keys.iter().filter_map(|k| k.as_column().cloned()).collect();
         let clause = if distinct { "DISTINCT" } else { "GROUP BY" };
 
-        let postgres = self.cx.catalog.rules.is_postgres();
+        let rules = self.cx.catalog.rules;
+        // Which queries the database accepts, instead of which make sense.
+        let strict = rules.is_postgres() || rules.is_sqlserver();
         // `unnest` and its like repeat a row for each element.
         let mut multiplied = keys.iter().any(|k| self.cx.catalog.may_multiply(k));
         op.walk(&mut |op| {
@@ -549,10 +549,12 @@ impl Reporter<'_> {
             self.add(Severity::Warning, "redundant-aggregate", message, notes);
         }
         // PostgreSQL wants every column grouped even then.
-        if distinct || (redundant && !postgres) {
+        if distinct || (redundant && !strict) {
             return;
         }
-        let fixed = if postgres {
+        let fixed = if !rules.group_by_key {
+            columns.clone()
+        } else if strict {
             self.fixed_by_primary_keys(&columns, input)
         } else {
             facts.closure(&columns)
@@ -569,7 +571,9 @@ impl Reporter<'_> {
         let own = input.relations();
         for c in loose.into_iter().filter(|c| own.contains(&c.rel)) {
             let name = print::column(&c, self.cx.relations);
-            let message = if postgres {
+            let message = if !rules.group_by_key {
+                format!("`{name}` is not in {clause}")
+            } else if strict {
                 format!("`{name}` is neither grouped nor fixed by a grouped primary key")
             } else {
                 format!("`{name}` is not determined by {clause}, so its value is arbitrary")
@@ -679,15 +683,17 @@ impl Reporter<'_> {
         };
         let mut source = below;
         let mut aggregates = vec![];
+        let mut plain_group = false;
         loop {
             match source {
                 Op::Aggregate {
                     input,
                     keys,
                     distinct,
-                    ..
+                    aggregates: computed,
                 } => {
                     aggregates.push((keys, *distinct));
+                    plain_group = !keys.is_empty() && computed.is_empty();
                     source = input;
                 }
                 // HAVING, or a WHERE below everything else.
@@ -700,7 +706,10 @@ impl Reporter<'_> {
         let order = match aggregates.as_slice() {
             [] => self.order(source, &facts, sort, None),
             // Rows keep their order while duplicates are removed.
-            [(_, true)] if self.cx.catalog.rules.distinct_stops_early => {
+            [(_, distinct)]
+                if (*distinct && self.cx.catalog.rules.distinct_stops_early)
+                    || (plain_group && self.cx.catalog.rules.group_stops_early) =>
+            {
                 self.order(source, &facts, sort, None)
             }
             // Sorted by the distinct columns first, duplicates are neighbors.
@@ -793,7 +802,9 @@ impl Reporter<'_> {
             constants.contains(c)
                 || !own.contains(&c.rel)
                 || earlier.contains(c)
-                || (earlier.iter().all(|e| e.rel != c.rel) && facts.closure(earlier).contains(c))
+                || ((self.cx.catalog.rules.sort_knows_keys
+                    || earlier.iter().all(|e| e.rel != c.rel))
+                    && facts.closure(earlier).contains(c))
         };
         let mut sorted = Columns::new();
         let mut needed: Vec<(ColumnRef, Direction)> = vec![];
@@ -884,8 +895,11 @@ impl Reporter<'_> {
             let ordered = table.indexes.iter().filter(|i| i.method.is_ordered());
             for index in ordered.filter(|i| access::has_every_row(i, rel, &held)) {
                 let mut parts = index.parts.clone();
-                if self.cx.catalog.rules.implied_primary_key && index.complete && !index.primary {
-                    parts.extend(table.primary().into_iter().flat_map(|p| p.parts.clone()));
+                if self.cx.catalog.rules.implied_key
+                    && index.complete
+                    && !std::ptr::eq(index, table.ordering().unwrap_or(index))
+                {
+                    parts.extend(table.ordering().into_iter().flat_map(|p| p.parts.clone()));
                 }
                 let parts = parts.into_iter().map(|p| {
                     (
@@ -1011,7 +1025,10 @@ fn ungrouped(expr: &Expr, keys: &[Expr], fixed: &Columns, cx: &Context, out: &mu
         Expr::Aggregate { .. } => {}
         Expr::Call { name, .. } if name == "any_value" => {}
         // Without a schema there are no keys to reason with.
-        Expr::Column(c) if !fixed.contains(c) && cx.table(c.rel).is_some() => {
+        Expr::Column(c)
+            if !fixed.contains(c)
+                && (cx.table(c.rel).is_some() || !cx.catalog.rules.group_by_key) =>
+        {
             out.insert(c.clone());
         }
         _ => expr

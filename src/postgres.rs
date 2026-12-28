@@ -1,11 +1,12 @@
-//! Reads the schema of a PostgreSQL database from `pg_dump --schema-only`.
+//! Reads the schema of a PostgreSQL database from `pg_dump --schema-only`, and
+//! that of SQL Server from the output of `scripts/mssql-schema.sql`.
 
 use crate::catalog::{
     Catalog, Index, IndexPart, Method, SeekPart, Table, read_foreign_key, read_table,
 };
 use crate::lower::{Chunk, last_name, lower_expression, split_definitions};
 use crate::print;
-use crate::rules::POSTGRESQL;
+use crate::rules::{POSTGRESQL, Rules};
 use sqlparser::ast::{self, AlterColumnOperation, AlterTableOperation, Statement, TableConstraint};
 
 /// What a dump holds besides tables and indexes. None of it changes how a
@@ -64,15 +65,22 @@ const HARMLESS: &[&[&str]] = &[
 
 impl Catalog {
     pub fn parse_postgres(dump: &str) -> Result<Catalog, String> {
-        let mut catalog = Catalog::new(&POSTGRESQL);
+        Catalog::parse_definitions(dump, &POSTGRESQL)
+    }
+
+    pub fn parse_definitions(dump: &str, rules: &'static Rules) -> Result<Catalog, String> {
+        let mut catalog = Catalog::new(rules);
         // Commands for psql, such as `\restrict`. Blank lines keep the count.
         let sql: Vec<&str> = dump
             .lines()
             .map(|l| if l.starts_with('\\') { "" } else { l })
             .collect();
-        for chunk in split_definitions(&sql.join("\n"), &POSTGRESQL)? {
+        for chunk in split_definitions(&sql.join("\n"), rules)? {
             let at = chunk.line;
             read(chunk, &mut catalog).map_err(|e| format!("line {at}: {e}"))?;
+        }
+        if rules.is_sqlserver() {
+            catalog.mark_heaps();
         }
         Ok(catalog)
     }
@@ -138,10 +146,13 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
     }
     chunk.cut_definition();
     let partitioned = chunk.cut_partitions();
+    let clustered = chunk.cut_clustered();
+    let chunk_is_primary = chunk.has_words(&["PRIMARY", "KEY"]);
+    let rules = catalog.rules;
     match chunk.parse()? {
         Statement::CreateTable(create) => {
             let name = last_name(&create.name);
-            let mut table = read_table(&create, &POSTGRESQL)?;
+            let mut table = read_table(&create, rules)?;
             table.partitioned = partitioned;
             // A dump lists only what the child adds.
             for parent in create.inherits.iter().flatten() {
@@ -160,7 +171,7 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
                     .rsplit('.')
                     .next()
                     .unwrap_or_default()
-                    .replace('"', "");
+                    .replace(['"', '[', ']'], "");
                 c.has_default |= catalog.defaulting.contains(&domain);
             }
             if catalog.insert(name.clone(), table).is_some() {
@@ -170,7 +181,8 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
         }
         Statement::CreateIndex(create) => {
             let name = last_name(&create.table_name);
-            let index = read_index(&create, &name, catalog);
+            let mut index = read_index(&create, &name, catalog);
+            index.clustered = clustered;
             // On a materialized view, which is not read.
             if let Some(table) = catalog.table_mut(&name) {
                 add_index(table, index)?;
@@ -183,7 +195,15 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
                 let table = catalog
                     .table_mut(&name)
                     .ok_or(format!("table `{name}` is not defined"))?;
-                change(table, &name, operation)?;
+                change(table, &name, operation, rules)?;
+                // A new primary key goes to the front, any other index to the end.
+                let primary = chunk_is_primary;
+                let new = if primary {
+                    table.indexes.first_mut()
+                } else {
+                    table.indexes.last_mut()
+                };
+                new.into_iter().for_each(|i| i.clustered |= clustered);
             }
             Ok(())
         }
@@ -195,19 +215,27 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
     }
 }
 
-fn change(table: &mut Table, name: &str, operation: &AlterTableOperation) -> Result<(), String> {
+fn change(
+    table: &mut Table,
+    name: &str,
+    operation: &AlterTableOperation,
+    rules: &Rules,
+) -> Result<(), String> {
     match operation {
         AlterTableOperation::AddConstraint { constraint, .. } => match constraint {
             TableConstraint::PrimaryKey(k) => {
                 let label = k.name.as_ref().map(|n| n.value.clone());
-                add_index(table, constraint_index(label, true, &k.columns, None))
+                add_index(
+                    table,
+                    constraint_index(label, true, &k.columns, None, rules),
+                )
             }
             TableConstraint::Unique(k) => {
                 let label = k.name.as_ref().map(|n| n.value.clone());
                 let distinct = !matches!(k.nulls_distinct, ast::NullsDistinctOption::NotDistinct);
                 add_index(
                     table,
-                    constraint_index(label, false, &k.columns, Some(distinct)),
+                    constraint_index(label, false, &k.columns, Some(distinct), rules),
                 )
             }
             TableConstraint::ForeignKey(k) => {
@@ -252,21 +280,29 @@ fn constraint_index(
     primary: bool,
     columns: &[ast::IndexColumn],
     nulls_distinct: Option<bool>,
+    rules: &Rules,
 ) -> Index {
     let keys: Vec<String> = columns
         .iter()
-        .map(|c| c.column.expr.to_string().replace('"', "").to_lowercase())
+        .map(|c| {
+            c.column
+                .expr
+                .to_string()
+                .replace(['"', '[', ']'], "")
+                .to_lowercase()
+        })
         .collect();
     Index {
         name: name.unwrap_or_else(|| keys.join("_")),
         primary,
+        clustered: false,
         unique: true,
         parts: keys
             .iter()
             .map(|k| IndexPart {
                 column: k.clone(),
                 desc: false,
-                nulls_first: false,
+                nulls_first: !rules.nulls_last,
             })
             .collect(),
         complete: true,
@@ -280,7 +316,7 @@ fn constraint_index(
             .collect(),
         method: Method::Ordered,
         predicate: None,
-        nulls_distinct: nulls_distinct.unwrap_or(true),
+        nulls_distinct: nulls_distinct.unwrap_or(true) && !rules.unique_null,
     }
 }
 
@@ -302,7 +338,10 @@ fn read_index(create: &ast::CreateIndex, table: &str, catalog: &Catalog) -> Inde
             ast::Expr::Identifier(i) => i.value.to_lowercase(),
             other => print::key(&lower_expression(other, table, catalog)),
         };
-        let label = column.to_string().replace('"', "").to_lowercase();
+        let label = column
+            .to_string()
+            .replace(['"', '[', ']'], "")
+            .to_lowercase();
         // Only plain columns prove uniqueness and give an order that a query
         // can ask for by name.
         whole &= matches!(part.expr, ast::Expr::Identifier(_)) && class.is_none();
@@ -310,7 +349,10 @@ fn read_index(create: &ast::CreateIndex, table: &str, catalog: &Catalog) -> Inde
             parts.push(IndexPart {
                 column: key.clone(),
                 desc,
-                nulls_first: part.options.nulls_first.unwrap_or(desc),
+                nulls_first: part
+                    .options
+                    .nulls_first
+                    .unwrap_or(desc == catalog.rules.nulls_last),
             });
         }
         seek.push(SeekPart {
@@ -326,6 +368,7 @@ fn read_index(create: &ast::CreateIndex, table: &str, catalog: &Catalog) -> Inde
             .map(last_name)
             .unwrap_or_else(|| "(unnamed)".into()),
         primary: false,
+        clustered: false,
         unique: create.unique,
         complete: whole,
         parts,
@@ -335,7 +378,7 @@ fn read_index(create: &ast::CreateIndex, table: &str, catalog: &Catalog) -> Inde
             .predicate
             .as_ref()
             .map(|p| lower_expression(p, table, catalog)),
-        nulls_distinct: create.nulls_distinct.unwrap_or(true),
+        nulls_distinct: create.nulls_distinct.unwrap_or(!catalog.rules.unique_null),
     }
 }
 

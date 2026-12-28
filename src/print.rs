@@ -241,7 +241,7 @@ fn format_expr(
     match expr {
         Expr::Column(c) => column(c, relations),
         Expr::Literal { value, .. } => value.clone(),
-        Expr::Param { name } => name.clone(),
+        Expr::Param { name, .. } => name.clone(),
         Expr::Compare { op, left, right } => {
             let op = match op {
                 CompareOp::Eq => "=",

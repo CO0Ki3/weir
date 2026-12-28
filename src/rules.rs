@@ -2,13 +2,14 @@
 //! measured on a real server; docs/support.md has the comparison.
 
 use crate::catalog::TypeClass;
-use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
+use sqlparser::dialect::{Dialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
     MySql,
     MariaDb,
     PostgreSql,
+    SqlServer,
 }
 
 /// The other side of a comparison.
@@ -19,6 +20,8 @@ pub enum Other<'a> {
     Boolean,
     /// A quoted value, which takes the type of the column in PostgreSQL.
     Text,
+    /// `N'...'` of SQL Server, which has a wider type than `varchar`.
+    WideText,
 }
 
 #[derive(Debug)]
@@ -26,8 +29,19 @@ pub struct Rules {
     pub engine: Engine,
     pub name: &'static str,
     pub dialect: &'static (dyn Dialect + Sync),
-    /// Secondary indexes end with the primary key without saying so.
-    pub implied_primary_key: bool,
+    /// Secondary indexes end with the key that orders the table, without saying
+    /// so: the primary key, or the clustered index of SQL Server.
+    pub implied_key: bool,
+    /// `ORDER BY id, name` needs no sort by `name` if `id` is unique.
+    pub sort_knows_keys: bool,
+    /// GROUP BY without aggregates stops as DISTINCT does.
+    pub group_stops_early: bool,
+    /// A unique index allows a single NULL.
+    pub unique_null: bool,
+    /// Grouping by a key lets a query select the other columns.
+    pub group_by_key: bool,
+    /// NULL sorts as the largest value.
+    pub nulls_last: bool,
     /// Rows that arrive ordered by the first sort keys are sorted in small
     /// batches, so a LIMIT can still stop early.
     pub incremental_sort: bool,
@@ -38,8 +52,8 @@ pub struct Rules {
     /// What happens to a query with a column that is not grouped, if it is
     /// accepted at all.
     pub ungrouped: &'static str,
-    /// `date(c)` and `year(c)` compared with a constant become a range on `c`.
-    pub date_functions_seek: bool,
+    /// Functions whose comparison with a constant becomes a range on the column.
+    pub seeking_functions: &'static [&'static str],
     /// Collation of a utf8mb4 column that names none.
     pub default_collation: &'static str,
     /// Whether an index on a text column serves `LIKE 'x%'` without having been
@@ -66,8 +80,13 @@ impl Rules {
             "mysql" => Some(&MYSQL),
             "mariadb" => Some(&MARIADB),
             "postgresql" => Some(&POSTGRESQL),
+            "sqlserver" => Some(&SQLSERVER),
             _ => None,
         }
+    }
+
+    pub fn is_sqlserver(&self) -> bool {
+        self.engine == Engine::SqlServer
     }
 
     pub fn is_postgres(&self) -> bool {
@@ -79,12 +98,17 @@ const MYSQL_RULES: Rules = Rules {
     engine: Engine::MySql,
     name: "MySQL",
     dialect: &MySqlDialect {},
-    implied_primary_key: true,
+    implied_key: true,
+    sort_knows_keys: false,
+    group_stops_early: false,
+    unique_null: false,
+    group_by_key: true,
+    nulls_last: false,
     incremental_sort: false,
     distinct_stops_early: true,
     union_stops_early: true,
     ungrouped: "ONLY_FULL_GROUP_BY rejects this query",
-    date_functions_seek: false,
+    seeking_functions: &[],
     default_collation: "utf8mb4_0900_ai_ci",
     like_uses_any_index: true,
     derived_streams: false,
@@ -106,7 +130,7 @@ pub static MARIADB: Rules = Rules {
     name: "MariaDB",
     union_stops_early: false,
     ungrouped: "MariaDB accepts this query unless ONLY_FULL_GROUP_BY is set",
-    date_functions_seek: true,
+    seeking_functions: &["date", "year"],
     default_collation: "utf8mb4_uca1400_ai_ci",
     required_column: "the column is NOT NULL without a default, so MariaDB rejects this in strict \
                       mode, the default",
@@ -124,7 +148,7 @@ fn mysql_index_serves(own: &TypeClass, other: Other) -> bool {
     let other = match other {
         Other::Column(TypeClass::String(other)) => other,
         Other::Column(TypeClass::Other) => return true,
-        Other::Text => return true,
+        Other::Text | Other::WideText => return true,
         _ => return false,
     };
     let charset = |c: &str| c.split('_').next().unwrap_or_default().to_string();
@@ -141,12 +165,17 @@ pub static POSTGRESQL: Rules = Rules {
     engine: Engine::PostgreSql,
     name: "PostgreSQL",
     dialect: &PostgreSqlDialect {},
-    implied_primary_key: false,
+    implied_key: false,
+    sort_knows_keys: false,
+    group_stops_early: false,
+    unique_null: false,
+    group_by_key: true,
+    nulls_last: true,
     incremental_sort: true,
     distinct_stops_early: false,
     union_stops_early: false,
     ungrouped: "PostgreSQL rejects this query",
-    date_functions_seek: false,
+    seeking_functions: &[],
     default_collation: "default",
     // Unless the database uses the C collation, which a dump does not tell.
     like_uses_any_index: false,
@@ -189,6 +218,55 @@ pub fn postgres_compares(own: &TypeClass, other: Other) -> bool {
         Other::Column(c) => family(c).is_none_or(|other| own == other),
         Other::Number(_) => own == "number",
         Other::Boolean => own == "boolean",
-        Other::Text => true,
+        Other::Text | Other::WideText => true,
+    }
+}
+
+/// Marks the collation of `nchar` and `nvarchar` columns.
+pub const WIDE: &str = "wide ";
+
+pub static SQLSERVER: Rules = Rules {
+    engine: Engine::SqlServer,
+    name: "SQL Server",
+    dialect: &MsSqlDialect {},
+    implied_key: true,
+    sort_knows_keys: true,
+    group_stops_early: true,
+    unique_null: true,
+    group_by_key: false,
+    nulls_last: false,
+    incremental_sort: false,
+    distinct_stops_early: true,
+    union_stops_early: true,
+    ungrouped: "SQL Server rejects this query",
+    seeking_functions: &["cast_date"],
+    default_collation: "default",
+    like_uses_any_index: true,
+    derived_streams: true,
+    short_insert: false,
+    // READ COMMITTED, the default, lets go of rows that do not match.
+    scan_locks: None,
+    required_column: "the column is NOT NULL without a default, so SQL Server rejects this",
+    index_serves: sqlserver_index_serves,
+};
+
+/// SQL Server converts the side whose type ranks lower: `varchar` gives way to
+/// `nvarchar` and to numbers. An index on a converted column is not used to
+/// look anything up.
+fn sqlserver_index_serves(own: &TypeClass, other: Other) -> bool {
+    let TypeClass::String(own) = own else {
+        return true;
+    };
+    match other {
+        Other::Column(TypeClass::String(other)) => {
+            match (own.strip_prefix(WIDE), other.strip_prefix(WIDE)) {
+                (None, Some(_)) => false,
+                (Some(own), None) => own == other,
+                _ => own == other || other.ends_with("default"),
+            }
+        }
+        Other::Column(TypeClass::Other) | Other::Text => true,
+        Other::WideText => own.starts_with(WIDE),
+        _ => false,
     }
 }

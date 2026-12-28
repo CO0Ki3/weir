@@ -1,6 +1,7 @@
 //! Logical query plan. It says what a query computes, never how the engine reads it:
 //! index choices belong to the analysis, not here.
 
+use crate::catalog::TypeClass;
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -201,6 +202,8 @@ pub enum LiteralKind {
     /// A number in MySQL, a type of its own in PostgreSQL.
     Boolean,
     String,
+    /// `N'...'` of SQL Server.
+    WideString,
     Null,
     Other,
 }
@@ -234,6 +237,9 @@ pub enum Expr {
     },
     Param {
         name: String,
+        /// Declared by the driver, where the log tells.
+        #[serde(skip)]
+        class: Option<TypeClass>,
     },
     Compare {
         op: CompareOp,

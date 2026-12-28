@@ -8,9 +8,6 @@ use crate::print;
 use crate::rules::Other;
 use std::collections::BTreeSet;
 
-/// Functions that some databases turn into a range on their column.
-pub const DATE_FUNCTIONS: &[&str] = &["date", "year"];
-
 /// A prefix of an index that the conditions of a query can seek on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Path {
@@ -496,8 +493,7 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
         let column = match arg {
             Expr::Column(c) => c.clone(),
             Expr::Call { name, args }
-                if cx.catalog.rules.date_functions_seek
-                    && DATE_FUNCTIONS.contains(&name.as_str())
+                if cx.catalog.rules.seeking_functions.contains(&name.as_str())
                     && args.first().is_some_and(|a| a.as_column().is_some()) =>
             {
                 // `year(c) = 2026` is a range on `c`.
@@ -671,8 +667,10 @@ pub fn type_of<'a>(expr: &'a Expr, cx: &Context<'a>) -> Option<Other<'a>> {
             LiteralKind::Number => Some(Other::Number(value)),
             LiteralKind::Boolean => Some(Other::Boolean),
             LiteralKind::String => Some(Other::Text),
+            LiteralKind::WideString => Some(Other::WideText),
             LiteralKind::Null | LiteralKind::Other => None,
         },
+        Expr::Param { class, .. } => class.as_ref().map(Other::Column),
         _ => None,
     }
 }
@@ -741,7 +739,7 @@ fn paths_from(rel: RelId, seeks: &[&Seek], held: &Held, cx: &Context) -> Vec<Pat
         return vec![];
     };
     let primary: Vec<&str> = table
-        .primary()
+        .ordering()
         .into_iter()
         .flat_map(|p| p.seek.iter().map(|s| s.key.as_str()))
         .collect();
@@ -764,7 +762,7 @@ fn paths_from(rel: RelId, seeks: &[&Seek], held: &Held, cx: &Context) -> Vec<Pat
             (Method::Ordered, _) => true,
         };
         let declared: Vec<&str> = index.seek.iter().map(|s| s.key.as_str()).collect();
-        let implied = cx.catalog.rules.implied_primary_key;
+        let implied = cx.catalog.rules.implied_key;
         let hidden = primary.iter().filter(|k| implied && !declared.contains(k));
         let mut path = Path {
             columns: vec![],

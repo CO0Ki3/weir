@@ -345,7 +345,7 @@ impl Facts {
                 same
             }
             Expr::Literal {
-                kind: LiteralKind::String,
+                kind: LiteralKind::String | LiteralKind::WideString,
                 ..
             } => true,
             Expr::Literal {
@@ -356,7 +356,9 @@ impl Facts {
             }
             // MySQL would match many strings with a number bound here.
             Expr::Param { .. } => {
-                cx.catalog.rules.is_postgres() || !matches!(class, TypeClass::String(_))
+                !matches!(class, TypeClass::String(_))
+                    || cx.catalog.rules.is_postgres()
+                    || cx.catalog.rules.is_sqlserver()
             }
             Expr::Scalar { query } => is_pure(source) && scalar_class(query, cx) == Some(class),
             _ => false,
