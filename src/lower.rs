@@ -288,6 +288,8 @@ impl Chunk {
 
 pub fn split_statements(sql: &str, rules: &'static Rules) -> Result<Vec<Chunk>, String> {
     let tokens = Tokenizer::new(rules.dialect, sql)
+        // Keeps `''` and backslashes, so that the text can be written out again.
+        .with_unescape(false)
         .tokenize_with_location()
         .map_err(|e| e.to_string())?;
     Ok(tokens

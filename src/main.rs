@@ -1,5 +1,6 @@
 use std::process::ExitCode;
 use weir::plan::Statement;
+use weir::rules::{MYSQL, POSTGRESQL};
 use weir::{analyze, catalog::Catalog, collect, diff, lower, map, map::Map, print};
 
 const USAGE: &str = "\
@@ -7,7 +8,7 @@ usage: weir check --schema <schema.sql> [--json] <query.sql>...
        weir diff --before <schema.sql> --after <schema.sql> [--json|--mermaid] [query.sql]...
        weir diff --before <schema.sql> --after <schema.sql>
                  --before-queries <query.sql> --after-queries <query.sql> [--strict] [--json|--mermaid]
-       weir collect <general.log>...
+       weir collect <log>...
        weir map --schema <schema.sql> [--mermaid] [query.sql]...
 
 Every command takes --database mysql (the default) or postgresql.
@@ -16,7 +17,8 @@ A schema file holds CREATE TABLE statements or the output of mysqldump --no-data
 or pg_dump --schema-only.
 Queries given to map add the relations that their joins suggest.
 
-collect prints the distinct statements in a MySQL general log.
+collect prints the distinct statements in a general log of MySQL or a JSON log of
+PostgreSQL.
 
 diff exits with 1 if a query got worse, or with --strict if a new query has problems. Any error exits with 2.";
 
@@ -172,8 +174,9 @@ fn collect(args: Args) -> Result<ExitCode, String> {
         Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
         Err(e) => Err(format!("{path}: {e}")),
     };
+    let rules = if args.postgres { &POSTGRESQL } else { &MYSQL };
     let logs = args.files.iter().map(read).collect::<Result<Vec<_>, _>>()?;
-    let found = collect::collect(&logs);
+    let found = collect::collect(&logs, rules);
     for query in &found.queries {
         println!("{query};\n");
     }

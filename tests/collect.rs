@@ -2,6 +2,7 @@ use weir::catalog::Catalog;
 use weir::collect::collect;
 use weir::diff::{Match, find};
 use weir::lower::lower_script;
+use weir::rules::{MYSQL, POSTGRESQL};
 
 const LOG: &str = "/usr/sbin/mysqld, Version: 8.4.13 (MySQL Community Server - GPL). started with:
 Tcp port: 3306  Unix socket: /var/run/mysqld/mysqld.sock
@@ -21,7 +22,7 @@ where user_id = 1
 
 #[test]
 fn keeps_each_application_query_once() {
-    let found = collect(&[LOG.to_string()]);
+    let found = collect(&[LOG.to_string()], &MYSQL);
     assert_eq!(
         found.queries,
         [
@@ -31,6 +32,18 @@ fn keeps_each_application_query_once() {
         ]
     );
     assert_eq!(found.unreadable, 0);
+}
+
+#[test]
+fn quotes_inside_values_survive() {
+    for sql in [
+        "select id from t where s = 'it''s'",
+        r"select id from t where s = 'it\'s'",
+        r#"select id from t where s = "it's""#,
+    ] {
+        let log = format!("2026-12-28T01:00:00.000001Z\t   10 Query\t{sql}\n");
+        assert_eq!(collect(&[log], &MYSQL).queries, [sql]);
+    }
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -80,4 +93,29 @@ fn queries_are_matched_by_text_and_then_by_name() {
     assert!(matches!(find(&new[0], &old), Match::Same(o) if o.loc.line == 1));
     assert!(matches!(find(&new[1], &old), Match::Renewed(o) if o.loc.line == 2));
     assert!(matches!(find(&new[2], &old), Match::Added));
+}
+
+/// Entries of PostgreSQL 17 without the fields that are not read.
+const POSTGRES_LOG: &str = r#"
+{"error_severity":"LOG","message":"database system is ready to accept connections"}
+{"error_severity":"LOG","message":"statement: select id from t\nwhere s = 'a;b';"}
+{"error_severity":"LOG","message":"execute <unnamed>: select id from t where s like $1 and id = $2","detail":"Parameters: $1 = '%it''s', $2 = '5'"}
+{"error_severity":"LOG","message":"execute s_1: select id from t where s like $1 and id = $2","detail":"Parameters: $1 = 'x%', $2 = '6'"}
+{"error_severity":"LOG","message":"execute s_1: select id from t where s like $1 and id = $2","detail":"Parameters: $1 = 'y%', $2 = '7'"}
+{"error_severity":"LOG","message":"statement: select relname from pg_class limit 1"}
+{"error_severity":"LOG","message":"statement: select * from alembic_version"}
+{"error_severity":"ERROR","message":"column \"nope\" does not exist","statement":"select nope from t;"}
+"#;
+
+#[test]
+fn postgres_log() {
+    let found = collect(&[POSTGRES_LOG.to_string()], &POSTGRESQL);
+    assert_eq!(
+        found.queries,
+        [
+            "select id from t\nwhere s = 'a;b'",
+            "select id from t where s like 'x%' and id = $2",
+            "select id from t where s like '%it''s' and id = $2",
+        ]
+    );
 }
