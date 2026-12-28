@@ -336,7 +336,8 @@ impl Facts {
             return vec![];
         };
         let mut keys = vec![];
-        for index in table.indexes.iter().filter(|i| i.unique && i.complete) {
+        let indexes = table.indexes.iter().chain(&table.invisible);
+        for index in indexes.filter(|i| i.unique && i.complete) {
             let key: Columns = index
                 .parts
                 .iter()
