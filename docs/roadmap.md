@@ -9,6 +9,10 @@ base:   migrations -> empty MySQL -> schema map --+
 branch: migrations -> empty MySQL -> schema map --+
 ```
 
+The goal is to cover every stack, not one ORM or migration tool. So Weir takes
+its input where all of them meet: the database that the migrations produced, and
+the SQL that reached it.
+
 ## Status
 
 | Part | State |
@@ -17,8 +21,10 @@ branch: migrations -> empty MySQL -> schema map --+
 | Compare the same queries across two schemas | Done |
 | Load partitioned tables and invisible indexes | Done |
 | Schema map | Done |
-| Compare changed queries, not only changed schemas | Planned, #3 |
-| Collect queries from an application | Not designed |
+| Compare changed queries, not only changed schemas | Done |
+| Collect queries from an application | Done for any client of MySQL |
+| Run on pull requests | Planned, #8 |
+| Other databases than MySQL | Not designed |
 | Row counts from production | Not designed |
 
 ## Schema map
@@ -68,7 +74,6 @@ The pull request comment shows only what changed:
 
 ## Open questions
 
-- How to collect queries from an ORM. Recording the SQL that tests run, with the
-  call stack, avoids parsing application code but misses untested queries.
+- How to find the line of code behind a collected query.
 - Whether to read row counts. Without them a full scan of a 100-row table looks
   as bad as one of 10 million rows.

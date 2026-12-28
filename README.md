@@ -19,6 +19,7 @@ schema changes
   index orders.idx_user_created (user_id, created_at) was dropped
 
 queries.sql:2 got worse
+  select id from orders where user_id = ? order by created_at desc limit 20
   index orders.idx_user_created (user_id, created_at) was dropped
 + warning[limit-not-bounding]: LIMIT 20 does not bound the rows read
   - all matching rows are sorted by `orders.created_at` first: no index gives it
@@ -32,10 +33,31 @@ A schema file holds `CREATE TABLE` statements or the output of
 Only problems that the new schema adds are listed, so existing ones do not block
 anyone. The exit code is 1 if a query got worse, 0 if none did, and 2 on errors.
 
-Changes to the queries themselves are not compared yet.
+When a branch changes queries too, give each side its own file:
+
+```
+weir diff --before main.sql --after branch.sql \
+  --before-queries main-queries.sql --after-queries branch-queries.sql
+```
+
+Queries are the same if they differ only in values and formatting, or if both
+have the same `-- name: recent_orders` comment. Anything else on the branch is
+new. Problems in new queries are listed, and fail the check only with `--strict`.
 
 `--mermaid` draws the changed tables and the tables related to them, which GitHub
 renders in comments.
+
+## Collecting queries
+
+```
+weir collect general.log > queries.sql
+```
+
+Turn on the general log of the MySQL server that the tests use, and this extracts
+every distinct `SELECT` from it. That works for any language and ORM. It misses
+queries that no test runs, and it does not know which line of code sent a query.
+
+`examples/hibernate-liquibase` is an application to try it with.
 
 ## Mapping a database
 

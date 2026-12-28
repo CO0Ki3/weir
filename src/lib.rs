@@ -7,6 +7,7 @@
 pub mod access;
 pub mod analyze;
 pub mod catalog;
+pub mod collect;
 pub mod diff;
 pub mod facts;
 pub mod map;
