@@ -56,12 +56,9 @@ pub fn compare(before: Side, after: Side) -> Change {
     better.extend(missing_from(&old, &new));
     worse.extend(lost_paths(&old_blocks, &new_blocks, before.0));
 
-    let tables: BTreeSet<&String> = before
-        .0
-        .relations
-        .iter()
-        .filter_map(|r| r.table.as_ref())
-        .collect();
+    let read = before.0.relations.iter().filter_map(|r| r.table.as_ref());
+    let written = before.0.write.iter().flat_map(|w| &w.tables);
+    let tables: BTreeSet<&String> = read.chain(written).collect();
     let schema = tables
         .into_iter()
         .flat_map(|t| table_changes(t, before.1, after.1))
@@ -149,7 +146,7 @@ fn new_scans(a: &[Block], b: &[Block], statement: &Statement) -> Vec<Diagnostic>
             let old = b.iter().flat_map(|block| &block.scans);
             scan.avoidable && old.into_iter().all(|o| o.rels.is_disjoint(&scan.rels))
         })
-        .map(|scan| full_scan(scan, &statement.relations))
+        .map(|scan| full_scan(scan, statement))
         .collect()
 }
 
