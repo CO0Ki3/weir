@@ -24,7 +24,7 @@ the SQL that reached it.
 | Compare changed queries, not only changed schemas | Done |
 | Collect queries from an application | Done for any client of MySQL |
 | Run on pull requests | Done |
-| Other databases than MySQL | Planned, #14 |
+| Other databases and ORMs | See [the support plan](support.md) |
 | Analyze UPDATE, DELETE and INSERT | Done |
 | Derived tables, UNION and common table expressions | Done, except recursive ones |
 | Row counts from production | Not designed |
