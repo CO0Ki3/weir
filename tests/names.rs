@@ -29,7 +29,7 @@ fn diff(from: &str, to: &str, sql: &str) -> Change {
     let after = Catalog::parse(&SCHEMA.replacen(from, to, 1)).unwrap();
     let old = lower_script(sql, "q.sql", &before).unwrap();
     let new = lower_script(sql, "q.sql", &after).unwrap();
-    compare((&old[0], &before), (&new[0], &after))
+    compare((&old[0], &before), (&new[0], &after), &Default::default())
 }
 
 fn worse(from: &str, to: &str, sql: &str) -> Vec<&'static str> {

@@ -21,7 +21,7 @@ fn diff(from: &str, to: &str, sql: &str) -> Change {
     });
     let old = lower_script(sql, "q.sql", &before).unwrap();
     let new = lower_script(sql, "q.sql", &after).unwrap();
-    compare((&old[0], &before), (&new[0], &after))
+    compare((&old[0], &before), (&new[0], &after), &Default::default())
 }
 
 fn codes(change: &Change) -> Vec<&str> {
@@ -128,7 +128,7 @@ fn across(before: &str, after: &str, sql: &str) -> Change {
     );
     let old = lower_script(sql, "q.sql", &before).unwrap();
     let new = lower_script(sql, "q.sql", &after).unwrap();
-    compare((&old[0], &before), (&new[0], &after))
+    compare((&old[0], &before), (&new[0], &after), &Default::default())
 }
 
 /// `users` and `orders` with extra index definitions, each led by a comma.

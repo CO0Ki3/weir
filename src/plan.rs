@@ -65,10 +65,54 @@ pub struct Statement {
 }
 
 impl Statement {
+    /// The tables behind each relation, also those that a derived table reads.
+    pub fn tables(&self) -> Vec<BTreeSet<String>> {
+        let own = |r: &Relation| r.table.iter().cloned().collect();
+        let mut found: Vec<BTreeSet<String>> = self.relations.iter().map(own).collect();
+        fill_tables(&self.root, &mut found);
+        for column in self.write.iter().flat_map(|w| &w.columns) {
+            column.walk(&mut |e| {
+                if let Some(query) = e.subquery() {
+                    fill_tables(query, &mut found);
+                }
+            });
+        }
+        found
+    }
+
     pub fn has_unknown(&self) -> bool {
         let columns = self.write.iter().flat_map(|w| &w.columns);
         self.root.has_unknown() || columns.into_iter().any(Expr::has_unknown)
     }
+}
+
+/// Stands for a table that is not known. No table has this name.
+const UNKNOWN: &str = "?";
+
+fn fill_tables(op: &Op, found: &mut [BTreeSet<String>]) {
+    op.walk(&mut |op| {
+        for query in op.derived() {
+            fill_tables(query, found);
+        }
+        match op {
+            Op::Derived { rel, queries, .. } => {
+                let inner = queries.iter().flat_map(Op::relations);
+                let inner: BTreeSet<String> = inner.flat_map(|r| found[r.0].clone()).collect();
+                found[rel.0].extend(inner);
+            }
+            Op::Unknown { rel: Some(rel), .. } => {
+                found[rel.0].insert(UNKNOWN.into());
+            }
+            _ => {}
+        }
+        for expr in op.exprs() {
+            expr.walk(&mut |e| {
+                if let Some(query) = e.subquery() {
+                    fill_tables(query, found);
+                }
+            });
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

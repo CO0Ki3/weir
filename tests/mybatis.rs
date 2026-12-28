@@ -254,9 +254,11 @@ fn branches_go_by_their_test() {
         let mut worse = vec![];
         for s in new {
             let change = match weir::diff::find(s, &old) {
-                weir::diff::Match::Same(o) => weir::diff::compare((o, &catalog), (s, &catalog)),
+                weir::diff::Match::Same(o) => {
+                    weir::diff::compare((o, &catalog), (s, &catalog), &Default::default())
+                }
                 weir::diff::Match::Renewed(o) => {
-                    weir::diff::compare_rewritten((o, &catalog), (s, &catalog))
+                    weir::diff::compare_rewritten((o, &catalog), (s, &catalog), &Default::default())
                 }
                 weir::diff::Match::Added => continue,
             };

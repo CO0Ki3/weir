@@ -1,0 +1,32 @@
+query loc("query.sql:2") {
+  %0 = scan @countries as countries
+  %1 = filter %0, countries.continent = 'Europe'
+  %2 = project %1, [countries.id, countries.name]
+}
+
+ignored[full-scan]: no index can narrow the read of `countries`
+  - a fixed list of about 200 rows
+
+query loc("query.sql:5") {
+  %0 = scan @orders as orders
+  %1 = filter %0, orders.note = 'gift'
+  %2 = project %1, [orders.id]
+}
+
+warning[full-scan]: no index can narrow the read of `orders`
+  - no index narrows the first read by: orders.note
+
+query loc("query.sql:8") {
+  %0 = scan @orders as o
+  %1 = scan @countries as c
+  %2 = join inner %0, %1 on c.name = o.note
+  %3 = filter %2, c.continent = 'Europe' and o.country_id = 7
+  %4 = project %3, [o.id]
+}
+
+warning[full-scan]: one of `o`, `c` has to be read in full
+  - no index narrows the first read by: o.country_id, o.note, c.continent, c.name
+
+ignored[full-scan]: no index can narrow the read of `c`
+  - a fixed list of about 200 rows
+

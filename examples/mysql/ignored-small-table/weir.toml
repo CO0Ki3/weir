@@ -1,0 +1,4 @@
+[[ignore]]
+tables = ["countries"]
+problems = ["full-scan"]
+reason = "a fixed list of about 200 rows"

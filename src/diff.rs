@@ -4,6 +4,7 @@ use crate::access::{self, Access, Block, Path, Scan};
 use crate::analyze::{Diagnostic, Severity, analyze, full_scan};
 use crate::catalog::{Catalog, Index, Table, View};
 use crate::facts::Context;
+use crate::ignore::Ignores;
 use crate::plan::{RelId, Statement};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,8 +15,32 @@ pub struct Change {
     pub worse: Vec<Diagnostic>,
     /// Problems that only the old schema had.
     pub better: Vec<Diagnostic>,
+    /// Problems that would be in `worse` if they were not ignored.
+    pub ignored: Vec<Diagnostic>,
     /// Schema changes to the tables this statement reads.
     pub schema: Vec<String>,
+}
+
+impl Change {
+    fn new(
+        worse: Vec<Diagnostic>,
+        mut better: Vec<Diagnostic>,
+        schema: Vec<String>,
+        ignores: &Ignores,
+        (before, after): (Side, Side),
+    ) -> Change {
+        let mut worse = worse;
+        ignores.mark(after.0, &mut worse);
+        ignores.mark(before.0, &mut better);
+        better.retain(|d| d.ignored.is_none());
+        let (ignored, worse) = worse.into_iter().partition(|d| d.ignored.is_some());
+        Change {
+            worse,
+            better,
+            ignored,
+            schema,
+        }
+    }
 }
 
 /// What happened to one table, in words.
@@ -75,7 +100,7 @@ fn view_changes(name: &str, before: &Catalog, after: &Catalog) -> Option<String>
 
 /// `before` and `after` are the same query lowered against each schema. Lowering
 /// numbers relations in the order of the text, so their ids match.
-pub fn compare(before: Side, after: Side) -> Change {
+pub fn compare(before: Side, after: Side, ignores: &Ignores) -> Change {
     let views: BTreeSet<&String> = before.0.views.iter().chain(&after.0.views).collect();
     let views = views.into_iter();
     let views: Vec<String> = views
@@ -87,10 +112,10 @@ pub fn compare(before: Side, after: Side) -> Change {
         tables.collect::<Vec<_>>()
     };
     if !views.is_empty() || tables(before.0) != tables(after.0) {
-        return compare_by_table(before, after, views);
+        return compare_by_table(before, after, views, ignores);
     }
-    let old = analyze(before.0, before.1);
-    let new = analyze(after.0, after.1);
+    let old = marked(before, ignores);
+    let new = marked(after, ignores);
     let (old_blocks, new_blocks) = (blocks(before), blocks(after));
     let mut worse = new_scans(&new_blocks, &old_blocks, after);
     let mut better = new_scans(&old_blocks, &new_blocks, before);
@@ -107,21 +132,17 @@ pub fn compare(before: Side, after: Side) -> Change {
         .flat_map(|t| table_changes(t, before.1, after.1))
         .chain(views)
         .collect();
-    Change {
-        worse,
-        better,
-        schema,
-    }
+    Change::new(worse, better, schema, ignores, (before, after))
 }
 
 /// Compares a query whose relations differ, because a view it reads changed.
 /// They are told apart by their tables, as aliases and order say nothing.
-fn compare_by_table(before: Side, after: Side, views: Vec<String>) -> Change {
+fn compare_by_table(before: Side, after: Side, views: Vec<String>, ignores: &Ignores) -> Change {
     let table = |s: &Statement, rel: RelId| {
         let r = &s.relations[rel.0];
         r.table.clone().unwrap_or_else(|| r.name.clone())
     };
-    let (old, new) = (analyze(before.0, before.1), analyze(after.0, after.1));
+    let (old, new) = (marked(before, ignores), marked(after, ignores));
     let (old_blocks, new_blocks) = (blocks(before), blocks(after));
     let old_text = |d: &Diagnostic| with_tables(&d.message, before.0);
     let new_text = |d: &Diagnostic| with_tables(&d.message, after.0);
@@ -170,11 +191,8 @@ fn compare_by_table(before: Side, after: Side, views: Vec<String>) -> Change {
     let names: BTreeSet<&String> = names.filter_map(|r| r.table.as_ref()).collect();
     let tables = names.into_iter();
     let schema = tables.flat_map(|t| table_changes(t, before.1, after.1));
-    Change {
-        worse,
-        better,
-        schema: schema.chain(views).collect(),
-    }
+    let schema = schema.chain(views).collect();
+    Change::new(worse, better, schema, ignores, (before, after))
 }
 
 /// A message with the tables in place of their aliases.
@@ -223,24 +241,32 @@ pub fn find<'a>(new: &Statement, old: &'a [Statement]) -> Match<'a> {
 
 /// Problems of a rewritten query that its old version did not have. Tables and
 /// aliases may differ, so only the kind of problem is compared.
-pub fn compare_rewritten(before: Side, after: Side) -> Change {
-    let (old, new) = (problems(before), problems(after));
+pub fn compare_rewritten(before: Side, after: Side, ignores: &Ignores) -> Change {
+    let (old, new) = (problems(before, ignores), problems(after, ignores));
     let without = |a: &[Diagnostic], b: &[Diagnostic]| -> Vec<Diagnostic> {
         a.iter()
-            .filter(|d| b.iter().all(|o| o.code != d.code))
+            .filter(|d| !b.iter().any(|o| o.code == d.code && excuses(o, d)))
             .cloned()
             .collect()
     };
-    Change {
-        worse: without(&new, &old),
-        better: without(&old, &new),
-        schema: vec![],
-    }
+    let (worse, better) = (without(&new, &old), without(&old, &new));
+    Change::new(worse, better, vec![], ignores, (before, after))
 }
 
-/// What a query without an old version is reported for.
-pub fn problems((statement, catalog): Side) -> Vec<Diagnostic> {
+/// A problem that did not matter says nothing about one that does.
+fn excuses(known: &Diagnostic, problem: &Diagnostic) -> bool {
+    known.ignored.is_none() || problem.ignored.is_some()
+}
+
+fn marked((statement, catalog): Side, ignores: &Ignores) -> Vec<Diagnostic> {
     let mut found = analyze(statement, catalog);
+    ignores.mark(statement, &mut found);
+    found
+}
+
+/// What a query without an old version is reported for, ignored or not.
+pub fn problems(side: Side, ignores: &Ignores) -> Vec<Diagnostic> {
+    let mut found = marked(side, ignores);
     found.retain(|d| d.severity != Severity::Info && !ADVICE.contains(&d.code));
     found
 }
@@ -267,8 +293,10 @@ fn missing_from(
         .filter(|(_, d)| !ADVICE.contains(&d.code))
         .filter(|(i, d)| {
             let own = key(d, text_a);
-            let earlier = a[..*i].iter().filter(|o| key(o, text_a) == own).count();
-            earlier >= b.iter().filter(|o| key(o, text_b) == own).count()
+            let earlier = a[..*i].iter().filter(|o| excuses(o, d));
+            let earlier = earlier.filter(|o| key(o, text_a) == own).count();
+            let known = b.iter().filter(|o| excuses(o, d));
+            earlier >= known.filter(|o| key(o, text_b) == own).count()
         })
         .map(|(_, d)| d.clone())
         .collect()
@@ -342,6 +370,12 @@ fn lost_paths(
                 code: "index-lost",
                 message: format!("`{name}` can no longer be narrowed by {}", list(path)),
                 notes: vec![note],
+                tables: statement.relations[old.rel.0]
+                    .table
+                    .iter()
+                    .cloned()
+                    .collect(),
+                ignored: None,
             });
         }
     }

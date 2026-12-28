@@ -30,6 +30,7 @@ the SQL that reached it.
 | Window functions | Done |
 | Views | Done |
 | ROLLUP, CUBE and GROUPING SETS | Done |
+| Ignore problems of a table or a query | Done, with `weir.toml` |
 | Row counts from production | Not designed |
 
 ## Schema map
@@ -80,4 +81,4 @@ The pull request comment shows only what changed:
 ## Open questions
 
 - Whether to read row counts. Without them a full scan of a 100-row table looks
-  as bad as one of 10 million rows.
+  as bad as one of 10 million rows. `weir.toml` can say that a table stays small.

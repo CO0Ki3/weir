@@ -3,13 +3,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use weir::plan::Statement;
 use weir::rules::{MYSQL, Rules};
-use weir::{analyze, catalog::Catalog, collect, diff, lower, map, map::Map, mybatis, print};
+use weir::{
+    analyze, catalog::Catalog, collect, diff, ignore::Ignores, lower, map, map::Map, mybatis, print,
+};
 
 const USAGE: &str = "\
-usage: weir check --schema <schema.sql> [--json] <query.sql>...
+usage: weir check --schema <schema.sql> [--config <weir.toml>] [--json] <query.sql>...
        weir diff --before <schema.sql> --after <schema.sql> [--json|--mermaid] [query.sql]...
        weir diff --before <schema.sql> --after <schema.sql>
-                 --before-queries <query.sql> --after-queries <query.sql> [--strict] [--json|--mermaid]
+                 --before-queries <query.sql> --after-queries <query.sql> [--strict] [--config <weir.toml>] [--json|--mermaid]
        weir collect <log>...
        weir mybatis [--bare] <mapper.xml or folder>...
        weir map --schema <schema.sql> [--mermaid] [query.sql]...
@@ -27,6 +29,9 @@ PostgreSQL.
 mybatis prints the statements in XML mappers, for --before-queries, --after-queries
 or check. Optional parts are in place, and with --bare each statement comes without
 them too.
+
+check and diff read weir.toml in the current folder, if there is one, for problems
+to ignore. --config takes another file.
 
 diff exits with 1 if a query got worse, or with --strict if a new query has problems. Any error exits with 2.";
 
@@ -52,6 +57,7 @@ fn main() -> ExitCode {
 #[derive(Default)]
 struct Args {
     schema: Option<String>,
+    config: Option<String>,
     database: Option<&'static Rules>,
     before: Option<String>,
     after: Option<String>,
@@ -76,6 +82,7 @@ fn run() -> Result<ExitCode, String> {
         let mut value = || args.next().ok_or(format!("{arg} needs a file\n{USAGE}"));
         match (command.as_str(), arg.as_str()) {
             ("check" | "map", "--schema") => parsed.schema = Some(value()?),
+            ("check" | "diff", "--config") => parsed.config = Some(value()?),
             ("diff", "--before") => parsed.before = Some(value()?),
             ("diff", "--after") => parsed.after = Some(value()?),
             ("diff", "--before-queries") => parsed.before_queries = Some(value()?),
@@ -226,13 +233,31 @@ fn print_json(value: &impl serde::Serialize) -> Result<(), String> {
     Ok(())
 }
 
+const CONFIG: &str = "weir.toml";
+
+/// Reads what to ignore. `catalog` is only for finding misspelled tables.
+fn ignores(args: &Args, catalog: &Catalog) -> Result<Ignores, String> {
+    let path = match &args.config {
+        Some(path) => path,
+        None if Path::new(CONFIG).exists() => CONFIG,
+        None => return Ok(Ignores::default()),
+    };
+    let found = Ignores::read(&read(path)?, catalog.rules).map_err(|e| format!("{path}: {e}"))?;
+    for table in found.missing_tables(catalog) {
+        eprintln!("{path}: table `{table}` is not in the schema");
+    }
+    Ok(found)
+}
+
 fn check(args: Args) -> Result<ExitCode, String> {
     let rules = args.database.unwrap_or(&MYSQL);
-    let catalog = load(args.schema, "--schema", rules)?;
+    let catalog = load(args.schema.clone(), "--schema", rules)?;
+    let ignores = ignores(&args, &catalog)?;
     let mut report = vec![];
     for file in &args.files {
         for statement in lower(file, &catalog)? {
-            let diagnostics = analyze::analyze(&statement, &catalog);
+            let mut diagnostics = analyze::analyze(&statement, &catalog);
+            ignores.mark(&statement, &mut diagnostics);
             if args.json {
                 report.push(serde_json::json!({
                     "statement": statement,
@@ -296,6 +321,26 @@ fn print_origins(statement: &Statement) {
     }
 }
 
+/// Problems with one reason go on one line, since a table can have many.
+fn print_ignored(ignored: &[(&Statement, analyze::Diagnostic)]) {
+    let mut groups: BTreeMap<(&str, &str), Vec<&Statement>> = BTreeMap::new();
+    for (statement, d) in ignored {
+        let reason = d.ignored.as_deref().unwrap_or_default();
+        groups.entry((d.code, reason)).or_default().push(statement);
+    }
+    if !ignored.is_empty() {
+        println!("{} new problems ignored", ignored.len());
+    }
+    for ((code, reason), statements) in groups {
+        let loc = &statements[0].loc;
+        let more = match statements.len() {
+            1 => String::new(),
+            n => format!(" and {} more", n - 1),
+        };
+        println!("  {code} at {}:{}{more}: {reason}", loc.file, loc.line);
+    }
+}
+
 /// The start of a query, for a report.
 fn one_line(sql: &str) -> String {
     let text = sql.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -307,8 +352,9 @@ fn one_line(sql: &str) -> String {
 
 fn compare(args: Args) -> Result<ExitCode, String> {
     let rules = args.database.unwrap_or(&MYSQL);
-    let before = load(args.before, "--before", rules)?;
-    let after = load(args.after, "--after", rules)?;
+    let before = load(args.before.clone(), "--before", rules)?;
+    let after = load(args.after.clone(), "--after", rules)?;
+    let ignores = ignores(&args, &after)?;
     let schema = diff::schema_changes(&before, &after);
     let separate = match (&args.before_queries, &args.after_queries) {
         (Some(old), Some(new)) if args.files.is_empty() => Some((old, new)),
@@ -328,6 +374,7 @@ fn compare(args: Args) -> Result<ExitCode, String> {
     };
     let mut queries = vec![];
     let mut added = vec![];
+    let mut ignored = vec![];
     for (i, statement) in new.iter().enumerate() {
         let side = (statement, &after);
         let found = match separate {
@@ -335,16 +382,20 @@ fn compare(args: Args) -> Result<ExitCode, String> {
             Some(_) => diff::find(statement, &old),
         };
         let change = match found {
-            diff::Match::Same(o) => diff::compare((o, &before), side),
-            diff::Match::Renewed(o) => diff::compare_rewritten((o, &before), side),
+            diff::Match::Same(o) => diff::compare((o, &before), side, &ignores),
+            diff::Match::Renewed(o) => diff::compare_rewritten((o, &before), side, &ignores),
             diff::Match::Added => {
-                let problems = diff::problems(side);
+                let problems = diff::problems(side, &ignores).into_iter();
+                let (harmless, problems): (Vec<_>, Vec<_>) =
+                    problems.partition(|d| d.ignored.is_some());
+                ignored.extend(harmless.into_iter().map(|d| (statement, d)));
                 if !problems.is_empty() {
                     added.push((statement, problems));
                 }
                 continue;
             }
         };
+        ignored.extend(change.ignored.iter().map(|d| (statement, d.clone())));
         if !change.worse.is_empty() || !change.better.is_empty() {
             queries.push((statement, change));
         }
@@ -369,6 +420,10 @@ fn compare(args: Args) -> Result<ExitCode, String> {
             "added": added
                 .iter()
                 .map(|(s, problems)| serde_json::json!({ "loc": s.loc, "sql": s.sql, "origins": s.origins, "problems": problems }))
+                .collect::<Vec<_>>(),
+            "ignored": ignored
+                .iter()
+                .map(|(s, problem)| serde_json::json!({ "loc": s.loc, "sql": s.sql, "origins": s.origins, "problem": problem }))
                 .collect::<Vec<_>>(),
         }))?;
         return Ok(code);
@@ -406,6 +461,7 @@ fn compare(args: Args) -> Result<ExitCode, String> {
         println!();
     }
     println!("{} queries compared, {worse} got worse", new.len());
+    print_ignored(&ignored);
     let unknown = new.iter().filter(|s| s.has_unknown()).count();
     if unknown > 0 {
         println!("{unknown} not fully understood, so problems there can be missed");

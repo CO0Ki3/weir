@@ -123,7 +123,7 @@ fn diff_reaches_into_derived_tables() {
     let sql = "select t.n from (select count(*) n from orders where user_id = 1) t union select 1 from users";
     let old = lower_script(sql, "q.sql", &before).unwrap();
     let new = lower_script(sql, "q.sql", &after).unwrap();
-    let change = compare((&old[0], &before), (&new[0], &after));
+    let change = compare((&old[0], &before), (&new[0], &after), &Default::default());
     assert_eq!(
         change.worse.iter().map(|d| d.code).collect::<Vec<_>>(),
         ["full-scan"]

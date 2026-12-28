@@ -16,6 +16,9 @@ inputs:
   after-log:
     description: The same of the tests on the pull request
     required: true
+  config:
+    description: File with the problems to ignore. By default weir.toml, if there is one
+    default: ""
   strict:
     description: Also fail if a new query has problems
     default: "false"
@@ -37,6 +40,7 @@ runs:
         AFTER_SCHEMA: ${{ inputs.after-schema }}
         BEFORE_LOG: ${{ inputs.before-log }}
         AFTER_LOG: ${{ inputs.after-log }}
+        CONFIG: ${{ inputs.config }}
         STRICT: ${{ inputs.strict }}
         COMMENT: ${{ inputs.comment }}
         GH_TOKEN: ${{ inputs.github-token }}

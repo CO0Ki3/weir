@@ -137,6 +137,8 @@ For PostgreSQL, `scripts/example-app.sh` shows the same steps.
     after-log: branch.log
 ```
 
+`weir.toml` in the root of the repository is read, or the file in the input `config`.
+
 In place of a log, `before-log` and `after-log` also take a `.sql` file, such as the
 output of `weir mybatis`. An empty log fails the check, since nothing would look worse.
 
@@ -176,6 +178,35 @@ warning[limit-not-bounding]: LIMIT 20 does not bound the rows read
 its expected output.
 
 `--json` prints the plan and the diagnostics as JSON.
+
+## Ignoring a problem
+
+Weir does not know how large a table is, and one that is small today can grow, so it
+warns either way. If you know that a problem will not matter, say so in `weir.toml`:
+
+```toml
+[[ignore]]
+tables = ["countries"]
+problems = ["full-scan", "limit-not-bounding"]
+reason = "a fixed list of about 200 rows"
+
+[[ignore]]
+query = "shop.OrderMapper.export"
+problems = ["full-scan"]
+reason = "runs once a night on a replica"
+```
+
+`problems` takes the codes below, and the reason is required. `query` is the name of a
+query, from its `-- name:` comment or from `weir mybatis`, where it covers all branches
+of a statement. `sql` takes the text of a query without a name, in which values and
+formatting do not matter. An entry with several of these needs all of them to fit.
+
+A problem that involves several tables is only ignored if all of them are listed. A
+sort over `orders` joined with `countries` is still reported, since `orders` is large.
+
+Ignored problems do not fail the check, and stay in the report with their reason.
+`check` and `diff` read `weir.toml` in the current folder, or the file given with
+`--config`.
 
 ## Diagnostics
 

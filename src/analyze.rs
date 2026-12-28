@@ -27,7 +27,34 @@ pub struct Diagnostic {
     pub code: &'static str,
     pub message: String,
     pub notes: Vec<String>,
+    /// The tables it is about.
+    pub tables: BTreeSet<String>,
+    /// Why it does not matter, if someone said so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignored: Option<String>,
 }
+
+/// Every kind of problem.
+pub const CODES: &[&str] = &[
+    "arbitrary-value",
+    "converted-column",
+    "correlated-subquery",
+    "full-scan",
+    "generated-column",
+    "index-lost",
+    "limit-not-bounding",
+    "missing-index",
+    "missing-value",
+    "not-modelled",
+    "not-understood",
+    "or-across-columns",
+    "outer-join-nullified",
+    "read-only-view",
+    "redundant-aggregate",
+    "type-mismatch",
+    "unindexable-pattern",
+    "wrapped-column",
+];
 
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -36,6 +63,10 @@ impl fmt::Display for Diagnostic {
             Severity::Info => "info",
             Severity::Unknown => "unknown",
         };
+        if let Some(reason) = &self.ignored {
+            writeln!(f, "ignored[{}]: {}", self.code, self.message)?;
+            return writeln!(f, "  - {reason}");
+        }
         writeln!(f, "{severity}[{}]: {}", self.code, self.message)?;
         for note in &self.notes {
             writeln!(f, "  - {note}")?;
@@ -46,6 +77,7 @@ impl fmt::Display for Diagnostic {
 
 pub fn full_scan(scan: &access::Scan, statement: &Statement, rules: &Rules) -> Diagnostic {
     let relations = &statement.relations;
+    let tables = statement.tables();
     let names: Vec<_> = scan
         .rels
         .iter()
@@ -72,6 +104,13 @@ pub fn full_scan(scan: &access::Scan, statement: &Statement, rules: &Rules) -> D
         code: "full-scan",
         message,
         notes,
+        tables: scan
+            .rels
+            .iter()
+            .flat_map(|r| &tables[r.0])
+            .cloned()
+            .collect(),
+        ignored: None,
     }
 }
 
@@ -84,6 +123,7 @@ pub fn analyze(statement: &Statement, catalog: &Catalog) -> Vec<Diagnostic> {
         cx,
         statement,
         found: vec![],
+        tables: statement.tables(),
         visited: vec![],
         scanned: BTreeSet::new(),
     };
@@ -93,7 +133,13 @@ pub fn analyze(statement: &Statement, catalog: &Catalog) -> Vec<Diagnostic> {
     }
     for text in &statement.ignored {
         let message = format!("`{text}` was read but has no effect on this analysis");
-        out.add(Severity::Info, "not-modelled", message, vec![]);
+        out.add(
+            Severity::Info,
+            "not-modelled",
+            BTreeSet::new(),
+            message,
+            vec![],
+        );
     }
     out.found
 }
@@ -102,6 +148,8 @@ struct Reporter<'a> {
     cx: Context<'a>,
     statement: &'a Statement,
     found: Vec<Diagnostic>,
+    /// Those behind each relation.
+    tables: Vec<BTreeSet<String>>,
     visited: Vec<BTreeSet<RelId>>,
     /// Tables of the current query that no condition narrows by an index.
     scanned: BTreeSet<RelId>,
@@ -129,21 +177,37 @@ enum Order {
 }
 
 impl Reporter<'_> {
-    fn add(&mut self, severity: Severity, code: &'static str, message: String, notes: Vec<String>) {
+    /// `about` are the tables that would have to be small for this not to matter.
+    fn add(
+        &mut self,
+        severity: Severity,
+        code: &'static str,
+        about: BTreeSet<String>,
+        message: String,
+        notes: Vec<String>,
+    ) {
         // Two subqueries can each have an unbounded LIMIT, and `diff` counts them.
-        let repeated = code != "limit-not-bounding"
-            && self
-                .found
-                .iter()
-                .any(|d| d.code == code && d.message == message);
-        if !repeated {
+        let same = |d: &Diagnostic| d.code == code && d.message == message && d.tables == about;
+        if code == "limit-not-bounding" || !self.found.iter().any(same) {
             self.found.push(Diagnostic {
                 severity,
                 code,
                 message,
                 notes,
+                tables: about,
+                ignored: None,
             });
         }
+    }
+
+    fn behind(&self, rels: impl IntoIterator<Item = RelId>) -> BTreeSet<String> {
+        let tables = rels.into_iter().flat_map(|r| &self.tables[r.0]);
+        tables.cloned().collect()
+    }
+
+    /// The tables whose columns an expression reads.
+    fn read_by(&self, expr: &Expr) -> BTreeSet<String> {
+        self.behind(expr.columns().into_iter().map(|c| c.rel))
     }
 
     fn database(&self) -> &'static str {
@@ -211,9 +275,16 @@ impl Reporter<'_> {
         if let Some(view) = &write.refused {
             let message = format!("{kind} cannot write through view `{view}`");
             let notes = vec![format!("{} rejects this statement", self.database())];
-            self.add(Severity::Warning, "read-only-view", message, notes);
+            self.add(
+                Severity::Warning,
+                "read-only-view",
+                BTreeSet::from([view.clone()]),
+                message,
+                notes,
+            );
             return;
         }
+        let written: BTreeSet<String> = write.tables.iter().cloned().collect();
         let every: Vec<&str> = match (write.kind, write.tables.as_slice()) {
             (WriteKind::Insert | WriteKind::Replace, [table]) if write.columns.is_empty() => {
                 let table = self.cx.catalog.table(table);
@@ -242,7 +313,13 @@ impl Reporter<'_> {
             if generated && !write.overriding && !write.defaulted.contains(&i) {
                 let message = format!("{kind} sets the generated column `{name}`");
                 let notes = vec![format!("{} rejects any value but DEFAULT", self.database())];
-                self.add(Severity::Warning, "generated-column", message, notes);
+                self.add(
+                    Severity::Warning,
+                    "generated-column",
+                    written.clone(),
+                    message,
+                    notes,
+                );
             }
         }
         if !matches!(write.kind, WriteKind::Insert | WriteKind::Replace) {
@@ -260,7 +337,13 @@ impl Reporter<'_> {
             } else {
                 format!("table `{name}` is not in the schema")
             };
-            self.add(Severity::Unknown, "not-understood", message, vec![]);
+            self.add(
+                Severity::Unknown,
+                "not-understood",
+                written,
+                message,
+                vec![],
+            );
             return;
         };
         let expected = match write.columns.len() {
@@ -273,11 +356,23 @@ impl Reporter<'_> {
         if let Some(width) = write.width.filter(|w| !fits(*w) && *w > 0) {
             let message = format!("{kind} gives {width} values for {expected} columns");
             let notes = vec![format!("{} rejects this statement", self.database())];
-            self.add(Severity::Warning, "missing-value", message, notes);
+            self.add(
+                Severity::Warning,
+                "missing-value",
+                written.clone(),
+                message,
+                notes,
+            );
         }
         if let Some(problem) = self.conflict(write, table) {
             let notes = vec![format!("{} rejects this statement", self.database())];
-            self.add(Severity::Warning, "missing-index", problem, notes);
+            self.add(
+                Severity::Warning,
+                "missing-index",
+                written.clone(),
+                problem,
+                notes,
+            );
         }
         let short = short && write.width.is_some_and(|w| w < expected);
         let complete = write.columns.is_empty() && write.width != Some(0) && !short;
@@ -288,7 +383,13 @@ impl Reporter<'_> {
             if !given.contains(&Some(c.name.as_str())) && !write.supplied.contains(&c.name) {
                 let message = format!("{kind} gives no value for `{name}.{}`", c.name);
                 let notes = vec![self.cx.catalog.rules.required_column.into()];
-                self.add(Severity::Warning, "missing-value", message, notes);
+                self.add(
+                    Severity::Warning,
+                    "missing-value",
+                    written.clone(),
+                    message,
+                    notes,
+                );
             }
         }
     }
@@ -317,21 +418,39 @@ impl Reporter<'_> {
                 format!("`{}` is never true for a row without a match", n.predicate),
                 "if unmatched rows should be kept, move that condition into ON".into(),
             ];
-            self.add(Severity::Warning, "outer-join-nullified", message, notes);
+            self.add(
+                Severity::Warning,
+                "outer-join-nullified",
+                self.behind([n.rel]),
+                message,
+                notes,
+            );
         }
         op.walk(&mut |op| {
             for query in op.derived() {
                 self.query(query);
             }
             if let Op::Unknown { reason, .. } = op {
-                self.add(Severity::Unknown, "not-understood", reason.clone(), vec![]);
+                self.add(
+                    Severity::Unknown,
+                    "not-understood",
+                    BTreeSet::new(),
+                    reason.clone(),
+                    vec![],
+                );
             }
             if let Op::Scan { rel } = op
                 && self.cx.table(*rel).is_none()
             {
                 let table = self.cx.relations[rel.0].table.as_deref().unwrap_or("?");
                 let message = format!("table `{table}` is not in the schema");
-                self.add(Severity::Unknown, "not-understood", message, vec![]);
+                self.add(
+                    Severity::Unknown,
+                    "not-understood",
+                    self.behind([*rel]),
+                    message,
+                    vec![],
+                );
             }
             if let Op::Scan { rel } = op
                 && let Some(table) = self.cx.table(*rel)
@@ -341,7 +460,13 @@ impl Reporter<'_> {
                     if !table.indexes.iter().any(known) {
                         let message = format!("index hint names `{hint}`, which does not exist");
                         let notes = vec![format!("{} rejects this query", self.database())];
-                        self.add(Severity::Warning, "missing-index", message, notes);
+                        self.add(
+                            Severity::Warning,
+                            "missing-index",
+                            self.behind([*rel]),
+                            message,
+                            notes,
+                        );
                     }
                 }
             }
@@ -379,7 +504,8 @@ impl Reporter<'_> {
             let (l, r) = (self.show(left), self.show(right));
             let message = format!("`{l}` and `{r}` have types that do not compare");
             let notes = vec![format!("{} rejects this query", self.database())];
-            self.add(Severity::Warning, "type-mismatch", message, notes);
+            let about = &self.read_by(left) | &self.read_by(right);
+            self.add(Severity::Warning, "type-mismatch", about, message, notes);
         }
     }
 
@@ -413,7 +539,13 @@ impl Reporter<'_> {
             format!("an index on it cannot look up `{}`", self.show(other)),
             "compare it with a value of its own type".into(),
         ];
-        self.add(Severity::Warning, "converted-column", message, notes);
+        self.add(
+            Severity::Warning,
+            "converted-column",
+            self.read_by(column),
+            message,
+            notes,
+        );
     }
 
     fn expr(&mut self, expr: &Expr, filters: bool) {
@@ -446,7 +578,13 @@ impl Reporter<'_> {
         match expr {
             Expr::Unknown { reason, sql } => {
                 let message = format!("{reason}: `{sql}`");
-                self.add(Severity::Unknown, "not-understood", message, vec![]);
+                self.add(
+                    Severity::Unknown,
+                    "not-understood",
+                    BTreeSet::new(),
+                    message,
+                    vec![],
+                );
             }
             Expr::Call { name, args } if name == MATCH => self.full_text(args, false),
             Expr::Call { name, args } if name == MATCH_BOOLEAN => self.full_text(args, true),
@@ -484,7 +622,13 @@ impl Reporter<'_> {
                         } else {
                             self.urgency(expr)
                         };
-                        self.add(urgency, "wrapped-column", message, notes);
+                        self.add(
+                            urgency,
+                            "wrapped-column",
+                            self.read_by(side),
+                            message,
+                            notes,
+                        );
                     }
                 }
             }
@@ -512,7 +656,8 @@ impl Reporter<'_> {
             let names: Vec<&str> = wanted.iter().map(|n| n.as_str()).collect();
             let message = format!("no FULLTEXT index is on exactly ({})", names.join(", "));
             let notes = vec![format!("{} rejects this query", self.database())];
-            self.add(Severity::Warning, "missing-index", message, notes);
+            let about = self.behind(columns.iter().map(|c| c.rel));
+            self.add(Severity::Warning, "missing-index", about, message, notes);
         }
     }
 
@@ -551,7 +696,13 @@ impl Reporter<'_> {
             ));
         }
         let message = format!("`{}` cannot use a plain index", self.show(expr));
-        self.add(self.urgency(expr), "unindexable-pattern", message, notes);
+        self.add(
+            self.urgency(expr),
+            "unindexable-pattern",
+            self.read_by(arg),
+            message,
+            notes,
+        );
     }
 
     fn or(&mut self, expr: &Expr, args: &[Expr]) {
@@ -595,7 +746,13 @@ impl Reporter<'_> {
             })
             .collect();
         let message = format!("OR over different columns: {}", columns.join(" | "));
-        self.add(severity, "or-across-columns", message, vec![note.into()]);
+        self.add(
+            severity,
+            "or-across-columns",
+            self.behind(rels),
+            message,
+            vec![note.into()],
+        );
     }
 
     fn correlated(&mut self, query: &Op) {
@@ -632,7 +789,13 @@ impl Reporter<'_> {
                 "no index starts with the correlated column".into(),
             ),
         };
-        self.add(severity, "correlated-subquery", message, vec![note]);
+        self.add(
+            severity,
+            "correlated-subquery",
+            self.behind(source.relations()),
+            message,
+            vec![note],
+        );
     }
 
     fn aggregate(&mut self, op: &Op) {
@@ -678,7 +841,13 @@ impl Reporter<'_> {
             if !distinct {
                 notes.push("without it, max(x), min(x) and sum(x) are just x".into());
             }
-            self.add(Severity::Warning, "redundant-aggregate", message, notes);
+            self.add(
+                Severity::Warning,
+                "redundant-aggregate",
+                self.behind(input.relations()),
+                message,
+                notes,
+            );
         }
         // PostgreSQL wants every column grouped even then.
         if distinct || (redundant && !strict) {
@@ -763,7 +932,13 @@ impl Reporter<'_> {
                 format!("`{name}` is not determined by {clause}, so its value is arbitrary")
             };
             let notes = vec![self.cx.catalog.rules.ungrouped.into()];
-            self.add(Severity::Warning, "arbitrary-value", message, notes);
+            self.add(
+                Severity::Warning,
+                "arbitrary-value",
+                self.behind([c.rel]),
+                message,
+                notes,
+            );
         }
     }
 
@@ -775,7 +950,7 @@ impl Reporter<'_> {
         for scan in scans {
             if scan.avoidable {
                 let d = full_scan(&scan, self.statement, self.cx.catalog.rules);
-                self.add(d.severity, d.code, d.message, d.notes);
+                self.add(d.severity, d.code, d.tables, d.message, d.notes);
             }
         }
         found
@@ -828,6 +1003,7 @@ impl Reporter<'_> {
                 self.add(
                     Severity::Unknown,
                     "limit-not-bounding",
+                    self.behind(op.relations()),
                     message,
                     vec![reason],
                 );
@@ -865,7 +1041,13 @@ impl Reporter<'_> {
             }
         }
         let message = format!("{limit} does not bound the rows read");
-        self.add(Severity::Warning, "limit-not-bounding", message, notes);
+        self.add(
+            Severity::Warning,
+            "limit-not-bounding",
+            self.behind(op.relations()),
+            message,
+            notes,
+        );
     }
 
     /// How the rows of a query without its LIMIT come in.
@@ -1298,6 +1480,7 @@ impl Reporter<'_> {
             self.add(
                 Severity::Warning,
                 "limit-not-bounding",
+                self.behind(inner.relations()),
                 message,
                 vec![reason],
             );

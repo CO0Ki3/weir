@@ -22,11 +22,12 @@ done
 args=(--database "$DATABASE" --before "$BEFORE_SCHEMA" --after "$AFTER_SCHEMA"
   --before-queries "$work/before-queries.sql" --after-queries "$work/after-queries.sql")
 if [ "$STRICT" = true ]; then args+=(--strict); fi
+if [ -n "${CONFIG:-}" ]; then args+=(--config "$CONFIG"); fi
 
 code=0
 "$WEIR" diff "${args[@]}" > "$work/text" || code=$?
 if [ "$code" -gt 1 ]; then exit "$code"; fi
-"$WEIR" diff "${args[@]}" --mermaid > "$work/diagram" || true
+"$WEIR" diff "${args[@]}" --mermaid > "$work/diagram" 2> /dev/null || true
 
 marker="<!-- weir -->"
 {

@@ -157,5 +157,7 @@ jobs:
           "$weir" diff --database ${{ matrix.database }} --before base.sql --after branch.sql mappers.sql > mappers.txt || test $? = 1
           grep -q "1 got worse" mappers.txt
           grep -q "from examples/apps/mybatis/src/main/resources/mappers/ShopMapper.xml:" mappers.txt
+          printf '[[ignore]]\ntables = ["orders"]\nproblems = ["limit-not-bounding"]\nreason = "test"\n' > ignore.toml
+          "$weir" diff --database ${{ matrix.database }} --before base.sql --after branch.sql --config ignore.toml mappers.sql | grep -q "1 new problems ignored"
           "$weir" mybatis tests/mybatis > fixtures.sql
           java -cp "$(find ~/.m2 -name 'mybatis-3*.jar')" tests/mybatis/Check.java fixtures.sql tests/mybatis/*.xml
