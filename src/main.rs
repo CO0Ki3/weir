@@ -1,11 +1,16 @@
 use std::process::ExitCode;
-use weir::{analyze, catalog::Catalog, mysql, print};
+use weir::plan::Statement;
+use weir::{analyze, catalog::Catalog, diff, mysql, print};
 
-const USAGE: &str = "usage: weir --schema <schema.sql> [--json] <query.sql>...";
+const USAGE: &str = "\
+usage: weir check --schema <schema.sql> [--json] <query.sql>...
+       weir diff --before <schema.sql> --after <schema.sql> [--json] <query.sql>...
+
+diff exits with 1 if a query got worse. Any error exits with 2.";
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(message) => {
             eprintln!("error: {message}");
             ExitCode::from(2)
@@ -13,37 +18,78 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), String> {
-    let mut schema = None;
-    let mut json = false;
-    let mut files = vec![];
+#[derive(Default)]
+struct Args {
+    schema: Option<String>,
+    before: Option<String>,
+    after: Option<String>,
+    json: bool,
+    files: Vec<String>,
+}
+
+fn run() -> Result<ExitCode, String> {
     let mut args = std::env::args().skip(1);
+    let command = args.next().ok_or(USAGE)?;
+    let mut parsed = Args::default();
+    if matches!(command.as_str(), "-h" | "--help") {
+        println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--schema" => schema = Some(args.next().ok_or(USAGE)?),
-            "--json" => json = true,
-            "-h" | "--help" => {
+        let mut value = || args.next().ok_or(format!("{arg} needs a file\n{USAGE}"));
+        match (command.as_str(), arg.as_str()) {
+            ("check", "--schema") => parsed.schema = Some(value()?),
+            ("diff", "--before") => parsed.before = Some(value()?),
+            ("diff", "--after") => parsed.after = Some(value()?),
+            (_, "--json") => parsed.json = true,
+            (_, "-h" | "--help") => {
                 println!("{USAGE}");
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
-            flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}\n{USAGE}")),
-            _ => files.push(arg),
+            (_, flag) if flag.starts_with('-') => {
+                return Err(format!("unknown flag {flag}\n{USAGE}"));
+            }
+            _ => parsed.files.push(arg),
         }
     }
-    let schema = schema.ok_or(USAGE)?;
-    if files.is_empty() {
-        return Err(USAGE.into());
+    if parsed.files.is_empty() {
+        return Err(format!("no query files\n{USAGE}"));
     }
+    match command.as_str() {
+        "check" => check(parsed),
+        "diff" => compare(parsed),
+        other => Err(format!("unknown command {other}\n{USAGE}")),
+    }
+}
 
-    let read = |path: &str| std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"));
-    let catalog = Catalog::parse(&read(&schema)?).map_err(|e| format!("{schema}: {e}"))?;
+fn read(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+}
+
+fn load(path: Option<String>, flag: &str) -> Result<Catalog, String> {
+    let path = path.ok_or(format!("{flag} is required\n{USAGE}"))?;
+    Catalog::parse(&read(&path)?).map_err(|e| format!("{path}: {e}"))
+}
+
+fn lower(file: &str, catalog: &Catalog) -> Result<Vec<Statement>, String> {
+    mysql::lower_script(&read(file)?, file, catalog).map_err(|e| format!("{file}: {e}"))
+}
+
+fn print_json(value: &impl serde::Serialize) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn check(args: Args) -> Result<ExitCode, String> {
+    let catalog = load(args.schema, "--schema")?;
     let mut report = vec![];
-    for file in &files {
-        let statements = mysql::lower_script(&read(file)?, file, &catalog)
-            .map_err(|e| format!("{file}: {e}"))?;
-        for statement in statements {
+    for file in &args.files {
+        for statement in lower(file, &catalog)? {
             let diagnostics = analyze::analyze(&statement, &catalog);
-            if json {
+            if args.json {
                 report.push(serde_json::json!({
                     "statement": statement,
                     "diagnostics": diagnostics,
@@ -51,16 +97,60 @@ fn run() -> Result<(), String> {
                 continue;
             }
             println!("{}", print::statement(&statement));
-            for d in &diagnostics {
-                println!("{d}");
-            }
+            diagnostics.iter().for_each(|d| println!("{d}"));
         }
     }
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
+    if args.json {
+        print_json(&report)?;
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+fn compare(args: Args) -> Result<ExitCode, String> {
+    let before = load(args.before, "--before")?;
+    let after = load(args.after, "--after")?;
+    let (mut total, mut worse, mut unknown) = (0, 0, 0);
+    let mut report = vec![];
+    for file in &args.files {
+        for (old, new) in lower(file, &before)?.iter().zip(&lower(file, &after)?) {
+            total += 1;
+            unknown += usize::from(new.root.has_unknown());
+            let change = diff::compare((old, &before), (new, &after));
+            worse += usize::from(!change.worse.is_empty());
+            if change.worse.is_empty() && change.better.is_empty() {
+                continue;
+            }
+            if args.json {
+                report.push(serde_json::json!({ "loc": new.loc, "change": change }));
+                continue;
+            }
+            let verdict = if change.worse.is_empty() {
+                "got better"
+            } else {
+                "got worse"
+            };
+            println!("{}:{} {verdict}", new.loc.file, new.loc.line);
+            change.schema.iter().for_each(|s| println!("  {s}"));
+            for d in &change.worse {
+                print!("+ {d}");
+            }
+            for d in &change.better {
+                println!("- fixed[{}]: {}", d.code, d.message);
+            }
+            println!();
+        }
+    }
+    if args.json {
+        print_json(&report)?;
+    } else {
+        println!("{total} queries compared, {worse} got worse");
+        if unknown > 0 {
+            println!("{unknown} not fully understood, so problems there can be missed");
+        }
+    }
+    Ok(if worse > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
