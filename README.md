@@ -82,7 +82,7 @@ renders in comments.
 ## Checking migrations
 
 ```
-weir migration --schema main.sql db/migration
+weir migration --schema main.sql $(git diff --name-only main -- db/migration)
 ```
 
 ```
@@ -97,7 +97,8 @@ warning[blocks-writes]: `products` cannot be written to while it is copied
 A migration that takes no time on the empty tables of a test can stop an application
 for minutes on full ones. This tells which statements read, copy or check every row
 while others wait, and how to avoid that. `--schema` is the schema before the
-migrations, which are files or a folder of them. Files that take a migration back, such
+migrations, which are files or a folder of them. Give it only the new ones, since it
+cannot tell which others have run. Files that take a migration back, such
 as `U12__x.sql` and `x.down.sql`, are left out, and tables that the migrations create
 themselves are not reported.
 

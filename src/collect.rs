@@ -204,7 +204,10 @@ fn may_change(sql: &str) -> bool {
     }
     let word = rest.split(|c: char| !c.is_ascii_alphabetic()).next();
     let word = word.unwrap_or_default();
-    rest.starts_with("--") || CHANGES.iter().any(|c| c[0].eq_ignore_ascii_case(word))
+    // A tool can send a whole file at once.
+    rest.contains(';')
+        || rest.starts_with("--")
+        || CHANGES.iter().any(|c| c[0].eq_ignore_ascii_case(word))
 }
 
 impl Collector {
@@ -239,7 +242,15 @@ impl Collector {
         };
         for chunk in split_statements(sql, self.rules).unwrap_or_default() {
             let wanted = CHANGES.iter().any(|c| chunk.starts_with(c));
-            if wanted && !is_internal(&chunk.names(), self.rules) {
+            // Other words, such as the name of a column, say nothing.
+            let word = match chunk.has_word("TABLE") {
+                true => "TABLE",
+                false => "ON",
+            };
+            let path = chunk.path_after(word).or_else(|| chunk.path_after("INDEX"));
+            let names = path.map(|(schema, name)| schema.into_iter().chain([name]).collect());
+            let names: Vec<String> = names.unwrap_or_default();
+            if wanted && !is_internal(&names, self.rules) {
                 changes.push(chunk.untagged());
             }
         }

@@ -1,7 +1,7 @@
 //! Schema information, read from `CREATE TABLE` statements such as those
 //! printed by `SHOW CREATE TABLE`.
 
-use crate::chunk::split_statements;
+use crate::chunk::{split_statements, without_routines};
 use crate::lower::{last_name, lower_expression, schema_of};
 use crate::plan::Expr;
 use crate::print;
@@ -381,7 +381,8 @@ impl Catalog {
     /// Reads `CREATE TABLE` statements, or a whole `mysqldump --no-data`.
     fn parse_mysql(sql: &str, rules: &'static Rules) -> Result<Catalog, String> {
         let mut catalog = Catalog::new(rules);
-        for mut chunk in split_statements(sql, rules)? {
+        let (sql, filled) = without_routines(sql);
+        for mut chunk in split_statements(&sql, rules)? {
             let at = chunk.line;
             // mysqldump writes a placeholder for each view first. The last one counts.
             if chunk.is_create_view() {
@@ -438,6 +439,11 @@ impl Catalog {
                     return Err(format!("line {at}: statement is not supported: {text}"));
                 }
                 Err(e) => return Err(format!("line {at}: {e}")),
+            }
+        }
+        for name in filled {
+            if let Some(table) = catalog.tables.get_mut(&name) {
+                table.filled_by_trigger = true;
             }
         }
         Ok(catalog)

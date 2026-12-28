@@ -4,7 +4,7 @@ use weir::breaks::breaks;
 use weir::catalog::Catalog;
 use weir::ignore::Ignores;
 use weir::lower::lower_script;
-use weir::rules::{MYSQL, POSTGRESQL, Rules};
+use weir::rules::{MARIADB, MYSQL, POSTGRESQL, Rules};
 
 fn with(ignores: &str, rules: &'static Rules, old: &str, new: &str, query: &str) -> Vec<String> {
     let ignores = Ignores::read(ignores, rules).unwrap();
@@ -104,6 +104,67 @@ fn can_be_ignored_for_a_table() {
     let ignore = "[[ignore]]\ntables = ['users']\nproblems = ['breaks-running-version']\nreason = 'stopped for the release'";
     let query = "select old from users";
     assert!(with(ignore, &MYSQL, USERS, WITHOUT_OLD, query).is_empty());
+}
+
+#[test]
+fn views_can_stand_in_for_a_table() {
+    let old = "create table users (id int primary key, email text, bio text);";
+    let parts = "create table people (id int primary key, email text);
+        create table profiles (id int primary key, bio text);";
+    let body = "select p.id, p.email, q.bio from people p join profiles q on q.id = p.id";
+    let trigger = "create trigger t instead of insert on users for each row execute function f();";
+    let new = format!("{parts} create view users as {body}; {trigger}");
+    let look = |new: &str, query: &str| with("", &POSTGRESQL, old, new, query);
+    let insert = "insert into users (id, email, bio) values (1, 'a', 'b')";
+    assert!(look(&new, insert).is_empty());
+    assert!(look(&new, "select bio from users where id = 1").is_empty());
+    let without = new.replace(", q.bio", "");
+    let found = look(&without, "select bio from users where id = 1");
+    assert_eq!(found, ["column `bio` is gone"]);
+}
+
+#[test]
+fn a_view_that_is_not_understood_says_nothing() {
+    let table = "create table t (id int primary key, name text);";
+    let view = |body: &str| format!("{table} create view v as {body};");
+    let old = view("select id, name from t");
+    let query = "select id, name from v";
+    for body in [
+        "select x.id, x.name from xmltable('/a' passing '<a/>' columns id int, name text) x",
+        "select * from rows from (generate_series(1, 2), generate_series(1, 2)) as x(id, name)",
+    ] {
+        let found = with("", &POSTGRESQL, &old, &view(body), query);
+        assert!(found.is_empty(), "{body}: {found:?}");
+    }
+}
+
+#[test]
+fn servers_accept_these() {
+    let old = "create table t (id int primary key, a int);";
+    let new = "create table t (id int primary key, a int generated always as (id + 1) stored);";
+    let query = "insert ignore into t (id, a) values (1, 2)";
+    assert!(with("", &MARIADB, old, new, query).is_empty());
+    assert_eq!(with("", &MYSQL, old, new, query).len(), 1);
+
+    let index = |part: &str| {
+        format!("create table t (id int primary key, a text); create unique index u on t ({part});")
+    };
+    let query = "insert into t values (1, 'a') on conflict (a) do nothing";
+    let found = with(
+        "",
+        &POSTGRESQL,
+        &index("a"),
+        &index("a collate \"C\""),
+        query,
+    );
+    assert!(found.is_empty(), "{found:?}");
+    // The trigger of a dump fills it.
+    let new = "create table t (id int primary key, a int, b int not null);
+DELIMITER ;;
+/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER `f` BEFORE INSERT ON `t` FOR EACH ROW BEGIN SET NEW.b = 1; END */;;
+DELIMITER ;
+";
+    assert!(with("", &MYSQL, old, new, "insert into t (id) values (1)").is_empty());
 }
 
 /// Runs `weir diff` on files of these contents and returns its output and exit code.

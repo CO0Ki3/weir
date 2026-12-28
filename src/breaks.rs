@@ -6,6 +6,7 @@ use crate::analyze::{Diagnostic, Severity, analyze};
 use crate::catalog::Catalog;
 use crate::diff::Side;
 use crate::ignore::Ignores;
+use crate::lower::view_columns;
 use crate::plan::{Expr, Statement};
 use std::collections::BTreeSet;
 
@@ -37,7 +38,11 @@ pub fn breaks(before: Side, after: Side, ignores: &Ignores) -> Vec<Diagnostic> {
     if !unclear.is_empty() {
         found = gone(before.0, before.1, after.1);
         if found.is_empty() {
-            found.extend(unclear.iter().filter_map(|d| unresolved(d, before.0)));
+            found.extend(
+                unclear
+                    .iter()
+                    .filter_map(|d| unresolved(d, before.0, after.1)),
+            );
         }
     }
     found.extend(rejected.into_iter().map(|d| {
@@ -122,11 +127,33 @@ fn gone(statement: &Statement, before: &Catalog, after: &Catalog) -> Vec<Diagnos
 
 /// A name that means nothing any more, such as a column of a view, or that has
 /// become ambiguous because another table got a column of that name.
-fn unresolved(found: &Diagnostic, statement: &Statement) -> Option<Diagnostic> {
+fn unresolved(found: &Diagnostic, statement: &Statement, after: &Catalog) -> Option<Diagnostic> {
     let (reason, name) = found.message.split_once(": ")?;
+    let read = statement.relations.iter().filter_map(|r| r.table.as_ref());
+    let written = statement.write.iter().flat_map(|w| &w.tables);
+    let used: BTreeSet<&String> = read.chain(written).chain(&statement.views).collect();
+    let views: Vec<&String> = used
+        .into_iter()
+        .filter(|t| after.views.contains_key(*t))
+        .collect();
     let message = match reason {
         "ambiguous column" => format!("column {name} is ambiguous, since another table has it now"),
-        "cannot resolve column" | "column is not in the schema" => format!("column {name} is gone"),
+        "cannot resolve column" | "column is not in the schema" => {
+            // A table can have become a view that offers the same columns. If one is
+            // not understood, nothing is known about what it offers.
+            let plain = name.trim_matches('`').rsplit('.').next()?.to_lowercase();
+            let columns: Option<Vec<Vec<String>>> =
+                views.iter().map(|v| view_columns(v, after)).collect();
+            let columns = columns.filter(|c| !c.is_empty())?;
+            if columns
+                .iter()
+                .flatten()
+                .any(|c| *c == plain || c.is_empty())
+            {
+                return None;
+            }
+            format!("column {name} is gone")
+        }
         _ => return None,
     };
     let tables = statement.tables().into_iter().flatten().collect();

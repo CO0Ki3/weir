@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use weir::chunk::terminated;
 use weir::plan::Statement;
 use weir::rules::{MYSQL, Rules};
 use weir::suggest::Suggester;
@@ -238,7 +239,12 @@ fn extract(args: Args) -> Result<ExitCode, String> {
 }
 
 fn read(path: &str) -> Result<String, String> {
-    std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    // Editors on Windows can put a mark in front.
+    Ok(text
+        .strip_prefix('\u{feff}')
+        .map(String::from)
+        .unwrap_or(text))
 }
 
 fn load(path: Option<String>, flag: &str, rules: &'static Rules) -> Result<Catalog, String> {
@@ -324,6 +330,13 @@ fn in_order(name: &str) -> Vec<(u64, String)> {
     parts
 }
 
+/// The version in a name of Flyway, such as `V1_2__add_users.sql`.
+fn version(name: &str) -> Option<Vec<u64>> {
+    let (version, _) = name.strip_prefix(['V', 'v'])?.split_once("__")?;
+    let parts = version.split(['.', '_']).map(|p| p.parse().ok());
+    parts.collect()
+}
+
 /// The migrations in a folder, without those that take one back.
 fn migration_files(path: &Path, found: &mut Vec<PathBuf>) -> Result<(), String> {
     if !path.is_dir() {
@@ -332,11 +345,17 @@ fn migration_files(path: &Path, found: &mut Vec<PathBuf>) -> Result<(), String> 
     }
     let entries = std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut inside: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
-    inside.sort_by_key(|p| in_order(&p.file_name().unwrap_or_default().to_string_lossy()));
+    inside.sort_by_key(|p| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        // Repeatable ones have no version and come last.
+        let version = version(&name);
+        (version.is_none(), version, in_order(&name))
+    });
     for path in inside {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let name = name.to_lowercase();
-        let undo = name.ends_with("down.sql")
+        let down = name.strip_suffix("down.sql");
+        let undo = down.is_some_and(|n| n.is_empty() || n.ends_with(['.', '_', '-']))
             || name.starts_with('u')
                 && name.contains("__")
                 && name[1..].starts_with(|c: char| c.is_ascii_digit());
@@ -442,13 +461,13 @@ fn collect(args: Args) -> Result<ExitCode, String> {
     }
     if args.migrations {
         let changes = collector.changes();
-        changes.iter().for_each(|c| println!("{c};\n"));
+        changes.iter().for_each(|c| println!("{}\n", terminated(c)));
         eprintln!("{} changes to the schema", changes.len());
         return Ok(ExitCode::SUCCESS);
     }
     let found = collector.finish();
     for query in &found.queries {
-        println!("{query};\n");
+        println!("{}\n", terminated(query));
     }
     eprintln!("{} distinct queries", found.queries.len());
     if found.unreadable > 0 {

@@ -34,11 +34,11 @@ case "$DATABASE $BEFORE_LOG $AFTER_LOG" in
   mysql* | mariadb* | postgresql*)
     "$WEIR" collect --database "$DATABASE" --migrations "$BEFORE_LOG" > "$work/before-migrations.sql"
     "$WEIR" collect --database "$DATABASE" --migrations "$AFTER_LOG" > "$work/migrations.sql"
-    args=(--database "$DATABASE" --schema "$BEFORE_SCHEMA" --known "$work/before-migrations.sql")
-    if [ "$STRICT" = true ]; then args+=(--strict); fi
-    if [ -n "${CONFIG:-}" ]; then args+=(--config "$CONFIG"); fi
+    new=(--database "$DATABASE" --schema "$BEFORE_SCHEMA" --known "$work/before-migrations.sql")
+    if [ "$STRICT" = true ]; then new+=(--strict); fi
+    if [ -n "${CONFIG:-}" ]; then new+=(--config "$CONFIG"); fi
     blocked=0
-    "$WEIR" migration "${args[@]}" "$work/migrations.sql" > "$work/locks" || blocked=$?
+    "$WEIR" migration "${new[@]}" "$work/migrations.sql" > "$work/locks" || blocked=$?
     if [ "$blocked" -gt 1 ]; then exit "$blocked"; fi
     if [ "$blocked" -gt "$code" ]; then code=$blocked; fi
     if [ "$(wc -l < "$work/locks")" -gt 1 ]; then

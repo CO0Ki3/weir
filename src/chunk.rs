@@ -28,6 +28,59 @@ fn comment_of(token: &Token) -> Option<&str> {
     }
 }
 
+/// A token as it can be read again.
+pub fn spell(token: &Token) -> String {
+    match token {
+        // The tokenizer has resolved what the backslashes stand for.
+        Token::EscapedStringLiteral(text) => {
+            let text = text.replace('\\', "\\\\").replace('\'', "\\'");
+            let text = text.replace('\n', "\\n").replace('\r', "\\r");
+            format!("E'{text}'")
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Ends a statement for a script. A comment at its end would take the semicolon along.
+pub fn terminated(sql: &str) -> String {
+    let last = sql.lines().next_back().unwrap_or_default();
+    let comment = last.contains("--") || last.contains('#');
+    format!("{sql}{};", if comment { "\n" } else { "" })
+}
+
+/// Takes the definitions of triggers and procedures out of a script for `mysql`,
+/// where they stand between two DELIMITER lines. Returns the rest, on the same
+/// lines, and the tables with a trigger in front of an INSERT.
+pub fn without_routines(sql: &str) -> (String, Vec<String>) {
+    let (mut rest, mut routines) = (String::new(), String::new());
+    let mut inside = false;
+    for line in sql.lines() {
+        let mut words = line.split_whitespace();
+        if words
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("delimiter"))
+        {
+            inside = words.next() != Some(";");
+        } else if inside {
+            routines.push_str(line);
+            routines.push('\n');
+        } else {
+            rest.push_str(line);
+        }
+        rest.push('\n');
+    }
+    let words: Vec<&str> = routines.split_whitespace().collect();
+    let filled = words.windows(4).filter(|w| {
+        let is = |i: usize, word: &str| w[i].eq_ignore_ascii_case(word);
+        is(0, "before") && is(1, "insert") && is(2, "on")
+    });
+    let name = |w: &[&str]| {
+        let last = w[3].rsplit('.').next().unwrap_or(w[3]);
+        last.replace('`', "").to_lowercase()
+    };
+    (rest, filled.map(name).collect())
+}
+
 /// Stands for an expression in an ON CONFLICT target.
 pub const EXPRESSION: &str = "weir_expression";
 
@@ -1157,7 +1210,7 @@ impl Chunk {
     pub fn untagged(&self) -> String {
         let tagged = |t: &&TokenWithSpan| comment_of(&t.token).is_some_and(origin::is_tags);
         let tokens = self.tokens.iter().filter(|t| !tagged(t));
-        let text: String = tokens.map(|t| t.token.to_string()).collect();
+        let text: String = tokens.map(|t| spell(&t.token)).collect();
         text.trim().to_string()
     }
 
@@ -1223,14 +1276,14 @@ impl Chunk {
     pub fn without_heading(&self) -> String {
         let blank = |t: &&TokenWithSpan| matches!(t.token, Token::Whitespace(_));
         let tokens = self.tokens.iter().skip_while(blank);
-        let text: String = tokens.map(|t| t.token.to_string()).collect();
+        let text: String = tokens.map(|t| spell(&t.token)).collect();
         text.trim().to_string()
     }
 
     pub fn text(&self) -> String {
         self.tokens
             .iter()
-            .map(|t| t.token.to_string())
+            .map(|t| spell(&t.token))
             .collect::<String>()
             .trim()
             .to_string()
@@ -1243,14 +1296,43 @@ pub fn split_definitions(sql: &str, rules: &'static Rules) -> Result<Vec<Chunk>,
     let mut whole: Vec<Chunk> = vec![];
     let mut open = 0;
     for chunk in split_statements(sql, rules)? {
+        let places: Vec<usize> = chunk.words().map(|(i, _)| i).collect();
         let words: Vec<String> = chunk.words().map(|(_, w)| w).collect();
+        // Not `END, CASE`
+        let touches = |i: usize| {
+            let between = &chunk.tokens[places[i - 1] + 1..places[i]];
+            between
+                .iter()
+                .all(|t| matches!(t.token, Token::Whitespace(_)))
+        };
         let continued = open > 0;
         for (i, word) in words.iter().enumerate() {
             let trigger = words.starts_with(&["CREATE".into(), "TRIGGER".into()])
                 || words.starts_with(&["CREATE".into(), "TEMP".into(), "TRIGGER".into()]);
+            let kinds = ["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"];
+            let routine = rules.is_mysql()
+                && (open > 0
+                    || words[0] == "CREATE"
+                        && words.iter().take(8).any(|w| kinds.contains(&w.as_str())));
             let atomic = word == "BEGIN"
                 && (words.get(i + 1).is_some_and(|w| w == "ATOMIC")
-                    || (rules.is_sqlite() && trigger));
+                    || (rules.is_sqlite() && trigger)
+                    || routine);
+            // `END IF` ends no block that was counted, and `END CASE` starts none.
+            let after_end = i > 0 && words[i - 1] == "END" && touches(i);
+            if rules.is_mysql() && word == "CASE" && after_end {
+                continue;
+            }
+            let other = ["IF", "LOOP", "WHILE", "REPEAT"];
+            let next = words
+                .get(i + 1)
+                .filter(|_| i + 1 < words.len() && touches(i + 1));
+            if rules.is_mysql()
+                && word == "END"
+                && next.is_some_and(|w| other.contains(&w.as_str()))
+            {
+                continue;
+            }
             if atomic || (word == "CASE" && open > 0) {
                 open += 1;
             } else if word == "END" && open > 0 {

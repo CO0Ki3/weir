@@ -228,6 +228,17 @@ pub fn stored_view(name: &str, catalog: &Catalog) -> Option<Table> {
     })
 }
 
+/// The columns of a view, or `None` if its text is not understood.
+pub fn view_columns(name: &str, catalog: &Catalog) -> Option<Vec<String>> {
+    let view = catalog.views.get(name)?;
+    let body = new_lower(catalog).view_body(name, view)?;
+    if !view.columns.is_empty() {
+        let names = view.columns.iter().map(|c| c.value.to_lowercase());
+        return Some(names.collect());
+    }
+    output_names(&body)
+}
+
 /// Lowers an expression over a single table, such as an index part.
 pub fn lower_expression(expr: &ast::Expr, table: &str, catalog: &Catalog) -> Expr {
     let mut lower = new_lower(catalog);

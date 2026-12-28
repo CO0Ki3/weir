@@ -35,6 +35,62 @@ fn new_tables_have_no_users() {
 }
 
 #[test]
+fn old_migrations_make_no_new_tables() {
+    let old = "create table t (id int primary key, a int); alter table t modify a bigint";
+    assert_eq!(mysql(old), ["blocks-writes"]);
+}
+
+#[test]
+fn quick_forms_say_nothing() {
+    let schema = "create table t (id int, email varchar(255)); create index i on t (email);";
+    for sql in [
+        "create index if not exists i on t (email)",
+        "alter table t add column if not exists email varchar(255) not null unique",
+        "create index j on only t (id)",
+        "alter table t alter column email drop default",
+    ] {
+        assert!(codes(schema, &POSTGRESQL, sql).is_empty(), "{sql}");
+    }
+    let plain = "create table t (id int, email varchar(255));";
+    let sql = "alter table t alter column email type citext";
+    assert!(codes(plain, &POSTGRESQL, sql).is_empty());
+
+    assert!(mysql("alter table t add constraint c check (a > 0) not enforced").is_empty());
+    assert!(mysql("alter table t add column x int check (x > 0) not enforced").is_empty());
+    assert_eq!(
+        mysql("alter table t alter check c enforced"),
+        ["blocks-writes"]
+    );
+    assert!(mysql("alter table t alter check c not enforced").is_empty());
+}
+
+#[test]
+fn a_partition_is_checked_when_it_is_attached() {
+    let attach = "alter table p attach partition t for values from (1) to (9)";
+    assert_eq!(postgres(attach), ["blocks-table"]);
+    let check = "alter table t add constraint c check (a >= 1 and a < 9) not valid;
+        alter table t validate constraint c;";
+    assert!(postgres(&format!("{check} {attach}")).is_empty());
+}
+
+#[test]
+fn triggers_are_no_migration_of_rows() {
+    for sql in [
+        "create trigger x before delete on t for each row begin if old.a = 1 then delete from p; end if; delete from p; end;",
+        "DELIMITER //\ncreate trigger x before delete on t for each row begin delete from p; end//\nDELIMITER ;\n",
+    ] {
+        let more = format!("{sql}\nalter table t modify a bigint;");
+        assert_eq!(mysql(&more), ["blocks-writes"], "{sql}");
+    }
+}
+
+#[test]
+fn double_quotes_are_text_in_mysql() {
+    let sql = "alter table t modify s varchar(300) comment \"it's full\"";
+    assert_eq!(mysql(sql), ["blocks-writes"]);
+}
+
+#[test]
 fn follows_names_and_columns() {
     for sql in [
         "alter table t rename to x; alter table x modify a bigint",
@@ -59,6 +115,10 @@ fn unchecked_foreign_keys_are_quick() {
     let key = "alter table t add foreign key (a) references p (id)";
     assert_eq!(mysql(key), ["blocks-writes"]);
     assert!(mysql(&format!("set foreign_key_checks = 0; {key}")).is_empty());
+    let saved = "SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0;";
+    assert!(mysql(&format!("{saved} {key}")).is_empty());
+    let back = "SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS;";
+    assert_eq!(mysql(&format!("{saved} {back} {key}")), ["blocks-writes"]);
     let again = format!("set session foreign_key_checks=0; set foreign_key_checks=1; {key}");
     assert_eq!(mysql(&again), ["blocks-writes"]);
 }
@@ -142,6 +202,11 @@ fn what_ran_before_is_skipped() {
     let found = migrations.read(sql, "m.sql").unwrap();
     assert_eq!(found.len(), 1);
     assert!(found[0].sql.contains("varchar(99)"));
+    // A setting is no change, so it holds although it was there before.
+    let mut migrations = Migrations::new(T, &MYSQL, &ignores).unwrap();
+    migrations.know("set foreign_key_checks = 0;").unwrap();
+    let sql = "set foreign_key_checks = 0; alter table t add foreign key (a) references p (id);";
+    assert!(migrations.read(sql, "m.sql").unwrap().is_empty());
 }
 
 #[test]
@@ -172,6 +237,10 @@ fn a_folder_is_read_in_order() {
     write("db/V9__name.sql", "alter table t rename column a to b;");
     write("db/U10__undo.sql", "alter table t modify s text;");
     write("db/11_x.down.sql", "alter table t modify s text;");
+    write(
+        "db/V9.1__breakdown.sql",
+        "\u{feff}alter table t engine=myisam;",
+    );
     let run = |more: &[&str]| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_weir"));
         command.args(["migration", "--schema", "schema.sql", "db"]);
@@ -181,11 +250,13 @@ fn a_folder_is_read_in_order() {
     };
     let ((text, code), (_, strict)) = (run(&[]), run(&["--strict"]));
     std::fs::remove_dir_all(&folder).unwrap();
-    assert!(
-        text.contains("V10__type.sql:1")
-            && text.ends_with("1 statement gets in the way of others\n")
+    let (first, second) = (
+        text.find("V9.1__breakdown.sql:1"),
+        text.find("V10__type.sql:1"),
     );
-    assert!(!text.contains("undo") && !text.contains("down") && !text.contains("not-understood"));
+    assert!(first.is_some() && first < second, "{text}");
+    assert!(text.ends_with("2 statements get in the way of others\n"));
+    assert!(!text.contains("undo") && !text.contains(".down.") && !text.contains("not-understood"));
     assert_eq!((code, strict), (0, 1));
 }
 
@@ -205,4 +276,29 @@ fn logs_show_migrations() {
     assert_eq!(changes.len(), 3, "{changes:?}");
     assert!(changes[1].ends_with("varchar(30)"));
     assert_eq!(collector.finish().queries.len(), 1);
+}
+
+#[test]
+fn collected_migrations_can_be_read_again() {
+    use weir::chunk::terminated;
+    use weir::collect::Collector;
+    let entries = [
+        r"alter table t add column p text default E'it\'s \\ \n'",
+        "alter table t alter column s type int -- shorter",
+        "begin; alter table t alter column a type bigint; commit;",
+        "alter table t add column migrations pg_catalog.int8",
+        "create index pg_t on t (a)",
+    ];
+    let line = |sql: &str| {
+        let message = serde_json::Value::from(format!("statement: {sql}"));
+        format!("{{\"session_id\": \"1\", \"message\": {message}}}\n")
+    };
+    let log: String = entries.iter().map(|e| line(e)).collect();
+    let mut collector = Collector::new(&POSTGRESQL).with_changes();
+    collector.read(log.as_bytes()).unwrap();
+    let changes = collector.changes();
+    assert_eq!(changes.len(), 5, "{changes:?}");
+    let script: Vec<String> = changes.iter().map(|c| terminated(c)).collect();
+    let expected = ["blocks-table", "blocks-table", "blocks-writes"];
+    assert_eq!(postgres(&script.join("\n")), expected, "{script:?}");
 }

@@ -5,7 +5,7 @@
 
 use crate::analyze::{Diagnostic, Severity};
 use crate::catalog::{Catalog, Column, Index, Table, TypeClass, read_table};
-use crate::chunk::{Chunk, split_definitions};
+use crate::chunk::{Chunk, spell, split_definitions, without_routines};
 use crate::ignore::Ignores;
 use crate::plan::Loc;
 use crate::rules::{Engine, Rules};
@@ -74,6 +74,10 @@ struct Words<'a> {
 
 fn is(token: &Token, word: &str) -> bool {
     matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
+}
+
+fn is_name(token: &Token, name: &str) -> bool {
+    matches!(token, Token::Word(w) if w.value.eq_ignore_ascii_case(name))
 }
 
 impl<'a> Words<'a> {
@@ -183,7 +187,7 @@ impl<'a> Words<'a> {
     }
 
     fn text(&self) -> String {
-        let words: Vec<String> = self.left.iter().map(|t| t.to_string()).collect();
+        let words: Vec<String> = self.left.iter().map(spell).collect();
         words.join(" ")
     }
 }
@@ -271,8 +275,14 @@ impl<'a> Migrations<'a> {
     /// Reads the next migration and returns its statements that are a problem.
     pub fn read(&mut self, sql: &str, file: &str) -> Result<Vec<Finding>, String> {
         let mut found = vec![];
-        for chunk in split_definitions(&without_undo(sql), self.schema.rules)? {
-            if let Some(count) = self.known.get_mut(&plain_text(&chunk))
+        let mut sql = without_undo(sql);
+        if self.schema.rules.is_mysql() {
+            sql = without_routines(&sql).0;
+        }
+        for chunk in split_definitions(&sql, self.schema.rules)? {
+            if chunk.starts_with(&["SET"]) {
+                // A setting holds each time.
+            } else if let Some(count) = self.known.get_mut(&plain_text(&chunk))
                 && *count > 0
             {
                 *count -= 1;
@@ -309,9 +319,18 @@ impl<'a> Migrations<'a> {
         let tokens = chunk.code();
         let mut words = Words { left: &tokens };
         if words.eat("SET") {
-            let text = words.text().to_lowercase();
-            if let Some((_, value)) = text.split_once("foreign_key_checks =") {
-                self.checks_keys = !matches!(value.trim(), "0" | "off" | "false");
+            for part in words.parts() {
+                let text = part.text().to_lowercase().replace([' ', '`'], "");
+                let Some((key, value)) = text.split_once('=') else {
+                    continue;
+                };
+                let key = key.trim_start_matches('@').trim_end_matches(':');
+                let key = key
+                    .trim_start_matches("session")
+                    .trim_start_matches("local");
+                if key.trim_start_matches('.') == "foreign_key_checks" {
+                    self.checks_keys = !matches!(value, "0" | "off" | "false");
+                }
             }
             return vec![];
         }
@@ -319,9 +338,10 @@ impl<'a> Migrations<'a> {
             words.eat("OR REPLACE");
             let index = words.clone();
             if words.eat_any(&["TEMPORARY TABLE", "TEMP TABLE", "UNLOGGED TABLE", "TABLE"]) {
-                let known = words.eat("IF NOT EXISTS");
+                words.eat("IF NOT EXISTS");
+                // If the schema has it, this ran before, and it can have rows by now.
                 if let Some(name) = words.name()
-                    && !(known && self.schema.table(&name).is_some())
+                    && self.schema.table(&name).is_none()
                 {
                     self.fresh.insert(name);
                 }
@@ -364,6 +384,9 @@ impl<'a> Migrations<'a> {
                 return vec![];
             };
             words.eat_sign(&Token::Mul);
+            if words.eat("ATTACH PARTITION") {
+                return words.name().map_or(vec![], |t| self.attach(&t));
+            }
             return self.alter(&table, &words);
         }
         if words.eat_any(&["UPDATE", "DELETE FROM"]) {
@@ -415,6 +438,20 @@ impl<'a> Migrations<'a> {
             ignored: None,
             suggestion: None,
         }]
+    }
+
+    /// A table that becomes a partition. A CHECK can prove that its rows fit.
+    fn attach(&self, table: &str) -> Vec<Diagnostic> {
+        let known = self.schema.table(table);
+        if known.is_none_or(|t| !t.checked.is_empty()) {
+            return vec![];
+        }
+        let why = "every row is checked against the bounds of the partition";
+        let advice = "add a CHECK with the same bounds as NOT VALID and validate it first";
+        self.report(
+            table,
+            vec![effect(Level::Nothing, CHECKED, why).advice(advice)],
+        )
     }
 
     /// Commands of PostgreSQL that rebuild what is there.
@@ -551,7 +588,7 @@ impl<'a> Migrations<'a> {
             return vec![];
         }
         let concurrent = words.eat("CONCURRENTLY");
-        words.eat("IF NOT EXISTS");
+        let maybe = words.eat("IF NOT EXISTS");
         let name = match words.eat("ON") {
             true => None,
             false => {
@@ -564,10 +601,18 @@ impl<'a> Migrations<'a> {
                 name
             }
         };
-        words.eat("ONLY");
+        // That of a partitioned table alone holds nothing yet.
+        let only = words.eat("ONLY");
         let Some(table) = words.name() else {
             return vec![];
         };
+        if maybe
+            && name
+                .as_ref()
+                .is_some_and(|n| self.table_of_index(n).is_some())
+        {
+            return vec![];
+        }
         if words.eat("USING") {
             words.name();
         }
@@ -575,7 +620,7 @@ impl<'a> Migrations<'a> {
             return vec![];
         };
         let effects = match self.rules().is_postgres() {
-            true if concurrent => vec![],
+            true if concurrent || only => vec![],
             true => vec![
                 effect(Level::Read, INDEXED, "CREATE INDEX without CONCURRENTLY")
                     .advice("use CREATE INDEX CONCURRENTLY, outside of a transaction"),
@@ -748,7 +793,12 @@ impl<'a> Migrations<'a> {
         if let Some(end) = definition.position(&["FIRST", "AFTER", "INVISIBLE", "USING"]) {
             definition.left = &definition.left[..end];
         }
-        let text = definition.text();
+        // The parser only knows single quotes for a comment.
+        let words = definition.left.iter().map(|t| match t {
+            Token::DoubleQuotedString(s) => format!("'{}'", s.replace('\'', "''")),
+            other => spell(other),
+        });
+        let text = words.collect::<Vec<_>>().join(" ");
         let sql = format!("create table t ({quote}{name}{quote} {text}){options}");
         let mut chunks = split_definitions(&sql, rules)?;
         let chunk = chunks.pop().ok_or("nothing is left")?;
@@ -824,6 +874,13 @@ impl<'a> Migrations<'a> {
                 .indexes
                 .retain(|i| !i.seek.iter().any(|s| s.key == name));
         }
+    }
+
+    /// Whether the column that comes next is there already.
+    fn has_column(&self, table: &str, words: &Words) -> bool {
+        let name = words.clone().name().unwrap_or_default();
+        let table = self.schema.table(table);
+        table.is_some_and(|t| t.column(&name).is_some())
     }
 
     fn is_indexed(&self, table: &str, column: &str) -> bool {
@@ -943,7 +1000,13 @@ impl<'a> Migrations<'a> {
             return Ok(self.convert(table, words));
         }
         if words.eat("ALTER") {
-            return Ok(vec![]);
+            let check = words.eat("CHECK") || words.eat("CONSTRAINT");
+            return Ok(
+                match check && words.has("ENFORCED") && !words.has_all("NOT ENFORCED") {
+                    true => vec![self.copy("every row is checked against the condition")],
+                    false => vec![],
+                },
+            );
         }
         if words.eat("ALGORITHM") {
             words.eat_sign(&Token::Eq);
@@ -1081,6 +1144,9 @@ impl<'a> Migrations<'a> {
             });
         }
         if words.eat("CHECK") {
+            if words.has_all("NOT ENFORCED") {
+                return Ok(vec![]);
+            }
             return Ok(vec![
                 self.copy("every row is checked against the new condition"),
             ]);
@@ -1126,7 +1192,9 @@ impl<'a> Migrations<'a> {
             return Ok(found);
         }
         words.eat("COLUMN");
-        words.eat("IF NOT EXISTS");
+        if words.eat("IF NOT EXISTS") && self.has_column(table, &words) {
+            return Ok(vec![]);
+        }
         let list = match words.group() {
             Some(inside) => inside.parts(),
             None => vec![words],
@@ -1139,7 +1207,7 @@ impl<'a> Migrations<'a> {
             } else if column.has("AUTO_INCREMENT") {
                 let why = format!("`{name}` numbers all rows");
                 found.push(effect(Level::Read, COPIED, why));
-            } else if column.has("CHECK") && !maria {
+            } else if column.has("CHECK") && !maria && !column.has_all("NOT ENFORCED") {
                 found.push(self.copy(format!(
                     "every row is checked against the condition of `{name}`"
                 )));
@@ -1273,7 +1341,9 @@ impl<'a> Migrations<'a> {
                 return Ok(self.add_constraint(table, None, constraint));
             }
             words.eat("COLUMN");
-            words.eat("IF NOT EXISTS");
+            if words.eat("IF NOT EXISTS") && self.has_column(table, &words) {
+                return Ok(vec![]);
+            }
             return self.add_postgres(table, words, found);
         }
         if words.eat("DROP") {
@@ -1425,7 +1495,14 @@ impl<'a> Migrations<'a> {
             }];
         }
         if words.eat("CHECK") {
-            let column = words.group().and_then(|g| not_null(&g));
+            let condition = words.group();
+            if let (Some(condition), Some(t)) = (&condition, self.schema.table_mut(table)) {
+                let names = t.columns.iter().map(|c| c.name.clone());
+                let read = names.filter(|c| condition.left.iter().any(|w| is_name(w, c)));
+                let read: Vec<String> = read.collect();
+                t.checked.extend(read);
+            }
+            let column = condition.and_then(|g| not_null(&g));
             if let (Some(column), Some(t)) = (column, self.schema.table_mut(table)) {
                 match name {
                     Some(name) if !valid => drop(t.unproven.insert(name, column)),
@@ -1752,7 +1829,7 @@ fn stays(from: &str, to: &str) -> bool {
         ("timestamp", "timestamp") | ("timestamptz", "timestamptz") | ("time", "time") => {
             b.first().unwrap_or(&6) >= a.first().unwrap_or(&6)
         }
-        ("cidr", "inet") => true,
+        ("cidr", "inet") | ("varchar" | "text", "citext") | ("citext", "text") => true,
         _ => false,
     }
 }

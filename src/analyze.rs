@@ -7,7 +7,7 @@ use crate::facts::{Columns, Context, Facts, simplify_joins};
 use crate::lower::{MATCH, MATCH_BOOLEAN, ROW};
 use crate::plan::*;
 use crate::print;
-use crate::rules::{Other, Rules, WIDE};
+use crate::rules::{Engine, Other, Rules, WIDE};
 use crate::suggest::Suggestion;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -286,7 +286,10 @@ impl Reporter<'_> {
                 let fits = |i: &Index| {
                     // `UNIQUE (k COLLATE NOCASE)` answers to `k`.
                     let bare = |key: &str| match key.strip_prefix("collate_") {
-                        Some(rest) if self.cx.catalog.rules.is_sqlite() => {
+                        Some(rest)
+                            if self.cx.catalog.rules.is_sqlite()
+                                || self.cx.catalog.rules.is_postgres() =>
+                        {
                             let inner = rest.split_once('(').map_or(rest, |(_, r)| r);
                             inner.trim_end_matches(')').to_string()
                         }
@@ -354,7 +357,9 @@ impl Reporter<'_> {
             let Some(name) = name else { continue };
             let mut tables = write.tables.iter().filter_map(|t| self.cx.catalog.table(t));
             let generated = tables.any(|t| t.column(name).is_some_and(|c| c.generated));
-            if generated && !write.overriding && !write.defaulted.contains(&i) {
+            // MariaDB only warns about it then.
+            let lenient = write.ignore && self.cx.catalog.rules.engine == Engine::MariaDb;
+            if generated && !lenient && !write.overriding && !write.defaulted.contains(&i) {
                 let message = format!("{kind} sets the generated column `{name}`");
                 let notes = vec![format!("{} rejects any value but DEFAULT", self.database())];
                 self.add(
