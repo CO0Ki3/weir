@@ -203,6 +203,7 @@ formatting do not matter. An entry with several of these needs all of them to fi
 
 A problem that involves several tables is only ignored if all of them are listed. A
 sort over `orders` joined with `countries` is still reported, since `orders` is large.
+Tables that a subquery or a view reads count as well.
 
 Ignored problems do not fail the check, and stay in the report with their reason.
 `check` and `diff` read `weir.toml` in the current folder, or the file given with

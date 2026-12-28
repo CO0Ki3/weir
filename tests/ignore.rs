@@ -165,9 +165,9 @@ fn mistakes_are_errors() {
     let config = small("countries", "full-scan") + &small("contries", "full-scan");
     assert!(
         read(&config)
-            .missing_tables(&catalog(SCHEMA))
+            .notes(&catalog(SCHEMA))
             .into_iter()
-            .eq(["contries"])
+            .eq(["table `contries` is not in the schema"])
     );
 }
 
@@ -317,4 +317,140 @@ fn the_command_finds_the_file() {
     let missing = [&diff[..], &["--config", "nowhere.toml"]].concat();
     assert_eq!(weir(&folder, &missing).0, Some(2));
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+// The rest are cases that a review found.
+
+/// However small `countries` is, these read many orders.
+#[test]
+fn tables_in_subqueries_count() {
+    for sql in [
+        "select c.id, (select count(*) from orders o where o.country_id = c.id) s from countries c order by s limit 5",
+        "select c.id from countries c where exists (select 1 from orders o where o.country_id = c.id) order by c.name limit 5",
+        "select c.id from countries c where c.id in (select o.country_id from orders o) order by c.name limit 5",
+        "select n from (select c.name n from countries c where exists (select 1 from orders o where o.country_id = c.id)) t order by n limit 5",
+        "delete from countries where id in (select o.country_id from orders o) order by name limit 5",
+    ] {
+        let open = check(sql, &small("countries", "limit-not-bounding")).0;
+        assert!(open.contains(&"limit-not-bounding"), "{sql}: {open:?}");
+        let both =
+            small("countries", "limit-not-bounding") + &small("orders", "limit-not-bounding");
+        let open = check(sql, &both).0;
+        assert!(!open.contains(&"limit-not-bounding"), "{sql}: {open:?}");
+    }
+    // Here the subquery only runs for the five rows that are returned.
+    let after = "select c.id, (select count(*) from orders o where o.country_id = c.id) s from countries c order by c.name limit 5";
+    assert!(
+        !check(after, &small("countries", "limit-not-bounding"))
+            .0
+            .contains(&"limit-not-bounding")
+    );
+}
+
+#[test]
+fn a_recursion_reads_what_it_starts_from() {
+    let sql = "with recursive t(id, status) as (select id, status from orders where id > 5 union all
+        select c.id, c.name from t join countries c on c.continent = t.status where t.status = 'x' or c.name = 'y') select * from t";
+    assert!(check(sql, "").0.contains(&"or-across-columns"));
+    assert!(
+        check(sql, &small("countries", "or-across-columns"))
+            .0
+            .contains(&"or-across-columns")
+    );
+}
+
+#[test]
+fn an_ignored_scan_does_not_excuse_one_behind_a_view() {
+    let view = |body: &str| format!("{SCHEMA}\ncreate view v as {body};");
+    let before = view("select id, name label from countries");
+    for join in ["orders o join countries c", "countries c join orders o"] {
+        let after = view(&format!(
+            "select c.id, c.name label from {join} on o.status = c.name"
+        ));
+        let found = change(
+            &before,
+            &after,
+            "select id from v where label = 'x'",
+            &small("countries", "full-scan"),
+        );
+        assert!(!found.worse.is_empty(), "{join}");
+    }
+}
+
+/// Runs what `diff` does with separate files. Returns names that got worse and better.
+fn renamed(old: &[&str], new: &[&str], config: &str) -> (Vec<String>, Vec<String>) {
+    let catalog = catalog(SCHEMA);
+    let all = |names: &[&str], sql: &str| -> Vec<Statement> {
+        names
+            .iter()
+            .map(|n| one(&format!("-- name: {n}\n{sql}"), &catalog))
+            .collect()
+    };
+    let config = read(config);
+    let (mut worse, mut better) = (vec![], vec![]);
+    for sql in [
+        "select id from orders order by status limit 5",
+        "select id from orders where status = 'x'",
+    ] {
+        let old = all(old, sql);
+        for s in all(new, sql) {
+            let Match::Same(o) = find(&s, &old) else {
+                panic!("the text is the same")
+            };
+            let change = compare((o, &catalog), (&s, &catalog), &config);
+            worse.extend(change.worse.iter().map(|_| s.name.clone().unwrap()));
+            better.extend(change.better.iter().map(|_| s.name.clone().unwrap()));
+        }
+    }
+    (worse, better)
+}
+
+#[test]
+fn one_text_under_two_names() {
+    let config = "[[ignore]]\nquery = 'export'\nproblems = ['full-scan', 'limit-not-bounding']\nreason = 'nightly'";
+    let none: Vec<String> = vec![];
+    // Nothing changed.
+    assert_eq!(
+        renamed(&["export", "list"], &["export", "list"], config),
+        (none.clone(), none.clone())
+    );
+    assert_eq!(
+        renamed(&["list", "export"], &["export", "list"], config),
+        (none.clone(), none.clone())
+    );
+    // What was said about one name does not hold for a new one.
+    assert_eq!(
+        renamed(&["export"], &["export", "list"], config).0,
+        ["list", "list"]
+    );
+    // Ignoring it does not fix it.
+    assert_eq!(
+        renamed(&["list"], &["export"], config),
+        (none.clone(), none)
+    );
+}
+
+#[test]
+fn entries_without_effect() {
+    let empty = "[[ignore]]\nquery = ''\nproblems = ['full-scan']\nreason = 'r'";
+    assert!(
+        Ignores::read(empty, &MYSQL)
+            .err()
+            .unwrap()
+            .contains("`query` is empty")
+    );
+    let catalog = catalog(&format!(
+        "{SCHEMA}\ncreate view v as select id, status from orders;"
+    ));
+    let notes = read(&small("v", "full-scan")).notes(&catalog);
+    assert!(
+        notes
+            .into_iter()
+            .eq(["`v` is a view, list the tables it reads instead"])
+    );
+    assert!(
+        read(&small("v", "read-only-view"))
+            .notes(&catalog)
+            .is_empty()
+    );
 }

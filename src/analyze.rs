@@ -792,7 +792,7 @@ impl Reporter<'_> {
         self.add(
             severity,
             "correlated-subquery",
-            self.behind(source.relations()),
+            self.behind(source.all_relations()),
             message,
             vec![note],
         );
@@ -1003,7 +1003,7 @@ impl Reporter<'_> {
                 self.add(
                     Severity::Unknown,
                     "limit-not-bounding",
-                    self.behind(op.relations()),
+                    self.behind(op.all_relations()),
                     message,
                     vec![reason],
                 );
@@ -1044,7 +1044,7 @@ impl Reporter<'_> {
         self.add(
             Severity::Warning,
             "limit-not-bounding",
-            self.behind(op.relations()),
+            self.behind(op.all_relations()),
             message,
             notes,
         );
@@ -1480,7 +1480,7 @@ impl Reporter<'_> {
             self.add(
                 Severity::Warning,
                 "limit-not-bounding",
-                self.behind(inner.relations()),
+                self.behind(inner.all_relations()),
                 message,
                 vec![reason],
             );

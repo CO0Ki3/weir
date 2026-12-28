@@ -69,15 +69,21 @@ impl Statement {
     pub fn tables(&self) -> Vec<BTreeSet<String>> {
         let own = |r: &Relation| r.table.iter().cloned().collect();
         let mut found: Vec<BTreeSet<String>> = self.relations.iter().map(own).collect();
-        fill_tables(&self.root, &mut found);
-        for column in self.write.iter().flat_map(|w| &w.columns) {
-            column.walk(&mut |e| {
-                if let Some(query) = e.subquery() {
-                    fill_tables(query, &mut found);
-                }
-            });
+        // A recursion reads itself, so what is found can lead to more.
+        loop {
+            let before = found.clone();
+            fill_tables(&self.root, &mut found);
+            for column in self.write.iter().flat_map(|w| &w.columns) {
+                column.walk(&mut |e| {
+                    if let Some(query) = e.subquery() {
+                        fill_tables(query, &mut found);
+                    }
+                });
+            }
+            if found == before {
+                return found;
+            }
         }
-        found
     }
 
     pub fn has_unknown(&self) -> bool {
@@ -96,9 +102,12 @@ fn fill_tables(op: &Op, found: &mut [BTreeSet<String>]) {
         }
         match op {
             Op::Derived { rel, queries, .. } => {
-                let inner = queries.iter().flat_map(Op::relations);
+                let inner = queries.iter().flat_map(Op::all_relations);
                 let inner: BTreeSet<String> = inner.flat_map(|r| found[r.0].clone()).collect();
-                found[rel.0].extend(inner);
+                let rounds = queries.iter().flat_map(Op::previous_rounds);
+                for round in rounds.chain([*rel]) {
+                    found[round.0].extend(inner.iter().cloned());
+                }
             }
             Op::Unknown { rel: Some(rel), .. } => {
                 found[rel.0].insert(UNKNOWN.into());
@@ -640,6 +649,41 @@ impl Op {
                 found.insert(*rel);
             }
             _ => {}
+        });
+        found
+    }
+
+    /// Visits this operator and all others, also in subqueries and derived tables.
+    pub fn walk_deep<'a>(&'a self, visit: &mut dyn FnMut(&'a Op)) {
+        self.walk(&mut |op| {
+            visit(op);
+            op.derived().iter().for_each(|q| q.walk_deep(visit));
+            for expr in op.exprs() {
+                expr.walk(&mut |e| {
+                    if let Some(query) = e.subquery() {
+                        query.walk_deep(visit);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Everything this operator reads, also in subqueries and derived tables.
+    pub fn all_relations(&self) -> BTreeSet<RelId> {
+        let mut found = BTreeSet::new();
+        self.walk_deep(&mut |op| found.extend(op.relations()));
+        found
+    }
+
+    /// Where a recursion reads its own rows.
+    fn previous_rounds(&self) -> BTreeSet<RelId> {
+        let mut found = BTreeSet::new();
+        self.walk_deep(&mut |op| {
+            if let Op::Derived { rel, queries, .. } = op
+                && queries.is_empty()
+            {
+                found.insert(*rel);
+            }
         });
         found
     }

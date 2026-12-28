@@ -243,8 +243,8 @@ fn ignores(args: &Args, catalog: &Catalog) -> Result<Ignores, String> {
         None => return Ok(Ignores::default()),
     };
     let found = Ignores::read(&read(path)?, catalog.rules).map_err(|e| format!("{path}: {e}"))?;
-    for table in found.missing_tables(catalog) {
-        eprintln!("{path}: table `{table}` is not in the schema");
+    for note in found.notes(catalog) {
+        eprintln!("{path}: {note}");
     }
     Ok(found)
 }

@@ -117,11 +117,21 @@ pub fn compare(before: Side, after: Side, ignores: &Ignores) -> Change {
     let old = marked(before, ignores);
     let new = marked(after, ignores);
     let (old_blocks, new_blocks) = (blocks(before), blocks(after));
-    let mut worse = new_scans(&new_blocks, &old_blocks, after);
-    let mut better = new_scans(&old_blocks, &new_blocks, before);
+    let mut worse = new_scans(
+        (&new_blocks, after),
+        (&old_blocks, before),
+        ignores,
+        &excuses,
+    );
+    let mut better = new_scans(
+        (&old_blocks, before),
+        (&new_blocks, after),
+        ignores,
+        &remains,
+    );
     let plain = |d: &Diagnostic| d.message.clone();
-    worse.extend(missing_from(&new, &old, &plain, &plain));
-    better.extend(missing_from(&old, &new, &plain, &plain));
+    worse.extend(missing_from(&new, &old, &plain, &plain, &excuses));
+    better.extend(missing_from(&old, &new, &plain, &plain, &remains));
     worse.extend(lost_paths(&old_blocks, &new_blocks, before.0, &Some));
 
     let read = before.0.relations.iter().filter_map(|r| r.table.as_ref());
@@ -152,19 +162,22 @@ fn compare_by_table(before: Side, after: Side, views: Vec<String>, ignores: &Ign
             scan.rels.iter().map(|r| table(s, *r)).collect()
         };
         let known = b.iter().flat_map(|b| &b.scans).filter(|s| s.avoidable);
-        let mut known: Vec<_> = known.map(|s| names(s, y.0)).collect();
+        let known = known.map(|s| (names(s, y.0), marked_scan(s, y, ignores)));
+        let mut known: Vec<_> = known.collect();
         let scans = a.iter().flat_map(|b| &b.scans).filter(|s| s.avoidable);
-        let fresh = scans.filter(|scan| {
-            let own = names(scan, x.0);
-            let same = known.iter().position(|k| !k.is_disjoint(&own));
+        let scans = scans.map(|s| (names(s, x.0), marked_scan(s, x, ignores)));
+        let fresh = scans.filter(|(own, d)| {
+            let same = known
+                .iter()
+                .position(|(k, o)| !k.is_disjoint(own) && excuses(o, d));
             same.map(|i| known.remove(i)).is_none()
         });
-        fresh.map(|s| full_scan(s, x.0, x.1.rules)).collect()
+        fresh.map(|(_, d)| d).collect()
     };
     let mut worse = scans(&new_blocks, &old_blocks, after, before);
     let mut better = scans(&old_blocks, &new_blocks, before, after);
-    worse.extend(missing_from(&new, &old, &new_text, &old_text));
-    better.extend(missing_from(&old, &new, &old_text, &new_text));
+    worse.extend(missing_from(&new, &old, &new_text, &old_text, &excuses));
+    better.extend(missing_from(&old, &new, &old_text, &new_text, &remains));
 
     // Each old relation goes with the new one that keeps most of its paths.
     let mut left: Vec<&Access> = new_blocks.iter().flat_map(|b| &b.tables).collect();
@@ -227,9 +240,9 @@ pub enum Match<'a> {
 
 pub fn find<'a>(new: &Statement, old: &'a [Statement]) -> Match<'a> {
     let same = || old.iter().filter(|o| o.fingerprint == new.fingerprint);
-    // The same text can come with several types of parameters.
-    let exact = same().find(|o| o.params == new.params);
-    if let Some(same) = exact.or_else(|| same().next()) {
+    // The same text can come with several types of parameters and names.
+    let closeness = |o: &&Statement| (o.params != new.params, o.name != new.name);
+    if let Some(same) = same().min_by_key(closeness) {
         return Match::Same(same);
     }
     let named = new
@@ -243,19 +256,34 @@ pub fn find<'a>(new: &Statement, old: &'a [Statement]) -> Match<'a> {
 /// aliases may differ, so only the kind of problem is compared.
 pub fn compare_rewritten(before: Side, after: Side, ignores: &Ignores) -> Change {
     let (old, new) = (problems(before, ignores), problems(after, ignores));
-    let without = |a: &[Diagnostic], b: &[Diagnostic]| -> Vec<Diagnostic> {
+    let without = |a: &[Diagnostic], b: &[Diagnostic], counts: Counts| -> Vec<Diagnostic> {
         a.iter()
-            .filter(|d| !b.iter().any(|o| o.code == d.code && excuses(o, d)))
+            .filter(|d| !b.iter().any(|o| o.code == d.code && counts(o, d)))
             .cloned()
             .collect()
     };
-    let (worse, better) = (without(&new, &old), without(&old, &new));
+    let (worse, better) = (without(&new, &old, &excuses), without(&old, &new, &remains));
     Change::new(worse, better, vec![], ignores, (before, after))
 }
+
+/// Whether the first problem, from one side, stands for the second from the other.
+type Counts<'a> = &'a dyn Fn(&Diagnostic, &Diagnostic) -> bool;
 
 /// A problem that did not matter says nothing about one that does.
 fn excuses(known: &Diagnostic, problem: &Diagnostic) -> bool {
     known.ignored.is_none() || problem.ignored.is_some()
+}
+
+/// Ignoring a problem does not fix it.
+fn remains(now: &Diagnostic, problem: &Diagnostic) -> bool {
+    excuses(now, problem) || now.tables == problem.tables
+}
+
+fn marked_scan(scan: &Scan, (statement, catalog): Side, ignores: &Ignores) -> Diagnostic {
+    let mut found = [full_scan(scan, statement, catalog.rules)];
+    ignores.mark(statement, &mut found);
+    let [found] = found;
+    found
 }
 
 fn marked((statement, catalog): Side, ignores: &Ignores) -> Vec<Diagnostic> {
@@ -285,6 +313,7 @@ fn missing_from(
     b: &[Diagnostic],
     text_a: &dyn Fn(&Diagnostic) -> String,
     text_b: &dyn Fn(&Diagnostic) -> String,
+    counts: Counts,
 ) -> Vec<Diagnostic> {
     let key = |d: &Diagnostic, text: &dyn Fn(&Diagnostic) -> String| (d.code, d.severity, text(d));
     a.iter()
@@ -293,9 +322,9 @@ fn missing_from(
         .filter(|(_, d)| !ADVICE.contains(&d.code))
         .filter(|(i, d)| {
             let own = key(d, text_a);
-            let earlier = a[..*i].iter().filter(|o| excuses(o, d));
+            let earlier = a[..*i].iter().filter(|o| counts(o, d));
             let earlier = earlier.filter(|o| key(o, text_a) == own).count();
-            let known = b.iter().filter(|o| excuses(o, d));
+            let known = b.iter().filter(|o| counts(o, d));
             earlier >= known.filter(|o| key(o, text_b) == own).count()
         })
         .map(|(_, d)| d.clone())
@@ -304,14 +333,23 @@ fn missing_from(
 
 /// Full scans in `a` of tables that `b` does not have to scan. More tables to
 /// choose from is not a new scan, so any overlap counts as the same one.
-fn new_scans(a: &[Block], b: &[Block], (statement, catalog): Side) -> Vec<Diagnostic> {
-    a.iter()
-        .flat_map(|block| &block.scans)
-        .filter(|scan| {
-            let old = b.iter().flat_map(|block| &block.scans);
-            scan.avoidable && old.into_iter().all(|o| o.rels.is_disjoint(&scan.rels))
+fn new_scans(
+    (a, own): (&[Block], Side),
+    (b, other): (&[Block], Side),
+    ignores: &Ignores,
+    counts: Counts,
+) -> Vec<Diagnostic> {
+    let old = b.iter().flat_map(|block| &block.scans);
+    let old: Vec<_> = old.map(|s| (s, marked_scan(s, other, ignores))).collect();
+    let scans = a.iter().flat_map(|block| &block.scans);
+    scans
+        .filter(|s| s.avoidable)
+        .map(|s| (s, marked_scan(s, own, ignores)))
+        .filter(|(s, d)| {
+            let mut same = old.iter().filter(|(o, _)| !o.rels.is_disjoint(&s.rels));
+            !same.any(|(_, o)| counts(o, d))
         })
-        .map(|scan| full_scan(scan, statement, catalog.rules))
+        .map(|(_, d)| d)
         .collect()
 }
 

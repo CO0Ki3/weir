@@ -47,11 +47,23 @@ impl Ignores {
         Ok(Ignores { entries })
     }
 
-    /// Tables that are listed but do not exist, such as misspelled ones.
-    pub fn missing_tables(&self, catalog: &Catalog) -> BTreeSet<&str> {
-        let known = |t: &str| catalog.table(t).is_some() || catalog.views.contains_key(t);
-        let tables = self.entries.iter().flat_map(|e| &e.tables);
-        tables.map(String::as_str).filter(|t| !known(t)).collect()
+    /// What to say about listed tables that have no effect, such as misspelled ones.
+    pub fn notes(&self, catalog: &Catalog) -> BTreeSet<String> {
+        let mut notes = BTreeSet::new();
+        for entry in &self.entries {
+            // A write is refused because of the view itself.
+            let views = entry.problems.iter().all(|p| p == "read-only-view");
+            for table in entry.tables.iter().filter(|t| catalog.table(t).is_none()) {
+                if !catalog.views.contains_key(table) {
+                    notes.insert(format!("table `{table}` is not in the schema"));
+                } else if !views {
+                    notes.insert(format!(
+                        "`{table}` is a view, list the tables it reads instead"
+                    ));
+                }
+            }
+        }
+        notes
     }
 
     /// Notes the reason on each problem that is to be ignored.
@@ -90,6 +102,9 @@ impl Entry {
         }
         if let Some(unknown) = self.problems.iter().find(|p| !CODES.contains(&p.as_str())) {
             return Err(format!("there is no problem called `{unknown}`"));
+        }
+        if self.query.as_ref().is_some_and(|q| q.trim().is_empty()) {
+            return Err("`query` is empty".into());
         }
         if self.tables.is_empty() && self.query.is_none() && self.sql.is_none() {
             return Err("it needs `tables`, `query` or `sql`".into());
