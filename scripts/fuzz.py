@@ -89,8 +89,22 @@ def generate(rng):
     group = sorted({column(rels) for _ in range(rng.choice([0, 1, 1, 2]))})
     order = [f"{column(rels)}{rng.choice(['', ' desc'])}" for _ in range(rng.choice([0, 1, 1, 2]))]
     extra = column(rels)
+    # A window function, sometimes in the order the query asks for anyway.
+    def window():
+        part = f"partition by {column(rels)}" if rng.random() < 0.5 else ""
+        keys = order[:1] if order and rng.random() < 0.4 else [f"{column(rels)}{rng.choice(['', ' desc'])}" for _ in range(rng.choice([0, 1, 1, 2]))]
+        by = f"order by {', '.join(dict.fromkeys(keys))}" if keys else ""
+        # MariaDB wants an order to rank by.
+        func = rng.choice(["row_number()", "rank()" if keys else "row_number()", "count(*)", "sum(%s)" % column(rels)])
+        return f"{func} over ({part} {by})"
+
+    windows = []
+    if not group and rng.random() < 0.3:
+        windows = [window() for _ in range(rng.choice([1, 1, 2]))]
     head = ", ".join(group + [extra, "count(*)"]) if group else extra
-    if not group and rng.random() < 0.2:
+    if windows:
+        head = ", ".join([extra] + windows)
+    elif not group and rng.random() < 0.2:
         # MySQL wants the sort keys of a DISTINCT query among its columns.
         head = "distinct " + ", ".join([extra] + [o.split()[0] for o in order])
     tail = (f" group by {', '.join(group)}" if group else "") + (f" order by {', '.join(order)}" if order else "")

@@ -52,6 +52,13 @@ pub struct Rules {
     pub distinct_stops_early: bool,
     /// The same for the duplicates of a UNION.
     pub union_stops_early: bool,
+    /// An index can give the order that a window function needs. Otherwise all
+    /// rows are sorted, whatever the indexes are.
+    pub windows_use_indexes: bool,
+    /// `row_number() OVER ()` needs no sort and hands on its rows as they come.
+    pub bare_window_streams: bool,
+    /// `n <= 3` on a `row_number()` from a subquery ends the read like LIMIT.
+    pub row_number_stops: bool,
     /// What happens to a query with a column that is not grouped, if it is
     /// accepted at all.
     pub ungrouped: &'static str,
@@ -128,6 +135,9 @@ const MYSQL_RULES: Rules = Rules {
     incremental_sort: false,
     distinct_stops_early: true,
     union_stops_early: true,
+    windows_use_indexes: false,
+    bare_window_streams: true,
+    row_number_stops: false,
     ungrouped: "ONLY_FULL_GROUP_BY rejects this query",
     seeking_functions: &[],
     default_collation: "utf8mb4_0900_ai_ci",
@@ -154,6 +164,9 @@ pub static MARIADB: Rules = Rules {
     engine: Engine::MariaDb,
     name: "MariaDB",
     union_stops_early: false,
+    windows_use_indexes: false,
+    bare_window_streams: false,
+    row_number_stops: false,
     ungrouped: "MariaDB accepts this query unless ONLY_FULL_GROUP_BY is set",
     seeking_functions: &["date", "year"],
     default_collation: "utf8mb4_uca1400_ai_ci",
@@ -200,6 +213,9 @@ pub static POSTGRESQL: Rules = Rules {
     incremental_sort: true,
     distinct_stops_early: false,
     union_stops_early: false,
+    windows_use_indexes: true,
+    bare_window_streams: true,
+    row_number_stops: true,
     ungrouped: "PostgreSQL rejects this query",
     seeking_functions: &[],
     default_collation: "default",
@@ -269,6 +285,9 @@ pub static SQLSERVER: Rules = Rules {
     incremental_sort: false,
     distinct_stops_early: true,
     union_stops_early: true,
+    windows_use_indexes: true,
+    bare_window_streams: true,
+    row_number_stops: true,
     ungrouped: "SQL Server rejects this query",
     seeking_functions: &["cast_date"],
     default_collation: "default",
@@ -340,6 +359,9 @@ pub static SQLITE: Rules = Rules {
     incremental_sort: true,
     distinct_stops_early: true,
     union_stops_early: false,
+    windows_use_indexes: true,
+    bare_window_streams: true,
+    row_number_stops: false,
     ungrouped: "SQLite accepts this query and takes the value from some row",
     seeking_functions: &[],
     default_collation: "binary",

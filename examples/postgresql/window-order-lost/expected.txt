@@ -1,0 +1,10 @@
+schema changes
+  index orders.idx_created (created_at) was dropped
+
+query.sql:2 got worse
+  select id, row_number() over (order by created_at) as n from orders limit 20
+  index orders.idx_created (created_at) was dropped
++ warning[limit-not-bounding]: LIMIT 20 does not bound the rows read
+  - all matching rows are sorted by `orders.created_at` first: no index gives it
+
+1 queries compared, 1 got worse

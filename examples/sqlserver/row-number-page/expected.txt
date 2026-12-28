@@ -1,0 +1,10 @@
+schema changes
+  index orders.idx_created (created_at) was dropped
+
+query.sql:3 got worse
+  select id, status from ( select id, status, row_number() over (order by created_at) as n from orders ) as page where n > 20 and n <= 40
+  index orders.idx_created (created_at) was dropped
++ warning[limit-not-bounding]: `page.n <= 40` does not bound the rows read
+  - all matching rows are sorted by `orders.created_at` first: no index gives it
+
+1 queries compared, 1 got worse

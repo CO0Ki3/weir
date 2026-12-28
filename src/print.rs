@@ -286,6 +286,28 @@ fn format_expr(
                 join(args, ", ")
             )
         }
+        Expr::Window {
+            func,
+            args,
+            partition,
+            order,
+            ..
+        } => {
+            let counts = args.is_empty() && func == "count";
+            let args = if counts { "*".into() } else { join(args, ", ") };
+            let mut over = vec![];
+            if !partition.is_empty() {
+                over.push(format!("partition by {}", join(partition, ", ")));
+            }
+            if !order.is_empty() {
+                let keys = order.iter().map(|k| {
+                    let desc = if k.desc { " desc" } else { "" };
+                    format!("{}{desc}", join(std::slice::from_ref(&k.expr), ""))
+                });
+                over.push(format!("order by {}", keys.collect::<Vec<_>>().join(", ")));
+            }
+            format!("{func}({args}) over ({})", over.join(" "))
+        }
         Expr::Scalar { query } => subquery(query),
         Expr::Exists { query } => format!("exists {}", subquery(query)),
         Expr::InQuery { arg, query } => {

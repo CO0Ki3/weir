@@ -290,6 +290,15 @@ pub enum Expr {
         args: Vec<Expr>,
         distinct: bool,
     },
+    /// A function with OVER. It keeps every row, and sees the rows around it.
+    Window {
+        func: String,
+        args: Vec<Expr>,
+        partition: Vec<Expr>,
+        order: Vec<SortKey>,
+        /// The first row of a partition already needs its last one.
+        whole: bool,
+    },
     Scalar {
         query: Box<Op>,
     },
@@ -339,6 +348,15 @@ impl Expr {
             Expr::Compare { left, right, .. } => vec![left, right],
             Expr::And { args } | Expr::Or { args } => args.iter().collect(),
             Expr::Call { args, .. } | Expr::Aggregate { args, .. } => args.iter().collect(),
+            Expr::Window {
+                args,
+                partition,
+                order,
+                ..
+            } => {
+                let order = order.iter().map(|k| &k.expr);
+                args.iter().chain(partition).chain(order).collect()
+            }
             Expr::Not { arg } | Expr::IsNull { arg } | Expr::InQuery { arg, .. } => vec![arg],
             Expr::InList { arg, list } => std::iter::once(&**arg).chain(list).collect(),
             Expr::Between { arg, low, high } => vec![arg, low, high],
@@ -353,6 +371,15 @@ impl Expr {
             Expr::Compare { left, right, .. } => vec![left, right],
             Expr::And { args } | Expr::Or { args } => args.iter_mut().collect(),
             Expr::Call { args, .. } | Expr::Aggregate { args, .. } => args.iter_mut().collect(),
+            Expr::Window {
+                args,
+                partition,
+                order,
+                ..
+            } => {
+                let order = order.iter_mut().map(|k| &mut k.expr);
+                args.iter_mut().chain(partition).chain(order).collect()
+            }
             Expr::Not { arg } | Expr::IsNull { arg } | Expr::InQuery { arg, .. } => vec![arg],
             Expr::InList { arg, list } => std::iter::once(&mut **arg).chain(list).collect(),
             Expr::Between { arg, low, high } => vec![arg, low, high],
@@ -371,6 +398,17 @@ impl Expr {
         for child in self.children_mut() {
             child.replace_columns(with);
         }
+    }
+
+    /// The window functions in this expression.
+    pub fn windows(&self) -> Vec<&Expr> {
+        let mut found = vec![];
+        self.walk(&mut |e| {
+            if matches!(e, Expr::Window { .. }) {
+                found.push(e);
+            }
+        });
+        found
     }
 
     pub fn subquery(&self) -> Option<&Op> {

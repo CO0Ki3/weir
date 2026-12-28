@@ -90,5 +90,18 @@ needs an index that ignores case, `UNION` and `GROUP BY` read every row before
 A value is converted to the type of the column, so only a text column compared with a
 number column loses its index.
 
+Window functions were measured on all five:
+
+| Question | MySQL | MariaDB | PostgreSQL | SQL Server | SQLite |
+|---|---|---|---|---|---|
+| `row_number() OVER (ORDER BY a) ... LIMIT 5` with an index on `a` | Sorts every row | Sorts every row | Stops early | Stops early | Stops early |
+| `row_number() OVER () ... LIMIT 5` | Stops early | Sorts every row | Stops early | Stops early | Stops early |
+| `OVER (PARTITION BY g ORDER BY a DESC)` with an index on `(g, a)` | Sorts every row | Sorts every row | Sorts one partition at a time | Sorts every row | Sorts one partition at a time |
+| `WHERE n <= 20` on a `row_number()` from a subquery | Numbers every row | Numbers every row | Stops early | Stops early | Numbers every row |
+| `ORDER BY` the `row_number()` itself | Sorts again | Sorts again | Sorts again | No second sort | Sorts again |
+
+On all of them a condition from outside enters such a subquery only if it is on a
+column of PARTITION BY.
+
 An answer for one is often wrong for the other, so these rules are kept in one
 place per database, and each has to be confirmed on a real server.

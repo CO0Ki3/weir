@@ -730,6 +730,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 uses: BTreeMap::new(),
                 hidden: BTreeSet::new(),
                 common: BTreeSet::new(),
+                windows: vec![],
                 last_scope: vec![],
             };
             let mut write = None;
@@ -778,6 +779,7 @@ pub fn lower_expression(expr: &ast::Expr, table: &str, catalog: &Catalog) -> Exp
         uses: BTreeMap::new(),
         hidden: BTreeSet::new(),
         common: BTreeSet::new(),
+        windows: vec![],
         last_scope: vec![],
     };
     lower.relation(table.to_string(), Some(table.to_string()));
@@ -836,6 +838,8 @@ struct Lower<'a> {
     hidden: BTreeSet<(RelId, String)>,
     /// Columns that stand for both sides of a USING join.
     common: BTreeSet<(RelId, String)>,
+    /// `WINDOW w AS (...)` of the query being lowered.
+    windows: Vec<ast::NamedWindowDefinition>,
     /// Tables of the query lowered last, for clauses that follow it.
     last_scope: Scope,
     /// Derived tables that were merged, with what each output column stands for.
@@ -1291,7 +1295,12 @@ impl Lower<'_> {
             }));
         }
         self.scopes.push(vec![]);
+        let around = std::mem::take(&mut self.windows);
+        if let SetExpr::Select(select) = &*query.body {
+            self.windows = select.named_window.clone();
+        }
         let op = self.query_in_scope(query);
+        self.windows = around;
         self.last_scope = self.scopes.pop().unwrap_or_default();
         self.ctes.truncate(outer);
         op
@@ -2598,11 +2607,71 @@ impl Lower<'_> {
         }
     }
 
+    /// `func(args) OVER (...)`, with the parts of named windows filled in.
+    fn window(&mut self, func: String, args: Vec<Expr>, over: &ast::WindowType) -> Expr {
+        let mut specs = vec![];
+        let mut next = match over {
+            ast::WindowType::WindowSpec(spec) => {
+                specs.push(spec.clone());
+                spec.window_name.clone()
+            }
+            ast::WindowType::NamedWindow(name) => Some(name.clone()),
+        };
+        while let Some(name) = next {
+            let same =
+                |w: &&ast::NamedWindowDefinition| w.0.value.eq_ignore_ascii_case(&name.value);
+            // More steps than windows means that they name each other.
+            let found = self.windows.iter().find(same);
+            next = match found.filter(|_| specs.len() <= self.windows.len()) {
+                Some(ast::NamedWindowDefinition(_, ast::NamedWindowExpr::WindowSpec(spec))) => {
+                    specs.push(spec.clone());
+                    spec.window_name.clone()
+                }
+                Some(ast::NamedWindowDefinition(_, ast::NamedWindowExpr::NamedWindow(name))) => {
+                    Some(name.clone())
+                }
+                None => return unknown("window is not defined", over),
+            };
+        }
+        // Only one of them may have each part.
+        let partition = specs.iter().flat_map(|s| &s.partition_by);
+        let partition = self.exprs(partition);
+        let order: Vec<SortKey> = specs
+            .iter()
+            .flat_map(|s| &s.order_by)
+            .map(|o| SortKey {
+                expr: self.expr(&o.expr),
+                desc: is_desc(&o.options),
+                nulls_first: self.nulls_first(&o.options),
+            })
+            .collect();
+        let frame = specs.iter().find_map(|s| s.window_frame.as_ref());
+        let to_the_end = frame
+            .is_some_and(|f| matches!(f.end_bound, Some(ast::WindowFrameBound::Following(None))));
+        let running = [
+            "row_number",
+            "rank",
+            "dense_rank",
+            "lag",
+            "lead",
+            "first_value",
+            "nth_value",
+        ];
+        let ranks_all = ["ntile", "percent_rank", "cume_dist"].contains(&func.as_str());
+        let running = running.contains(&func.as_str());
+        let whole =
+            ranks_all || (!running && (to_the_end || (order.is_empty() && frame.is_none())));
+        Expr::Window {
+            func,
+            args,
+            partition,
+            order,
+            whole,
+        }
+    }
+
     fn function(&mut self, f: &ast::Function) -> Expr {
         let name = last_name(&f.name);
-        if f.over.is_some() {
-            return unknown("window functions are not supported yet", f);
-        }
         let mut args = vec![];
         let mut distinct = false;
         match &f.args {
@@ -2654,6 +2723,9 @@ impl Lower<'_> {
             args.push(self.expr(filter));
         }
         args.extend(f.within_group.iter().map(|k| self.expr(&k.expr)));
+        if let Some(over) = &f.over {
+            return self.window(name, args, over);
+        }
         // With two arguments, these are ordinary functions of SQLite.
         let scalar = self.catalog.rules.is_sqlite()
             && ["min", "max"].contains(&name.as_str())
@@ -2742,7 +2814,8 @@ fn is_mergeable(input: &Op, items: &[Item], joined: bool) -> bool {
     items.iter().for_each(|i| i.expr.walk(&mut |_| size += 1));
     // Plain columns do not grow, however many there are.
     let small = size <= MAX_MERGED || size == items.len();
-    small && is_plain(source) && items.iter().all(simple)
+    let windowed = items.iter().any(|i| !i.expr.windows().is_empty());
+    small && !windowed && is_plain(source) && items.iter().all(simple)
 }
 
 /// Copies conditions on a derived table into the queries behind it, as MySQL
@@ -2800,7 +2873,22 @@ fn push_into(query: &mut Op, predicate: &Expr, names: &[String], used: &[usize])
         }
         _ => {}
     });
-    if !allowed || used.iter().any(|i| items[*i].expr.has_unknown()) {
+    // A window has to see all rows of a partition, or none.
+    let split = |i: &usize| {
+        let mut windows = items.iter().flat_map(|i| i.expr.windows());
+        let column = items[*i].expr.as_column();
+        windows.any(|w| match w {
+            Expr::Window { partition, .. } => {
+                column.is_none() || !partition.iter().any(|p| p.as_column() == column)
+            }
+            _ => false,
+        })
+    };
+    if !allowed
+        || used
+            .iter()
+            .any(|i| items[*i].expr.has_unknown() || split(i))
+    {
         return;
     }
     let mut inner = predicate.clone();

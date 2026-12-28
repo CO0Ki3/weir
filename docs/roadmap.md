@@ -27,6 +27,7 @@ the SQL that reached it.
 | Other databases and ORMs | See [the support plan](support.md) |
 | Analyze UPDATE, DELETE and INSERT | Done |
 | Derived tables, UNION and common table expressions | Done, except recursive ones |
+| Window functions | Done |
 | Row counts from production | Not designed |
 
 ## Schema map

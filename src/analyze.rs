@@ -9,7 +9,7 @@ use crate::plan::*;
 use crate::print;
 use crate::rules::{Other, Rules, WIDE};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -288,6 +288,7 @@ impl Reporter<'_> {
         self.visited.push(rels);
         let (op, nullified) = simplify_joins(root, &self.cx);
         self.limit(&op);
+        self.numbered(&op);
         self.aggregate(&op);
         self.full_scans(&op);
         // Another use of the same CTE may need what looks redundant in this one.
@@ -691,11 +692,7 @@ impl Reporter<'_> {
     }
 
     fn limit(&mut self, op: &Op) {
-        let mut op = op;
-        // Two for INSERT ... SELECT ... ON DUPLICATE KEY UPDATE.
-        while let Op::Project { input, .. } = op {
-            op = input;
-        }
+        let (outputs, op) = outputs(op);
         let Op::Limit { input, count, .. } = op else {
             return;
         };
@@ -706,7 +703,7 @@ impl Reporter<'_> {
             aggregates,
             source,
             facts,
-        } = self.arrival(input);
+        } = self.arrival(input, &outputs);
         let reason = match order {
             Order::Free | Order::Index { .. } => return,
             Order::Undecided(reason) => {
@@ -748,7 +745,8 @@ impl Reporter<'_> {
     }
 
     /// How the rows of a query without its LIMIT come in.
-    fn arrival<'b>(&self, input: &'b Op) -> Arrival<'b> {
+    /// `outputs` are the expressions on top of it.
+    fn arrival<'b>(&self, input: &'b Op, outputs: &[&Expr]) -> Arrival<'b> {
         let (sort, below): (&[SortKey], &Op) = match input {
             Op::Sort { input, keys } => (keys, input),
             other => (&[], other),
@@ -775,7 +773,10 @@ impl Reporter<'_> {
         }
         let facts = Facts::of(source, &self.cx);
 
+        let computed = sort.iter().map(|k| &k.expr).chain(outputs.iter().copied());
+        let windows: Vec<&Expr> = computed.flat_map(Expr::windows).collect();
         let order = match aggregates.as_slice() {
+            _ if !windows.is_empty() => self.windowed(source, &facts, sort, &windows, &aggregates),
             [] => self.order(source, &facts, sort, None),
             // Rows keep their order while duplicates are removed.
             [(_, distinct)]
@@ -810,6 +811,213 @@ impl Reporter<'_> {
         }
     }
 
+    /// How rows come out of window functions, which sort them by partition and
+    /// order first unless an index does.
+    fn windowed(
+        &self,
+        source: &Op,
+        facts: &Facts,
+        sort: &[SortKey],
+        windows: &[&Expr],
+        aggregates: &[(&Vec<Expr>, bool)],
+    ) -> Order {
+        let rules = self.cx.catalog.rules;
+        let constants = facts.closure(&Columns::new());
+        if aggregates.is_empty() && facts.is_unique(&Columns::new(), source, &self.cx) {
+            return Order::Free;
+        }
+        let mut sort = sort.to_vec();
+        // SQL Server knows that row_number() counts upwards.
+        if rules.is_sqlserver()
+            && let [key] = sort.as_slice()
+            && let Expr::Window {
+                func,
+                partition,
+                order,
+                ..
+            } = &key.expr
+            && func == "row_number"
+            && partition.is_empty()
+            && !key.desc
+        {
+            sort = order.clone();
+        }
+        if let Some(key) = sort.iter().find(|k| !k.expr.windows().is_empty()) {
+            let text = self.show(&key.expr);
+            return Order::Blocked(format!("every row is needed to sort by `{text}`"));
+        }
+        let mut orders: Vec<(Vec<SortKey>, usize)> = vec![];
+        for window in windows {
+            let Expr::Window {
+                partition,
+                order,
+                whole,
+                ..
+            } = window
+            else {
+                continue;
+            };
+            let text = self.show(window);
+            let bare = partition.is_empty() && order.is_empty();
+            if !rules.windows_use_indexes && !(bare && rules.bare_window_streams) {
+                return Order::Blocked(format!(
+                    "{} sorts every matching row for `{text}`, whatever the indexes are",
+                    rules.name
+                ));
+            }
+            if *whole && partition.iter().all(|p| p.columns().is_subset(&constants)) {
+                return Order::Blocked(format!("`{text}` needs every matching row first"));
+            }
+            let keys = partition.iter().map(|p| SortKey {
+                expr: p.clone(),
+                desc: false,
+                nulls_first: !rules.nulls_last,
+            });
+            orders.push((keys.chain(order.iter().cloned()).collect(), partition.len()));
+        }
+        orders.push((sort.clone(), 0));
+        // One sort serves them all if each is the start of the longest.
+        for (keys, _) in &mut orders {
+            let mut seen = Columns::new();
+            keys.retain(|k| match k.expr.as_column() {
+                Some(c) => {
+                    let known = facts.closure(&seen).contains(c);
+                    seen.insert(c.clone());
+                    !known
+                }
+                None => true,
+            });
+        }
+        orders.sort_by_key(|(keys, _)| std::cmp::Reverse(keys.len()));
+        let (longest, fixed) = orders[0].clone();
+        let same = |a: &SortKey, b: &SortKey, turned: bool| {
+            self.show(&a.expr) == self.show(&b.expr) && (a.desc != b.desc) == turned
+        };
+        let mut turned = false;
+        for (keys, partition) in &orders[1..] {
+            let starts = |turned: bool| {
+                let mut pairs = keys.iter().zip(&longest);
+                pairs.all(|(a, b)| same(a, b, turned))
+            };
+            // A partition may come in either direction.
+            let flexible = keys.len() <= fixed.max(*partition) && starts(true);
+            let batches = rules.incremental_sort
+                && keys
+                    .first()
+                    .zip(longest.first())
+                    .is_some_and(|(a, b)| same(a, b, false));
+            if !starts(false) && !flexible && !batches {
+                let list = |keys: &[SortKey]| {
+                    let names = keys.iter().map(|k| self.show(&k.expr));
+                    names.collect::<Vec<_>>().join(", ")
+                };
+                return Order::Blocked(format!(
+                    "all matching rows are sorted by `{}` and again by `{}`",
+                    list(&longest),
+                    list(keys)
+                ));
+            }
+            turned |= flexible && !starts(false);
+        }
+        // The columns of a partition have no order of their own.
+        let partition = fixed.min(longest.len());
+        let mut first = None;
+        for start in 0..partition.max(1) {
+            let mut keys = longest.clone();
+            keys[..partition].rotate_left(start);
+            for turn in [false, true] {
+                if turn && !turned {
+                    continue;
+                }
+                keys[..partition].iter_mut().for_each(|k| {
+                    k.desc ^= turn;
+                    k.nulls_first ^= turn;
+                });
+                let order = match aggregates {
+                    [] | [(_, true)] => self.order(source, facts, &keys, None),
+                    [(group, false)] => self.order(source, facts, &keys, Some(group)),
+                    _ => Order::Blocked("GROUP BY and DISTINCT both have to finish first".into()),
+                };
+                if !matches!(order, Order::Blocked(_)) {
+                    return order;
+                }
+                first.get_or_insert(order);
+            }
+        }
+        first.expect("tried at least once")
+    }
+
+    /// `WHERE n <= 10` over a subquery that numbers its rows, the way to page
+    /// before OFFSET existed.
+    fn numbered(&mut self, op: &Op) {
+        let mut queries: BTreeMap<RelId, &Op> = BTreeMap::new();
+        op.walk(&mut |op| {
+            if let Op::Derived {
+                rel, queries: q, ..
+            } = op
+                && let [query] = q.as_slice()
+            {
+                queries.insert(*rel, query);
+            }
+        });
+        let mut found = vec![];
+        op.walk(&mut |op| {
+            let Op::Filter { predicate, .. } = op else {
+                return;
+            };
+            for part in predicate.conjuncts() {
+                let (column, bound) = match part {
+                    Expr::Compare { op, left, right } => match op {
+                        CompareOp::Lt | CompareOp::Le | CompareOp::Eq => (left, right),
+                        CompareOp::Gt | CompareOp::Ge => (right, left),
+                        _ => continue,
+                    },
+                    Expr::Between { arg, high, .. } => (arg, high),
+                    _ => continue,
+                };
+                if let Some(c) = column.as_column()
+                    && bound.columns().is_empty()
+                    && let Some(query) = queries.get(&c.rel)
+                {
+                    found.push((part, c, *query));
+                }
+            }
+        });
+        // `n > 10 AND n <= 20` has one upper end, but be safe.
+        let mut done = BTreeSet::new();
+        for (part, column, query) in found {
+            let (outputs, inner) = outputs(query);
+            let names = self.cx.relations[column.rel.0].columns.as_ref();
+            let at = names.and_then(|n| n.iter().position(|n| *n == column.name));
+            let Some(Expr::Window {
+                func, partition, ..
+            }) = at.and_then(|i| outputs.get(i))
+            else {
+                continue;
+            };
+            let bounded = matches!(inner, Op::Limit { .. });
+            if func != "row_number" || !partition.is_empty() || bounded || !done.insert(column) {
+                continue;
+            }
+            let rules = self.cx.catalog.rules;
+            let reason = if !rules.row_number_stops {
+                format!("{} numbers every row first; LIMIT can stop", rules.name)
+            } else {
+                match self.arrival(inner, &outputs).order {
+                    Order::Blocked(reason) => reason,
+                    _ => continue,
+                }
+            };
+            let message = format!("`{}` does not bound the rows read", self.show(part));
+            self.add(
+                Severity::Warning,
+                "limit-not-bounding",
+                message,
+                vec![reason],
+            );
+        }
+    }
+
     /// Why the first row of `source` has to wait for a derived table.
     fn built_in_full(&self, source: &Op) -> Option<String> {
         let mut reason = None;
@@ -831,13 +1039,10 @@ impl Reporter<'_> {
                 }
                 if self.cx.catalog.rules.derived_streams {
                     for query in queries {
-                        let mut inner = query;
-                        while let Op::Project { input, .. } = inner {
-                            inner = input;
-                        }
+                        let (outputs, inner) = outputs(query);
                         // A LIMIT inside is judged on its own.
                         if !matches!(inner, Op::Limit { .. })
-                            && let Order::Blocked(why) = self.arrival(inner).order
+                            && let Order::Blocked(why) = self.arrival(inner, &outputs).order
                         {
                             reason = Some(format!("in `{}`, {why}", self.name(*rel)));
                         }
@@ -1011,6 +1216,18 @@ impl Reporter<'_> {
             ),
         })
     }
+}
+
+/// What a query computes on top, and the operator below that.
+fn outputs(op: &Op) -> (Vec<&Expr>, &Op) {
+    let mut op = op;
+    let mut found = vec![];
+    // Two for INSERT ... SELECT ... ON DUPLICATE KEY UPDATE.
+    while let Op::Project { input, items } = op {
+        found.extend(items.iter().map(|i| &i.expr));
+        op = input;
+    }
+    (found, op)
 }
 
 /// Descending, and NULL first.

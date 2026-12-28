@@ -70,8 +70,22 @@ def generate(rng):
     group = sorted({either(rels) for _ in range(rng.choice([0, 1, 1, 2]))})
     extra = either(rels)
     order = [f"{either(rels)}{rng.choice(['', ' desc'])}" for _ in range(rng.choice([0, 1, 1, 2]))]
+    # A window function, sometimes in the order the query asks for anyway.
+    def window():
+        part = f"partition by {pick(rels, INT)}" if rng.random() < 0.5 else ""
+        keys = order[:1] if order and rng.random() < 0.4 else [f"{pick(rels, INT)}{rng.choice(['', ' desc'])}" for _ in range(rng.choice([0, 1, 1, 2]))]
+        by = f"order by {', '.join(dict.fromkeys(keys))}" if keys else ""
+        # MariaDB wants an order to rank by.
+        func = rng.choice(["row_number()", "rank()" if keys else "row_number()", "count(*)", "sum(%s)" % pick(rels, INT)])
+        return f"{func} over ({part} {by})"
+
+    windows = []
+    if not group and rng.random() < 0.3:
+        windows = [window() for _ in range(rng.choice([1, 1, 2]))]
     head = ", ".join(group + [extra, "count(*)"]) if group else extra
-    if not group and rng.random() < 0.2:
+    if windows:
+        head = ", ".join([extra] + windows)
+    elif not group and rng.random() < 0.2:
         head = "distinct " + ", ".join([extra] + [o.split()[0] for o in order])
     tail = (f" group by {', '.join(group)}" if group else "") + (f" order by {', '.join(order)}" if order else "")
     return dict(source=source, group=group, extra=extra, rels=rels, head=head, tail=tail,

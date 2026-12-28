@@ -87,8 +87,22 @@ def generate(rng):
     # Sorting by something that is not grouped is an error, so mostly avoid it.
     pool = group if group and rng.random() < 0.9 else [either(rels) for _ in range(2)]
     order = [f"{rng.choice(pool)}{rng.choice(['', ' desc', ' desc nulls last', ' nulls first'])}" for _ in range(rng.choice([0, 1, 1, 2]))]
+    # A window function, sometimes in the order the query asks for anyway.
+    def window():
+        part = f"partition by {pick(rels, INT)}" if rng.random() < 0.5 else ""
+        keys = order[:1] if order and rng.random() < 0.4 else [f"{pick(rels, INT)}{rng.choice(['', ' desc'])}" for _ in range(rng.choice([0, 1, 1, 2]))]
+        by = f"order by {', '.join(dict.fromkeys(keys))}" if keys else ""
+        # MariaDB wants an order to rank by.
+        func = rng.choice(["row_number()", "rank()" if keys else "row_number()", "count(*)", "sum(%s)" % pick(rels, INT)])
+        return f"{func} over ({part} {by})"
+
+    windows = []
+    if not group and rng.random() < 0.3:
+        windows = [window() for _ in range(rng.choice([1, 1, 2]))]
     head = ", ".join(group + ([extra] if rng.random() < 0.5 else []) + ["count(*)"]) if group else extra
-    if not group and rng.random() < 0.2:
+    if windows:
+        head = ", ".join([extra] + windows)
+    elif not group and rng.random() < 0.2:
         head = "distinct " + ", ".join([extra] + [o.split()[0] for o in order])
     tail = (f" group by {', '.join(group)}" if group else "") + (f" order by {', '.join(order)}" if order else "")
     return dict(source=source, group=group, rels=rels, sql=f"select {head} from {source}{tail} limit 3")

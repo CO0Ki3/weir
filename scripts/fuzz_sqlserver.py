@@ -78,12 +78,28 @@ def generate(rng):
     pool = group if group and rng.random() < 0.9 else [either(rels) for _ in range(2)]
     order = [f"{c}{rng.choice(['', ' desc'])}" for c in rng.sample(sorted(set(pool)), rng.randint(0, len(set(pool))))]
     count = ["count(*) n"] if rng.random() < 0.8 else []
+    # A window function, sometimes in the order the query asks for anyway.
+    def window():
+        part = f"partition by {pick(rels, INT)}" if rng.random() < 0.5 else ""
+        keys = order[:1] if order and rng.random() < 0.4 else [f"{pick(rels, INT)}{rng.choice(['', ' desc'])}" for _ in range(rng.choice([0, 1, 1, 2]))]
+        by = f"order by {', '.join({k.split()[0]: k for k in keys}.values())}" if keys else ""
+        if not keys:
+            by = "order by (select null)"
+        # MariaDB wants an order to rank by.
+        func = rng.choice(["row_number()", "rank()" if keys else "row_number()", "count(*)", "sum(%s)" % pick(rels, INT)])
+        return f"{func} over ({part} {by})"
+
+    windows = []
+    if not group and rng.random() < 0.3:
+        windows = [window() for _ in range(rng.choice([1, 1, 2]))]
     if group:
         named = [f"{c} g{i}" for i, c in enumerate(group)]
         head = ", ".join(named + ([f"{extra} e"] if rng.random() < 0.4 else []) + count)
     else:
         head = f"{extra} e"
-        if rng.random() < 0.2:
+        if windows:
+            head += "".join(f", {w} w{i}" for i, w in enumerate(windows))
+        elif rng.random() < 0.2:
             head = "distinct top 3 " + ", ".join(f"{c} e{i}" for i, c in enumerate([extra] + [o.split()[0] for o in order]))
     if not head.startswith("distinct"):
         head = "top 3 " + head
