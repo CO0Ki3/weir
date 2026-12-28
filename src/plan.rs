@@ -208,6 +208,16 @@ impl Expr {
         }
     }
 
+    /// True for a literal LIKE pattern such as `'%kim'`.
+    pub fn starts_with_wildcard(&self) -> bool {
+        match self {
+            Expr::Literal { value, .. } => value
+                .trim_start_matches(['\'', '"'])
+                .starts_with(['%', '_']),
+            _ => false,
+        }
+    }
+
     /// Splits nested ANDs into a flat list.
     pub fn conjuncts(&self) -> Vec<&Expr> {
         match self {
@@ -313,6 +323,27 @@ impl Op {
         visit(self);
         for input in self.inputs() {
             input.walk(visit);
+        }
+    }
+
+    /// The FROM/WHERE part of a query, below grouping, sorting and limiting.
+    pub fn source(&self) -> &Op {
+        match self {
+            Op::Project { input, .. }
+            | Op::Limit { input, .. }
+            | Op::Sort { input, .. }
+            | Op::Aggregate { input, .. } => input.source(),
+            // HAVING
+            Op::Filter { input, .. } if input.is_grouped() => input.source(),
+            other => other,
+        }
+    }
+
+    fn is_grouped(&self) -> bool {
+        match self {
+            Op::Aggregate { .. } => true,
+            Op::Filter { input, .. } => input.is_grouped(),
+            _ => false,
         }
     }
 

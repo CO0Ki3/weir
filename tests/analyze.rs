@@ -146,7 +146,7 @@ fn left_join_survives_an_is_null_test() {
 fn patterns_that_no_index_can_narrow() {
     assert_eq!(
         codes("select id from users where email like '%kim'"),
-        ["unindexable-pattern"]
+        ["full-scan", "unindexable-pattern"]
     );
     assert!(codes("select id from users where email like 'kim%'").is_empty());
     let found = run(SHOP, "select id from users where bio regexp 'a+b'");
@@ -156,7 +156,7 @@ fn patterns_that_no_index_can_narrow() {
         "{pattern}"
     );
     let sql = "select id from orders where date(created_at) = '2026-01-01'";
-    assert_eq!(codes(sql), ["wrapped-column"]);
+    assert_eq!(codes(sql), ["full-scan", "wrapped-column"]);
 }
 
 #[test]
@@ -196,4 +196,33 @@ fn a_broken_statement_does_not_hide_the_next_one() {
 fn schema_changes_are_refused_rather_than_ignored() {
     let error = Catalog::parse("create table a (id int);\nalter table a add b int;").unwrap_err();
     assert!(error.contains("line 2"), "{error}");
+}
+
+#[test]
+fn full_scan_needs_a_leading_index_column() {
+    assert_eq!(
+        codes("select id from orders where amount = 3"),
+        ["full-scan"]
+    );
+    assert_eq!(
+        codes("select id from orders where created_at > '2026-01-01'"),
+        ["full-scan"]
+    );
+    assert!(codes("select id from orders where user_id = 3 and amount = 3").is_empty());
+}
+
+#[test]
+fn a_table_reached_through_a_join_is_not_a_full_scan() {
+    let sql = "select o.id from users u join orders o on o.user_id = u.id where u.email = 'a'";
+    assert!(codes(sql).is_empty());
+    let sql = "select o.id from users u join orders o on o.amount = u.id where u.email = 'a'";
+    assert_eq!(codes(sql), ["full-scan"]);
+    // Something has to be read first, and nothing here says what.
+    assert!(codes("select o.id from users u join orders o on o.user_id = u.id").is_empty());
+}
+
+#[test]
+fn comparing_text_with_a_number_loses_the_index() {
+    assert_eq!(codes("select id from users where email = 5"), ["full-scan"]);
+    assert!(codes("select id from users where email = '5'").is_empty());
 }
