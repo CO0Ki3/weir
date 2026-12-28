@@ -215,12 +215,12 @@ fn aggregates_that_are_easy_to_miss() {
     ] {
         assert!(codes(&own, sql).is_empty(), "{sql}: {:?}", codes(&own, sql));
     }
-    assert_eq!(
+    assert!(
         codes(
             USERS,
             "select tenant, count(*) from users group by rollup (tenant)"
-        ),
-        ["not-understood"]
+        )
+        .is_empty()
     );
 }
 

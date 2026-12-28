@@ -130,14 +130,21 @@ impl Printer<'_> {
                 keys,
                 aggregates,
                 distinct,
+                grouping,
+                ..
             } => {
                 let input = self.op(input);
                 let keys = self.list(keys);
                 if *distinct {
                     format!("distinct {input}, [{keys}]")
                 } else {
+                    let how = match grouping {
+                        Grouping::Plain => "keys",
+                        Grouping::Rollup => "rollup",
+                        Grouping::Sets => "sets of",
+                    };
                     format!(
-                        "aggregate {input}, keys [{keys}], [{}]",
+                        "aggregate {input}, {how} [{keys}], [{}]",
                         self.list(aggregates)
                     )
                 }

@@ -131,6 +131,24 @@ pub enum JoinKind {
     Full,
 }
 
+/// The groups that the keys of an aggregate make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Grouping {
+    Plain,
+    /// Also totals over fewer and fewer keys, from the last one on. They can be
+    /// computed while the rows pass.
+    Rollup,
+    /// CUBE or GROUPING SETS, which need several orders.
+    Sets,
+}
+
+impl Grouping {
+    pub fn is_plain(&self) -> bool {
+        *self == Grouping::Plain
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
@@ -153,6 +171,12 @@ pub enum Op {
         keys: Vec<Expr>,
         aggregates: Vec<Expr>,
         distinct: bool,
+        #[serde(skip_serializing_if = "Grouping::is_plain")]
+        grouping: Grouping,
+        /// How many of the first keys are part of every group. The others are
+        /// left out of some totals.
+        #[serde(skip)]
+        always: usize,
     },
     Sort {
         input: Box<Op>,

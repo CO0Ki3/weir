@@ -124,5 +124,12 @@ on PostgreSQL, SQL Server and SQLite, while MySQL and MariaDB build all of it fi
 Only SQL Server takes conditions from outside into the first part, and only on columns
 that every round passes on unchanged; Weir does not count on that.
 
+`ROLLUP` with a `LIMIT` stops early on MySQL and SQL Server if an index has the order
+of the keys. PostgreSQL reads everything for the grand total, and `CUBE` needs several
+orders on every database.
+
+`tests/corpus` holds statements that each database accepts and that Weir has to
+understand in full.
+
 An answer for one is often wrong for the other, so these rules are kept in one
 place per database, and each has to be confirmed on a real server.

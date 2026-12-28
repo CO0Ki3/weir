@@ -115,6 +115,9 @@ impl Chunk {
             self.simplify_t_sql();
         }
         self.simplify_windows();
+        if !self.starts_with(&["CREATE"]) && !self.starts_with(&["ALTER"]) {
+            self.simplify_query();
+        }
         let mut parser = Parser::new(self.rules.dialect).with_tokens_with_locations(self.tokens);
         let statement = parser.parse_statement().map_err(|e| e.to_string())?;
         match parser.peek_token().token {
@@ -466,13 +469,245 @@ impl Chunk {
         }
     }
 
+    /// Columns that SEARCH and CYCLE clauses of PostgreSQL add to a CTE.
+    fn added_columns(&self) -> Vec<String> {
+        let words: Vec<String> = self.words().map(|(_, w)| w).collect();
+        let clause =
+            |w: &[String]| w[0] == "SEARCH" && ["DEPTH", "BREADTH"].contains(&w[1].as_str());
+        let used = words.windows(2).any(clause) || words.iter().any(|w| w == "CYCLE");
+        if !used || !self.rules.is_postgres() {
+            return vec![];
+        }
+        let after = words
+            .windows(2)
+            .filter(|w| w[0] == "SET" || w[0] == "USING");
+        after.map(|w| w[1].to_lowercase()).collect()
+    }
+
+    /// Token at the end of the group that opens at `open`.
+    fn end_of(&self, open: usize) -> usize {
+        let depths = self.depths();
+        let rest = self.tokens.iter().enumerate().skip(open + 1);
+        let mut ends =
+            rest.filter(|(i, t)| t.token == Token::RParen && depths[*i] == depths[open] + 1);
+        ends.next().map_or(self.tokens.len() - 1, |(i, _)| i)
+    }
+
+    /// The token before or after one, leaving out space.
+    fn beside(&self, at: usize, back: bool) -> Option<(usize, &Token)> {
+        let solid = |i: &usize| !matches!(self.tokens[*i].token, Token::Whitespace(_));
+        let found = if back {
+            (0..at).rev().find(solid)
+        } else {
+            (at + 1..self.tokens.len()).find(solid)
+        };
+        found.map(|i| (i, &self.tokens[i].token))
+    }
+
+    /// Rewrites or removes what the parser does not know in statements, where
+    /// that changes nothing about how rows are read.
+    fn simplify_query(&mut self) {
+        let (mysql, postgres) = (self.rules.is_mysql(), self.rules.is_postgres());
+        let (sqlserver, sqlite) = (self.rules.is_sqlserver(), self.rules.is_sqlite());
+        let word = |text: &str| Token::make_word(text, None);
+        let space = || Token::Whitespace(Whitespace::Space);
+        if mysql {
+            self.spell_out_not();
+        }
+        // TABLE t is SELECT * FROM t, also as the source of an INSERT.
+        let first = self.words().next().map(|(_, w)| w).unwrap_or_default();
+        let depths = self.depths();
+        let table = self.words().find(|(i, w)| w == "TABLE" && depths[*i] == 0);
+        let table = table.filter(|(i, _)| {
+            let last = self.beside(*i, true).map(|(_, t)| t);
+            first == "TABLE" || (first == "INSERT" && !matches!(last, Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("into")))
+        });
+        if let Some((at, _)) = table.filter(|_| mysql || postgres) {
+            let span = self.tokens[at].span;
+            let new = [
+                word("SELECT"),
+                space(),
+                Token::Mul,
+                space(),
+                word("FROM"),
+                space(),
+            ];
+            let new = new.map(|token| TokenWithSpan { token, span });
+            self.tokens.splice(at..=at, new);
+        }
+        let words: Vec<(usize, String)> = self.words().collect();
+        let deleting = words.first().is_some_and(|w| w.1 == "DELETE");
+        for (n, (i, text)) in words.iter().enumerate().rev() {
+            let i = *i;
+            let has = |k: usize, wanted: &[&str]| {
+                let found = words.iter().skip(n + k).map(|(_, w)| w.as_str());
+                found.take(wanted.len()).eq(wanted.iter().copied())
+            };
+            let before = n.checked_sub(1).map_or("", |m| words[m].1.as_str());
+            let end = |k: usize| words[n + k].0;
+            let group = self.group_at(i + 1);
+            match text.as_str() {
+                "LOCK" if mysql && has(1, &["IN", "SHARE", "MODE"]) => {
+                    self.tokens.drain(i..=end(3));
+                }
+                // CAST(s AS CHAR CHARSET utf8mb4)
+                "CHARSET" if mysql && before == "CHAR" && words.len() > n + 1 => {
+                    self.tokens.drain(i..=end(1));
+                }
+                "CHARACTER"
+                    if mysql && before == "CHAR" && has(1, &["SET"]) && words.len() > n + 2 =>
+                {
+                    self.tokens.drain(i..=end(2));
+                }
+                "CHAR" if mysql && group.is_some() => {
+                    let last = self.end_of(group.expect("just checked"));
+                    let using = words[n..].iter().find(|(at, w)| w == "USING" && *at < last);
+                    if let Some((at, _)) = using {
+                        self.tokens.drain(*at..last);
+                    }
+                }
+                // The function INTERVAL(a, 1, 10), not a span of time.
+                "INTERVAL" if mysql && group.is_some() => {
+                    let open = group.expect("just checked");
+                    let (last, depths) = (self.end_of(open), self.depths());
+                    let mut inside = open + 1..last;
+                    let inner = depths[open] + 1;
+                    if inside.any(|j| self.tokens[j].token == Token::Comma && depths[j] == inner) {
+                        self.tokens[i].token = word("interval_index");
+                    }
+                }
+                "MOD" if mysql && group.is_none() => self.tokens[i].token = Token::Mod,
+                "ROWS" if mysql && has(1, &["EXAMINED"]) => {
+                    if let Some((last, _)) = self.beside(end(1), false) {
+                        self.tokens.drain(i..=last);
+                    }
+                }
+                "FOR" if mysql && has(1, &["SYSTEM_TIME", "ALL"]) => {
+                    self.tokens.drain(i..=end(2));
+                }
+                "FOR" if mysql && has(1, &["SYSTEM_TIME", "AS", "OF"]) => {
+                    let at = if has(4, &["TIMESTAMP"]) {
+                        end(4)
+                    } else {
+                        end(3)
+                    };
+                    if let Some((mut last, _)) = self.beside(at, false) {
+                        if let Some(open) = self.group_at(last + 1) {
+                            last = self.end_of(open);
+                        }
+                        self.tokens.drain(i..=last);
+                    }
+                }
+                "NEXT" if mysql && has(1, &["VALUE", "FOR"]) && words.len() > n + 3 => {
+                    self.tokens.drain(i + 1..=end(3));
+                    self.tokens[i].token = word("NULL");
+                }
+                "SYMMETRIC" if postgres && before == "BETWEEN" => {
+                    self.tokens.remove(i);
+                }
+                "SEARCH" if postgres && (has(1, &["DEPTH"]) || has(1, &["BREADTH"])) => {
+                    let set = words[n..].iter().position(|(_, w)| w == "SET");
+                    if let Some(last) = set.and_then(|s| words.get(n + s + 1)) {
+                        self.tokens.drain(i..=last.0);
+                    }
+                }
+                "CYCLE" if postgres && matches!(self.beside(i, true), Some((_, Token::RParen))) => {
+                    let using = words[n..].iter().position(|(_, w)| w == "USING");
+                    if let Some(last) = using.and_then(|s| words.get(n + s + 1)) {
+                        self.tokens.drain(i..=last.0);
+                    }
+                }
+                "TOP" if sqlserver && ["UPDATE", "DELETE"].contains(&before) => {
+                    if let Some(open) = group {
+                        let mut last = self.end_of(open);
+                        if let Some((at, Token::Word(w))) = self.beside(last, false)
+                            && w.value.eq_ignore_ascii_case("percent")
+                        {
+                            last = at;
+                        }
+                        self.tokens.drain(i..=last);
+                    }
+                }
+                // DELETE x OUTPUT deleted.id FROM t x
+                "OUTPUT" if sqlserver && deleting => {
+                    let depths = self.depths();
+                    let from = |w: &&(usize, String)| w.1 == "FROM" && depths[w.0] == 0;
+                    let earlier = words[..n].iter().any(|w| from(&w));
+                    if let (false, Some(next)) = (earlier, words[n..].iter().find(from)) {
+                        self.tokens.drain(i..next.0);
+                    }
+                }
+                "HASH" | "LOOP" | "MERGE" | "REMOTE"
+                    if sqlserver
+                        && has(1, &["JOIN"])
+                        && ["INNER", "LEFT", "RIGHT", "FULL", "OUTER"].contains(&before) =>
+                {
+                    self.tokens.remove(i);
+                }
+                // GROUP BY a WITH ROLLUP is GROUP BY ROLLUP (a).
+                "WITH" if sqlserver && (has(1, &["ROLLUP"]) || has(1, &["CUBE"])) => {
+                    let by = words[..n].windows(2).rev();
+                    let mut by = by.filter(|w| w[0].1 == "GROUP" && w[1].1 == "BY");
+                    if let Some(at) = by.next().map(|w| w[1].0) {
+                        let span = self.tokens[i].span;
+                        let name = words[n + 1].1.clone();
+                        self.tokens.splice(
+                            i..=end(1),
+                            [TokenWithSpan {
+                                token: Token::RParen,
+                                span,
+                            }],
+                        );
+                        let new = [space(), word(&name), Token::LParen];
+                        let new = new.map(|token| TokenWithSpan { token, span });
+                        self.tokens.splice(at + 1..at + 1, new);
+                    }
+                }
+                "GROUPING" if sqlserver && has(1, &["SETS"]) => {
+                    let open = self.group_at(end(1) + 1);
+                    if let Some(open) = open {
+                        let last = self.end_of(open);
+                        for j in (open + 1..last).rev() {
+                            // The grand total, which no function takes.
+                            let closes = matches!(self.beside(j, false), Some((_, Token::RParen)));
+                            if self.tokens[j].token == Token::LParen && closes {
+                                let to = self.beside(j, false).expect("just seen").0;
+                                let span = self.tokens[j].span;
+                                let null = TokenWithSpan {
+                                    token: word("NULL"),
+                                    span,
+                                };
+                                self.tokens.splice(j..=to, [null]);
+                            }
+                        }
+                        self.tokens.drain(i + 1..=end(1));
+                        self.tokens[i].token = word(GROUPING_SETS);
+                    }
+                }
+                "MATERIALIZED" if sqlite && ["AS", "NOT"].contains(&before) && group.is_some() => {
+                    let from = if before == "NOT" { words[n - 1].0 } else { i };
+                    self.tokens.drain(from..=i);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// MariaDB dumps `NOT EXISTS (...)` as `!exists(...)`.
     fn spell_out_not(&mut self) {
         for i in 0..self.tokens.len() {
             let next = self.tokens.get(i + 1).map(|t| &t.token);
             let whole = match next {
                 Some(Token::LParen) => true,
-                Some(Token::Word(w)) => w.value.eq_ignore_ascii_case("exists"),
+                Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("exists") => true,
+                // `!a = b` compares `!a`, unlike NOT.
+                Some(Token::Word(_)) => match self.beside(i + 1, false) {
+                    None | Some((_, Token::Comma | Token::RParen | Token::EOF)) => true,
+                    Some((_, Token::Word(w))) => {
+                        ["and", "or", "from"].contains(&w.value.to_lowercase().as_str())
+                    }
+                    _ => false,
+                },
                 _ => false,
             };
             if self.tokens[i].token == Token::ExclamationMark && whole {
@@ -869,6 +1104,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
             let sql = chunk.without_heading();
             let origins = chunk.origins();
             let params = chunk.declared().to_lowercase().replace(' ', "");
+            let added = chunk.added_columns();
             let mut lower = Lower {
                 catalog,
                 relations: vec![],
@@ -884,6 +1120,8 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 views: vec![],
                 open_views: vec![],
                 recursions: vec![],
+                functions: BTreeSet::new(),
+                extra: added,
                 last_scope: vec![],
             };
             let mut write = None;
@@ -978,6 +1216,8 @@ fn new_lower(catalog: &Catalog) -> Lower<'_> {
         views: vec![],
         open_views: vec![],
         recursions: vec![],
+        functions: BTreeSet::new(),
+        extra: vec![],
         last_scope: vec![],
     }
 }
@@ -1048,6 +1288,7 @@ fn unknown(reason: &str, sql: impl ToString) -> Expr {
 
 /// Name under which a relation is visible, paired with the relation.
 type Scope = Vec<(String, RelId)>;
+type Columns = BTreeSet<ColumnRef>;
 
 struct Lower<'a> {
     catalog: &'a Catalog,
@@ -1067,6 +1308,10 @@ struct Lower<'a> {
     common: BTreeSet<(RelId, String)>,
     /// Views that were expanded, with the relations each brought.
     views: Vec<(String, std::ops::Range<usize>)>,
+    /// Functions in FROM, whose columns may not be known.
+    functions: BTreeSet<RelId>,
+    /// Columns that a SEARCH or CYCLE clause adds.
+    extra: Vec<String>,
     /// Recursive CTEs being lowered right now, innermost last.
     recursions: Vec<Recursion>,
     /// Views being expanded right now, to stop if one leads to itself.
@@ -1282,7 +1527,11 @@ impl Lower<'_> {
                 _ => {
                     let op = self.query(query);
                     if let Op::Project { items, .. } = &op {
-                        let known = items.iter().all(|i| !i.expr.has_unknown());
+                        let open =
+                            |e: &Expr| matches!(e, Expr::Call { name, .. } if name == COLUMNS);
+                        let known = items
+                            .iter()
+                            .all(|i| !i.expr.has_unknown() && !open(&i.expr));
                         width = known.then_some(items.len());
                     }
                     op
@@ -1475,7 +1724,8 @@ impl Lower<'_> {
                 }
                 ast::MergeAction::Update(update) => {
                     if let ast::MergeUpdateKind::Set(list) = &update.kind {
-                        let (updated, values) = self.assignments(list);
+                        let target = self.target_name(&merge.table);
+                        let (updated, values) = self.assignments_to(Some(&target), list);
                         items.extend(values);
                         items.extend(updated.into_iter().map(|expr| Item { expr, name: None }));
                     }
@@ -1588,29 +1838,44 @@ impl Lower<'_> {
 
     /// Assigned columns, and the values they get.
     fn assignments(&mut self, list: &[ast::Assignment]) -> (Vec<Expr>, Vec<Item>) {
-        list.iter()
-            .map(|a| {
-                let column = match &a.target {
-                    ast::AssignmentTarget::ColumnName(name) => {
-                        let parts: Vec<&str> = name
-                            .0
-                            .iter()
-                            .filter_map(|p| p.as_ident())
-                            .map(|i| i.value.as_str())
-                            .collect();
-                        match parts.as_slice() {
-                            [.., table, column] => self.column(Some(table), column, name),
-                            [column] => self.column(None, column, name),
-                            [] => unknown("assignment is not supported", a),
-                        }
-                    }
-                    _ => unknown("assignment is not supported", a),
-                };
-                let name = column.as_column().map(|c| c.name.clone());
-                let expr = self.expr(&a.value);
-                (column, Item { expr, name })
-            })
-            .unzip()
+        self.assignments_to(None, list)
+    }
+
+    /// `target` is the table that names without one belong to.
+    fn assignments_to(
+        &mut self,
+        target: Option<&str>,
+        list: &[ast::Assignment],
+    ) -> (Vec<Expr>, Vec<Item>) {
+        let mut columns = vec![];
+        let mut items = vec![];
+        for a in list {
+            let names = match &a.target {
+                ast::AssignmentTarget::ColumnName(name) => std::slice::from_ref(name),
+                ast::AssignmentTarget::Tuple(names) => names,
+            };
+            // `(a, b) = (1, 2)` gives a value to each, and a subquery all at once.
+            let mut values: Vec<&ast::Expr> = match &a.value {
+                ast::Expr::Tuple(parts) if names.len() == parts.len() => parts.iter().collect(),
+                other => vec![other],
+            };
+            values.reverse();
+            for name in names {
+                let table = schema_of(name);
+                let table = table.as_deref().or(target);
+                let column = self.column(table, &last_name(name), name);
+                let written = column.as_column().map(|c| c.name.clone());
+                columns.push(column);
+                if let Some(value) = values.pop() {
+                    let expr = self.expr(value);
+                    items.push(Item {
+                        expr,
+                        name: written,
+                    });
+                }
+            }
+        }
+        (columns, items)
     }
 
     fn tables(&self, rels: impl Iterator<Item = RelId>) -> Vec<String> {
@@ -1706,21 +1971,8 @@ impl Lower<'_> {
         }
 
         let items = self.items(&select.projection);
-        let group = match &select.group_by {
-            ast::GroupByExpr::Expressions(keys, modifiers)
-                if modifiers.is_empty()
-                    && !keys.iter().any(|k| {
-                        use ast::Expr as E;
-                        let call = |f: &ast::Function| {
-                            ["rollup", "cube"].contains(&last_name(&f.name).as_str())
-                        };
-                        matches!(k, E::Rollup(_) | E::Cube(_) | E::GroupingSets(_))
-                            || matches!(k, E::Function(f) if call(f))
-                    }) =>
-            {
-                keys
-            }
-            _ => return unknown_op("GROUP BY modifiers are not supported yet", query),
+        let Some((group, grouping, always)) = self.grouping(&select.group_by) else {
+            return unknown_op("this form of GROUP BY is not supported", query);
         };
         let keys: Vec<Expr> = group.iter().map(|k| self.key(k, &items, false)).collect();
         let having = select.having.as_ref().map(|h| self.aliased(h, &items));
@@ -1743,6 +1995,8 @@ impl Lower<'_> {
                 keys,
                 aggregates,
                 distinct: false,
+                grouping,
+                always,
             };
         }
         if let Some(predicate) = having {
@@ -1760,6 +2014,8 @@ impl Lower<'_> {
                     keys,
                     aggregates: vec![],
                     distinct: true,
+                    grouping: Grouping::Plain,
+                    always: 0,
                 };
             }
             Some(ast::Distinct::On(on)) => {
@@ -1768,6 +2024,8 @@ impl Lower<'_> {
                     keys: on.iter().map(|e| self.key(e, &items, true)).collect(),
                     aggregates: vec![],
                     distinct: true,
+                    grouping: Grouping::Plain,
+                    always: 0,
                 };
             }
         }
@@ -1805,6 +2063,84 @@ impl Lower<'_> {
             input: Box::new(op),
             items,
         }
+    }
+
+    /// The keys of a GROUP BY, each once, the groups that they make, and how
+    /// many of the first keys are in all of these.
+    fn grouping<'b>(
+        &self,
+        group_by: &'b ast::GroupByExpr,
+    ) -> Option<(Vec<&'b ast::Expr>, Grouping, usize)> {
+        use ast::Expr as E;
+        use ast::GroupByWithModifier as With;
+        let ast::GroupByExpr::Expressions(list, modifiers) = group_by else {
+            return None;
+        };
+        let mut grouping = match modifiers.as_slice() {
+            [] => Grouping::Plain,
+            [With::Rollup] => Grouping::Rollup,
+            [With::Cube] => Grouping::Sets,
+            _ => return None,
+        };
+        let arguments = |f: &'b ast::Function| -> Option<Vec<&'b E>> {
+            let ast::FunctionArguments::List(list) = &f.args else {
+                return None;
+            };
+            let args = list.args.iter().map(|a| match a {
+                ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e),
+                _ => None,
+            });
+            args.collect()
+        };
+        let mut found: Vec<&'b E> = vec![];
+        let mut partial: Vec<&'b E> = vec![];
+        let mut open: Vec<(&'b E, bool)> = list.iter().rev().map(|k| (k, true)).collect();
+        while let Some((key, whole)) = open.pop() {
+            let (how, inside): (Grouping, Vec<&'b E>) = match key {
+                E::Rollup(sets) => (Grouping::Rollup, sets.iter().flatten().collect()),
+                E::Cube(sets) | E::GroupingSets(sets) => {
+                    (Grouping::Sets, sets.iter().flatten().collect())
+                }
+                E::Function(f) => match last_name(&f.name).as_str() {
+                    "rollup" => (Grouping::Rollup, arguments(f)?),
+                    "cube" | GROUPING_SETS => (Grouping::Sets, arguments(f)?),
+                    _ => (Grouping::Plain, vec![]),
+                },
+                E::Tuple(parts) => {
+                    open.extend(parts.iter().rev().map(|k| (k, whole)));
+                    continue;
+                }
+                E::Nested(inner) => {
+                    open.push((inner, whole));
+                    continue;
+                }
+                // Stands for the empty set.
+                E::Value(v) if v.value == ast::Value::Null => continue,
+                _ => (Grouping::Plain, vec![]),
+            };
+            if how == Grouping::Plain {
+                let side = if whole { &mut found } else { &mut partial };
+                if !side.contains(&key) {
+                    side.push(key);
+                }
+                continue;
+            }
+            // Next to other keys, the totals come in another order.
+            let alone = list.len() == 1 && grouping == Grouping::Plain;
+            grouping = if alone { how } else { Grouping::Sets };
+            let every = |k: &E| match key {
+                E::GroupingSets(sets) => sets.iter().all(|s| s.contains(k)),
+                _ => false,
+            };
+            open.extend(inside.into_iter().rev().map(|k| (k, whole && every(k))));
+        }
+        let always = match modifiers.is_empty() {
+            true => found.len(),
+            false => 0,
+        };
+        partial.retain(|k| !found.contains(k));
+        found.extend(partial);
+        Some((found, grouping, always))
     }
 
     /// `None` for an ORDER BY that MySQL does not have.
@@ -1911,16 +2247,35 @@ impl Lower<'_> {
             let on = match constraint {
                 ast::JoinConstraint::None => None,
                 ast::JoinConstraint::On(e) => Some(self.expr(e)),
-                ast::JoinConstraint::Using(names) => Some(Expr::And {
-                    args: names
-                        .iter()
-                        .map(|n| self.using(&last_name(n), start, middle, swap))
-                        .collect(),
-                }),
-                other => Some(unknown(
-                    "join condition is not supported",
-                    format!("{other:?}"),
-                )),
+                ast::JoinConstraint::Using(names) | ast::JoinConstraint::UsingAlias(names, _) => {
+                    Some(Expr::And {
+                        args: names
+                            .iter()
+                            .map(|n| self.using(&last_name(n), start, middle, swap))
+                            .collect(),
+                    })
+                }
+                ast::JoinConstraint::Natural => {
+                    let scope = self.scopes.last().map_or(&[][..], |s| s.as_slice());
+                    let (before, after) = scope[start..].split_at(middle - start);
+                    let known = scope[start..].iter().all(|(_, r)| self.is_known(*r));
+                    let names = |side: &[(String, RelId)]| -> BTreeSet<String> {
+                        let columns = side.iter().filter_map(|(_, r)| self.columns(*r));
+                        columns.flatten().map(str::to_string).collect()
+                    };
+                    let shared: Vec<String> =
+                        names(before).intersection(&names(after)).cloned().collect();
+                    match (known, shared.is_empty()) {
+                        (false, _) => Some(unknown("the columns to join are not known", join)),
+                        (true, true) => None,
+                        (true, false) => Some(Expr::And {
+                            args: shared
+                                .iter()
+                                .map(|n| self.using(n, start, middle, swap))
+                                .collect(),
+                        }),
+                    }
+                }
             };
             let (mut l, mut r) = if swap { (right, left) } else { (left, right) };
             if let (JoinKind::Inner, Some(on)) = (kind, &on) {
@@ -1985,6 +2340,7 @@ impl Lower<'_> {
     ) -> Op {
         let label = alias.map_or(name.to_string(), |a| a.name.value.to_lowercase());
         let rel = self.relation(label.clone(), None);
+        self.functions.insert(rel);
         let named: Vec<String> = alias
             .into_iter()
             .flat_map(|a| &a.columns)
@@ -2476,6 +2832,113 @@ impl Lower<'_> {
                 let args = self.exprs(array_exprs);
                 self.table_function("unnest", args, alias.as_ref())
             }
+            TableFactor::JsonTable {
+                json_expr,
+                columns,
+                alias,
+                ..
+            } => {
+                fn names(columns: &[ast::JsonTableColumn], out: &mut Vec<String>) {
+                    for column in columns {
+                        match column {
+                            ast::JsonTableColumn::Named(c) => out.push(c.name.value.to_lowercase()),
+                            ast::JsonTableColumn::ForOrdinality(c) => {
+                                out.push(c.value.to_lowercase())
+                            }
+                            ast::JsonTableColumn::Nested(n) => names(&n.columns, out),
+                        }
+                    }
+                }
+                let args = self.exprs([json_expr]);
+                let op = self.table_function("json_table", args, alias.as_ref());
+                if let Op::Derived { rel, .. } = &op {
+                    let mut listed = vec![];
+                    names(columns, &mut listed);
+                    self.relations[rel.0].columns = Some(listed);
+                }
+                op
+            }
+            TableFactor::Pivot {
+                table,
+                aggregate_functions,
+                value_column,
+                value_source: ast::PivotValueSource::List(values),
+                alias: Some(alias),
+                ..
+            } => {
+                self.scopes.push(vec![]);
+                let input = self.source(table, false);
+                let used = aggregate_functions
+                    .iter()
+                    .map(|f| &f.expr)
+                    .chain(value_column);
+                let used = self.exprs(used);
+                let items = self.items(&[ast::SelectItem::Wildcard(Default::default())]);
+                self.scopes.pop();
+                let columns: Columns = used.iter().flat_map(Expr::columns).collect();
+                // What is neither counted nor turned is grouped by.
+                let mut items: Vec<Item> = items
+                    .into_iter()
+                    .filter(|i| i.expr.as_column().is_none_or(|c| !columns.contains(c)))
+                    .collect();
+                let keys: Vec<Expr> = items.iter().map(|i| i.expr.clone()).collect();
+                let new = values.iter().map(|v| Item {
+                    expr: used[0].clone(),
+                    name: Some(match (&v.alias, &v.expr) {
+                        (Some(alias), _) => alias.value.to_lowercase(),
+                        (None, ast::Expr::Identifier(i)) => i.value.to_lowercase(),
+                        (None, other) => other.to_string().trim_matches('\'').to_lowercase(),
+                    }),
+                });
+                items.extend(new);
+                let aggregates = vec![used[0].clone()];
+                let body = Op::Project {
+                    input: Box::new(Op::Aggregate {
+                        input: Box::new(input),
+                        keys,
+                        aggregates,
+                        distinct: false,
+                        grouping: Grouping::Plain,
+                        always: 0,
+                    }),
+                    items,
+                };
+                self.place(body, alias, false, true, true)
+            }
+            TableFactor::Unpivot {
+                table,
+                value,
+                name,
+                columns,
+                alias: Some(alias),
+                ..
+            } => {
+                self.scopes.push(vec![]);
+                let input = self.source(table, false);
+                let turned = self.exprs(columns.iter().map(|c| &c.expr));
+                let mut items = self.items(&[ast::SelectItem::Wildcard(Default::default())]);
+                self.scopes.pop();
+                let gone: Columns = turned.iter().flat_map(Expr::columns).collect();
+                items.retain(|i| i.expr.as_column().is_none_or(|c| !gone.contains(c)));
+                for name in [name.value.to_lowercase(), value.to_string().to_lowercase()] {
+                    items.push(Item {
+                        expr: Expr::Call {
+                            name: "unpivot".into(),
+                            args: turned.clone(),
+                        },
+                        name: Some(name),
+                    });
+                }
+                let body = Op::Project {
+                    input: Box::new(input),
+                    items,
+                };
+                let mut op = self.place(body, alias, false, true, true);
+                if let Op::Derived { fence, .. } = &mut op {
+                    *fence = true;
+                }
+                op
+            }
             other => {
                 let rel = self.relation("unknown".into(), None);
                 Op::Unknown {
@@ -2584,6 +3047,18 @@ impl Lower<'_> {
                 }
                 _ => vec![],
             };
+            let mixed = |r: &RelId| self.is_known(*r) || self.functions.contains(r);
+            if !rels.is_empty() && rels.iter().all(mixed) && !rels.iter().all(|r| self.is_known(*r))
+            {
+                items.push(Item {
+                    expr: Expr::Call {
+                        name: COLUMNS.into(),
+                        args: vec![],
+                    },
+                    name: None,
+                });
+                continue;
+            }
             if rels.is_empty() || !rels.iter().all(|r| self.is_known(*r)) {
                 items.push(Item {
                     expr: unknown("cannot expand *", item),
@@ -2679,6 +3154,9 @@ impl Lower<'_> {
                     if system.contains(&name.as_str()) && !self.has_column(*rel, &name) {
                         break;
                     }
+                    if self.extra.contains(&name) && !self.has_column(*rel, &name) {
+                        break;
+                    }
                     if self.is_known(*rel) && !self.has_column(*rel, &name) {
                         return unknown("column is not in the schema", sql.to_string());
                     }
@@ -2691,6 +3169,9 @@ impl Lower<'_> {
                 }
                 (None, _) => {}
             }
+        }
+        if self.extra.contains(&name) {
+            return Expr::Call { name, args: vec![] };
         }
         let rowid = ["rowid", "oid", "_rowid_"];
         if self.catalog.rules.is_sqlite() && rowid.contains(&name.as_str()) {
@@ -2885,6 +3366,97 @@ impl Lower<'_> {
                 }
                 other => not(other),
             },
+            // Nothing is concluded from these but what the subquery reads.
+            E::AnyOp {
+                left,
+                compare_op,
+                right,
+                ..
+            }
+            | E::AllOp {
+                left,
+                compare_op,
+                right,
+            } => {
+                let word = if matches!(expr, E::AnyOp { .. }) {
+                    "any"
+                } else {
+                    "all"
+                };
+                Expr::Call {
+                    name: format!("{compare_op} {word}"),
+                    args: vec![self.expr(left), self.expr(right)],
+                }
+            }
+            E::MatchAgainst {
+                columns,
+                opt_search_modifier,
+                ..
+            } => {
+                let boolean = matches!(
+                    opt_search_modifier,
+                    Some(ast::SearchModifier::InBooleanMode)
+                );
+                let columns = columns.iter().map(|c| {
+                    let table = schema_of(c);
+                    self.column(table.as_deref(), &last_name(c), c)
+                });
+                Expr::Call {
+                    args: columns.collect(),
+                    // MyISAM does without an index in boolean mode.
+                    name: if boolean { MATCH_BOOLEAN } else { MATCH }.into(),
+                }
+            }
+            E::MemberOf(m) => Expr::Call {
+                name: "member_of".into(),
+                args: vec![self.expr(&m.value), self.expr(&m.array)],
+            },
+            E::Position { expr: what, r#in } => Expr::Call {
+                name: "position".into(),
+                args: vec![self.expr(what), self.expr(r#in)],
+            },
+            E::Overlay {
+                expr: arg,
+                overlay_what,
+                overlay_from,
+                overlay_for,
+            } => {
+                let mut args = self.exprs([&**arg, &**overlay_what, &**overlay_from]);
+                args.extend(self.exprs(overlay_for.as_deref()));
+                Expr::Call {
+                    name: "overlay".into(),
+                    args,
+                }
+            }
+            E::Prefixed { value, .. } => self.expr(value),
+            E::IsNormalized { expr: arg, .. } => Expr::Call {
+                name: "is_normalized".into(),
+                args: vec![self.expr(arg)],
+            },
+            E::CompoundFieldAccess { root, access_chain } => {
+                let mut args = vec![self.expr(root)];
+                for access in access_chain {
+                    use ast::Subscript as S;
+                    if let ast::AccessExpr::Subscript(subscript) = access {
+                        let bounds = match subscript {
+                            S::Index { index } => vec![index],
+                            S::Slice {
+                                lower_bound,
+                                upper_bound,
+                                stride,
+                            } => {
+                                let bounds = [lower_bound, upper_bound, stride];
+                                bounds.into_iter().flatten().collect()
+                            }
+                        };
+                        args.extend(self.exprs(bounds));
+                    }
+                }
+                Expr::Call {
+                    name: "part_of".into(),
+                    args,
+                }
+            }
             E::IsNotDistinctFrom(left, right) => Expr::Compare {
                 op: CompareOp::NullSafeEq,
                 left: self.boxed(left),
@@ -3190,7 +3762,19 @@ impl Lower<'_> {
                     list.duplicate_treatment,
                     Some(ast::DuplicateTreatment::Distinct)
                 );
-                for arg in &list.args {
+                for (i, arg) in list.args.iter().enumerate() {
+                    let word = matches!(
+                        arg,
+                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(
+                            ast::Expr::Identifier(_)
+                        ))
+                    );
+                    let unit = WITH_UNIT.contains(&name.as_str());
+                    let sequence = ["nextval", "lastval", "setval"].contains(&name.as_str())
+                        && self.catalog.rules.is_mysql();
+                    if i == 0 && word && (unit || sequence) {
+                        continue;
+                    }
                     match arg {
                         ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
                             args.push(self.expr(e))
@@ -3213,7 +3797,8 @@ impl Lower<'_> {
                         ast::FunctionArgumentClause::OrderBy(keys) => {
                             args.extend(keys.iter().map(|k| self.expr(&k.expr)))
                         }
-                        ast::FunctionArgumentClause::Separator(_) => {}
+                        ast::FunctionArgumentClause::Separator(_)
+                        | ast::FunctionArgumentClause::Limit(_) => {}
                         _ => return unknown("unsupported argument", f),
                     }
                 }
@@ -3336,6 +3921,7 @@ fn output_names(query: &Op) -> Option<Vec<String>> {
         (Some(name), _) => Some(name.clone()),
         (None, Expr::Column(c)) => Some(c.name.clone()),
         (None, Expr::Unknown { .. }) => None,
+        (None, Expr::Call { name, .. }) if name == COLUMNS => None,
         // Reachable only by quoting the text of the expression.
         (None, _) => Some(String::new()),
     };
@@ -3430,6 +4016,7 @@ fn push_into(query: &mut Op, predicate: &Expr, names: &[String], used: &[usize],
     let mut allowed = items.len() == names.len();
     input.walk(&mut |op| match op {
         Op::Limit { .. } | Op::Unknown { .. } => allowed = false,
+        Op::Aggregate { grouping, .. } if !grouping.is_plain() => allowed = false,
         Op::Aggregate { keys, .. } => {
             allowed &= used.iter().all(|i| {
                 let key = items.get(*i).and_then(|i| i.expr.as_column());
@@ -3515,6 +4102,29 @@ fn is_default(expr: &ast::Expr) -> bool {
         _ => false,
     }
 }
+
+/// Name of the calls that stand for `MATCH (a) AGAINST ('x')`.
+pub const MATCH: &str = "match_against";
+pub const MATCH_BOOLEAN: &str = "match_against_boolean";
+
+/// Stands for GROUPING SETS where the parser takes only functions.
+const GROUPING_SETS: &str = "weir_grouping_sets";
+
+/// Columns that nothing is known about, from `x.*` over a function.
+const COLUMNS: &str = "*";
+
+/// Units of time, which SQL Server and MySQL take as a bare word.
+const WITH_UNIT: &[&str] = &[
+    "dateadd",
+    "datediff",
+    "datediff_big",
+    "datename",
+    "datepart",
+    "datetrunc",
+    "date_bucket",
+    "timestampadd",
+    "timestampdiff",
+];
 
 /// Name of the call that stands for `(a, b)`.
 pub const ROW: &str = "row";

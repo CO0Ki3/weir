@@ -118,7 +118,10 @@ def generate(rng):
             head = "distinct top 3 " + ", ".join(f"{c} e{i}" for i, c in enumerate([extra] + [o.split()[0] for o in order]))
     if not head.startswith("distinct"):
         head = "top 3 " + head
-    tail = (f" group by {', '.join(group)}" if group else "") + (f" order by {', '.join(order)}" if order else "")
+    keys = ", ".join(group)
+    if group and rng.random() < 0.2:
+        keys = rng.choice([f"rollup ({keys})", f"cube ({keys})", f"grouping sets (({keys}), ())", f"{group[0]}, rollup ({keys})"])
+    tail = (f" group by {keys}" if group else "") + (f" order by {', '.join(order)}" if order else "")
     return dict(source=source, group=group, rels=rels, sql=f"select {head} from {source}{tail}")
 
 

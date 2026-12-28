@@ -41,7 +41,7 @@ def rows(rng):
     return "\n".join(out + ["analyze table t1, t2, t3;"])
 
 
-def generate(rng):
+def generate(rng, mariadb):
     rels = [(rng.choice(list(COLUMNS)), f"r{i}") for i in range(rng.choice([1, 2, 2, 3]))]
     column = lambda pool: (lambda r: f"{r[1]}.{rng.choice(COLUMNS[r[0]])}")(rng.choice(pool))
 
@@ -115,7 +115,9 @@ def generate(rng):
     elif not group and rng.random() < 0.2:
         # MySQL wants the sort keys of a DISTINCT query among its columns.
         head = "distinct " + ", ".join([extra] + [o.split()[0] for o in order])
-    tail = (f" group by {', '.join(group)}" if group else "") + (f" order by {', '.join(order)}" if order else "")
+    # MariaDB does not take both ROLLUP and ORDER BY.
+    totals = " with rollup" if group and rng.random() < 0.15 and not (mariadb and order) else ""
+    tail = (f" group by {', '.join(group)}{totals}" if group else "") + (f" order by {', '.join(order)}" if order else "")
     return dict(source=source, group=group, extra=extra, order=order, rels=rels,
                 sql=f"select {head} from {source}{tail} limit 3", head=head, tail=tail)
 
@@ -139,7 +141,7 @@ def main():
     mariadb = args.database == "mariadb"
     rng = random.Random(args.seed)
     database = f"weir_fuzz_{args.seed}"
-    queries = [generate(rng) for _ in range(args.count)]
+    queries = [generate(rng, mariadb) for _ in range(args.count)]
 
     subprocess.run(["cargo", "build", "--quiet"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:

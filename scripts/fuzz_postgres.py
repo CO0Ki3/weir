@@ -112,7 +112,10 @@ def generate(rng):
         head = ", ".join([extra] + windows)
     elif not group and rng.random() < 0.2:
         head = "distinct " + ", ".join([extra] + [o.split()[0] for o in order])
-    tail = (f" group by {', '.join(group)}" if group else "") + (f" order by {', '.join(order)}" if order else "")
+    keys = ", ".join(group)
+    if group and rng.random() < 0.2:
+        keys = rng.choice([f"rollup ({keys})", f"cube ({keys})", f"grouping sets (({keys}), ())", f"grouping sets (({keys}), ({group[0]}))", f"{group[0]}, rollup ({keys})"])
+    tail = (f" group by {keys}" if group else "") + (f" order by {', '.join(order)}" if order else "")
     return dict(source=source, group=group, rels=rels, sql=f"select {head} from {source}{tail} limit 3")
 
 

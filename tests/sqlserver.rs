@@ -212,10 +212,7 @@ fn what_drivers_send() {
     ] {
         assert!(codes(sql).is_empty(), "{sql}: {:?}", codes(sql));
     }
-    assert_eq!(
-        codes("select a, count(*) from t group by rollup(a)"),
-        ["not-understood"]
-    );
+    assert!(codes("select a, count(*) from t group by rollup(a)").is_empty());
     assert_eq!(
         codes(
             "merge t using (values (1)) as i (a) on 1 = 0 when not matched then insert (a) values (i.a);"

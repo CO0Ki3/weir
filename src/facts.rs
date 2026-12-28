@@ -126,11 +126,15 @@ fn simplify(
             keys,
             aggregates,
             distinct,
+            grouping,
+            always,
         } => Op::Aggregate {
             input: Box::new(simplify(input, &BTreeMap::new(), cx, found)),
             keys: keys.clone(),
             aggregates: aggregates.clone(),
             distinct: *distinct,
+            grouping: *grouping,
+            always: *always,
         },
         Op::Sort { input, keys } => Op::Sort {
             input: Box::new(simplify(input, rejected, cx, found)),

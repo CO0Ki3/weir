@@ -3,6 +3,7 @@
 use crate::catalog::{Index, Method, TypeClass};
 use crate::facts::{Context, Facts, simplify_joins};
 use crate::lower::ROW;
+use crate::lower::{MATCH, MATCH_BOOLEAN};
 use crate::plan::*;
 use crate::print;
 use crate::rules::Other;
@@ -111,6 +112,13 @@ fn collect(root: &Op, cx: &Context, found: &mut Vec<Block>) {
     });
 }
 
+/// A search that a full-text index answers. Whether there is one is known only
+/// for MySQL, which rejects the query without it.
+fn is_full_text(expr: &Expr) -> bool {
+    let names = [MATCH, MATCH_BOOLEAN, "contains", "freetext"];
+    matches!(expr, Expr::Call { name, .. } if names.contains(&name.as_str()))
+}
+
 /// Access to the tables of one FROM clause. Expects simplified joins.
 /// Empty if a condition is not understood, since it might use an index.
 pub fn of_block(root: &Op, cx: &Context) -> Block {
@@ -140,6 +148,9 @@ pub fn of_block(root: &Op, cx: &Context) -> Block {
             {
                 let columns = expr.columns().into_iter().filter(|c| c.rel == *rel);
                 restricted.extend(columns);
+                if is_full_text(expr) {
+                    merged.insert(*rel);
+                }
                 if let Expr::Or { args } = expr
                     && args.iter().all(|a| leads(a, *rel, &own, cx))
                 {

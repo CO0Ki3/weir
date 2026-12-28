@@ -4,7 +4,7 @@
 use crate::access;
 use crate::catalog::{Catalog, Column, Index, Method, Table, TypeClass};
 use crate::facts::{Columns, Context, Facts, simplify_joins};
-use crate::lower::ROW;
+use crate::lower::{MATCH, ROW};
 use crate::plan::*;
 use crate::print;
 use crate::rules::{Other, Rules, WIDE};
@@ -425,6 +425,7 @@ impl Reporter<'_> {
                 let message = format!("{reason}: `{sql}`");
                 self.add(Severity::Unknown, "not-understood", message, vec![]);
             }
+            Expr::Call { name, args } if name == MATCH => self.full_text(args),
             Expr::Scalar { query } => self.correlated(query),
             Expr::Or { args } if filters => self.or(expr, args),
             Expr::Like { arg, pattern } if filters && arg.as_column().is_some() => {
@@ -456,6 +457,23 @@ impl Reporter<'_> {
         }
         if let Some(query) = expr.subquery() {
             self.query(query);
+        }
+    }
+
+    /// MATCH (a, b) AGAINST needs an index on exactly these columns.
+    fn full_text(&mut self, columns: &[Expr]) {
+        let columns: Option<Vec<&ColumnRef>> = columns.iter().map(Expr::as_column).collect();
+        let Some(columns) = columns else { return };
+        let Some(table) = columns.first().and_then(|c| self.cx.table(c.rel)) else {
+            return;
+        };
+        let wanted: BTreeSet<&String> = columns.iter().map(|c| &c.name).collect();
+        let mut indexes = table.fulltext.iter();
+        if !indexes.any(|i| i.iter().collect::<BTreeSet<_>>() == wanted) {
+            let names: Vec<&str> = wanted.iter().map(|n| n.as_str()).collect();
+            let message = format!("no FULLTEXT index is on exactly ({})", names.join(", "));
+            let notes = vec![format!("{} rejects this query", self.database())];
+            self.add(Severity::Warning, "missing-index", message, notes);
         }
     }
 
@@ -585,14 +603,16 @@ impl Reporter<'_> {
                 input,
                 keys,
                 distinct,
+                grouping,
+                always,
                 ..
             } = op
             {
-                found = Some((input, keys, *distinct));
+                found = Some((input, keys, *distinct, *grouping, *always));
             }
         });
         // `walk` goes top down, so this is the innermost one, whose input is plain rows.
-        let Some((input, keys, distinct)) = found else {
+        let Some((input, keys, distinct, grouping, always)) = found else {
             return;
         };
         let facts = Facts::of(input, &self.cx);
@@ -609,8 +629,10 @@ impl Reporter<'_> {
                 multiplied |= op.exprs().iter().any(|e| self.cx.catalog.may_multiply(e));
             }
         });
-        let redundant =
-            !multiplied && !keys.is_empty() && facts.is_unique(&columns, input, &self.cx);
+        let redundant = !multiplied
+            && grouping.is_plain()
+            && !keys.is_empty()
+            && facts.is_unique(&columns, input, &self.cx);
         if redundant && !self.cx.is_shared(input) {
             let message = format!("{clause} does nothing: every group has exactly one row");
             let mut notes = vec!["proved from the unique keys and the join conditions".into()];
@@ -639,7 +661,12 @@ impl Reporter<'_> {
         let fixed = if !rules.group_by_key {
             columns.clone()
         } else if strict {
-            self.fixed_by_primary_keys(&columns, input)
+            // A key that some totals leave out fixes nothing there.
+            let whole = keys
+                .iter()
+                .take(always)
+                .filter_map(|k| k.as_column().cloned());
+            &self.fixed_by_primary_keys(&whole.collect(), input) | &columns
         } else {
             facts.closure(&columns)
         };
@@ -734,7 +761,9 @@ impl Reporter<'_> {
         if let [(keys, distinct)] = aggregates.as_slice() {
             let columns: Columns = keys.iter().filter_map(|k| k.as_column().cloned()).collect();
             let multiplied = keys.iter().any(|k| self.cx.catalog.may_multiply(k));
-            let removable = !keys.is_empty() && !multiplied && !self.cx.is_shared(source);
+            let plain = !matches!(&**input, Op::Sort { input, .. } if has_totals(input))
+                && !has_totals(input);
+            let removable = plain && !keys.is_empty() && !multiplied && !self.cx.is_shared(source);
             if removable && facts.is_unique(&columns, source, &self.cx) {
                 let clause = if *distinct { "DISTINCT" } else { "GROUP BY" };
                 let sort: Vec<SortKey> = sort.iter().map(ungroup).collect();
@@ -771,6 +800,7 @@ impl Reporter<'_> {
         let mut source = below;
         let mut aggregates = vec![];
         let mut plain_group = false;
+        let mut grouping: Option<(Grouping, &Vec<Expr>)> = None;
         loop {
             match source {
                 Op::Aggregate {
@@ -778,7 +808,12 @@ impl Reporter<'_> {
                     keys,
                     distinct,
                     aggregates: computed,
+                    grouping: how,
+                    ..
                 } => {
+                    if !how.is_plain() {
+                        grouping = Some((*how, keys));
+                    }
                     aggregates.push((keys, *distinct));
                     plain_group = !keys.is_empty() && computed.is_empty();
                     source = input;
@@ -793,6 +828,16 @@ impl Reporter<'_> {
         let computed = sort.iter().map(|k| &k.expr).chain(outputs.iter().copied());
         let windows: Vec<&Expr> = computed.flat_map(Expr::windows).collect();
         let order = match aggregates.as_slice() {
+            _ if grouping.is_some() => {
+                let (how, keys) = grouping.expect("just checked");
+                self.with_totals(
+                    source,
+                    &facts,
+                    how,
+                    keys,
+                    sort.is_empty() && windows.is_empty(),
+                )
+            }
             _ if !windows.is_empty() => self.windowed(source, &facts, sort, &windows, &aggregates),
             [] => match self.through(source, sort) {
                 Some(order) => order,
@@ -830,6 +875,36 @@ impl Reporter<'_> {
             source,
             facts,
         }
+    }
+
+    /// How groups come in that have totals between them. `alone` if nothing
+    /// sorts them afterwards.
+    fn with_totals(
+        &self,
+        source: &Op,
+        facts: &Facts,
+        how: Grouping,
+        keys: &[Expr],
+        alone: bool,
+    ) -> Order {
+        let clause = if how == Grouping::Rollup {
+            "ROLLUP"
+        } else {
+            "GROUPING SETS"
+        };
+        if !alone {
+            return Order::Blocked(format!("the totals of {clause} are sorted in at the end"));
+        }
+        // PostgreSQL hashes all rows for the grand total.
+        if how == Grouping::Sets || self.cx.catalog.rules.is_postgres() {
+            return Order::Blocked(format!("{clause} groups every matching row several times"));
+        }
+        let keys = keys.iter().map(|k| SortKey {
+            expr: k.clone(),
+            desc: false,
+            nulls_first: !self.cx.catalog.rules.nulls_last,
+        });
+        self.order(source, facts, &keys.collect::<Vec<_>>(), None)
     }
 
     /// The order of a subquery with window functions, asked for from outside.
@@ -1493,6 +1568,14 @@ fn has_aggregate(op: &Op) -> bool {
     match op {
         Op::Aggregate { .. } => true,
         Op::Filter { input, .. } => has_aggregate(input),
+        _ => false,
+    }
+}
+
+fn has_totals(op: &Op) -> bool {
+    match op {
+        Op::Aggregate { grouping, .. } => !grouping.is_plain(),
+        Op::Filter { input, .. } => has_totals(input),
         _ => false,
     }
 }

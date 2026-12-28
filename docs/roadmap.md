@@ -29,6 +29,7 @@ the SQL that reached it.
 | Derived tables, UNION and common table expressions | Done, recursive ones too |
 | Window functions | Done |
 | Views | Done |
+| ROLLUP, CUBE and GROUPING SETS | Done |
 | Row counts from production | Not designed |
 
 ## Schema map
