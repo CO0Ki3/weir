@@ -7,7 +7,7 @@ use crate::facts::Context;
 use crate::ignore::Ignores;
 use crate::plan::{RelId, Statement};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Change {
@@ -250,18 +250,38 @@ pub enum Match<'a> {
     Added,
 }
 
-pub fn find<'a>(new: &Statement, old: &'a [Statement]) -> Match<'a> {
-    let same = || old.iter().filter(|o| o.fingerprint == new.fingerprint);
-    // The same text can come with several types of parameters and names.
-    let closeness = |o: &&Statement| (o.params != new.params, o.name != new.name);
-    if let Some(same) = same().min_by_key(closeness) {
-        return Match::Same(same);
+/// The queries of the old side, to look up.
+pub struct Queries<'a> {
+    by_text: HashMap<&'a str, Vec<&'a Statement>>,
+    by_name: HashMap<&'a str, &'a Statement>,
+}
+
+impl<'a> Queries<'a> {
+    pub fn new(old: &'a [Statement]) -> Queries<'a> {
+        let mut found = Queries {
+            by_text: HashMap::new(),
+            by_name: HashMap::new(),
+        };
+        for o in old {
+            found.by_text.entry(&o.fingerprint).or_default().push(o);
+            if let Some(name) = &o.name {
+                found.by_name.entry(name).or_insert(o);
+            }
+        }
+        found
     }
-    let named = new
-        .name
-        .as_ref()
-        .and_then(|n| old.iter().find(|o| o.name.as_ref() == Some(n)));
-    named.map_or(Match::Added, Match::Renewed)
+
+    pub fn find(&self, new: &Statement) -> Match<'a> {
+        let same = self.by_text.get(new.fingerprint.as_str());
+        // The same text can come with several types of parameters and names.
+        let closeness = |o: &&&Statement| (o.params != new.params, o.name != new.name);
+        if let Some(same) = same.and_then(|s| s.iter().min_by_key(closeness)) {
+            return Match::Same(same);
+        }
+        let name = new.name.as_deref();
+        let named = name.and_then(|n| self.by_name.get(n));
+        named.map_or(Match::Added, |o| Match::Renewed(o))
+    }
 }
 
 /// Problems of a rewritten query that its old version did not have. Tables and

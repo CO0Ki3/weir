@@ -253,7 +253,7 @@ fn branches_go_by_their_test() {
     let worse = |new: &[weir::plan::Statement]| {
         let mut worse = vec![];
         for s in new {
-            let change = match weir::diff::find(s, &old) {
+            let change = match weir::diff::Queries::new(&old).find(s) {
                 weir::diff::Match::Same(o) => {
                     weir::diff::compare((o, &catalog), (s, &catalog), &Default::default())
                 }

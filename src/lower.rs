@@ -4,6 +4,7 @@ use crate::catalog::{Catalog, Column, Table, TypeClass, View, classify};
 use crate::origin;
 use crate::plan::*;
 use crate::rules::{Engine, Rules, WIDE};
+use crate::shape::Values;
 use sqlparser::ast::{self, BinaryOperator as Bin, SetExpr, TableFactor, UnaryOperator};
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
@@ -1172,19 +1173,19 @@ impl Chunk {
         self.comments().filter_map(read).collect()
     }
 
-    /// The values in the text.
-    pub fn values(&self) -> Vec<String> {
-        let tokens = self.tokens.iter().map(|t| &t.token);
-        let value = |t: &&Token| {
-            matches!(
-                t,
-                Token::Number(..)
-                    | Token::SingleQuotedString(_)
-                    | Token::DoubleQuotedString(_)
-                    | Token::NationalStringLiteral(_)
-            )
-        };
-        tokens.filter(value).map(|t| t.to_string()).collect()
+    /// Tells the values in the text apart from others.
+    pub fn values(&self) -> u64 {
+        let mut values = Values::default();
+        for t in &self.tokens {
+            match &t.token {
+                Token::Number(text, _) => values.number(text),
+                Token::SingleQuotedString(text)
+                | Token::DoubleQuotedString(text)
+                | Token::NationalStringLiteral(text) => values.text(text),
+                _ => {}
+            }
+        }
+        values.finish()
     }
 
     /// Whether it has an `IN` with more than one value.

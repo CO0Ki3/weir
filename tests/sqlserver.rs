@@ -1,6 +1,6 @@
 use weir::analyze::analyze;
 use weir::catalog::Catalog;
-use weir::diff::{Match, compare, find};
+use weir::diff::{Match, Queries, compare};
 use weir::lower::lower_script;
 use weir::rules::SQLSERVER;
 
@@ -247,7 +247,9 @@ fn same_text_with_two_types_of_parameters() {
     let catalog = Catalog::read(SCHEMA, &SQLSERVER).unwrap();
     let statements = lower_script(file, "q.sql", &catalog).unwrap();
     for s in &statements {
-        assert!(matches!(find(s, &statements), Match::Same(o) if o.params == s.params));
+        assert!(
+            matches!(Queries::new(&statements).find(s), Match::Same(o) if o.params == s.params)
+        );
     }
 }
 

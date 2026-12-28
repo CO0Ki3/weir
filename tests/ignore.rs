@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use weir::analyze::{CODES, analyze};
 use weir::catalog::Catalog;
-use weir::diff::{Change, Match, compare, compare_rewritten, find, problems};
+use weir::diff::{Change, Match, Queries, compare, compare_rewritten, problems};
 use weir::ignore::Ignores;
 use weir::lower::lower_script;
 use weir::plan::Statement;
@@ -226,7 +226,7 @@ fn an_ignored_problem_does_not_excuse_another() {
             .is_empty()
     );
     assert!(matches!(
-        find(small.0, std::slice::from_ref(large.0)),
+        Queries::new(std::slice::from_ref(large.0)).find(small.0),
         Match::Renewed(_)
     ));
     assert_eq!(
@@ -394,7 +394,7 @@ fn renamed(old: &[&str], new: &[&str], config: &str) -> (Vec<String>, Vec<String
     ] {
         let old = all(old, sql);
         for s in all(new, sql) {
-            let Match::Same(o) = find(&s, &old) else {
+            let Match::Same(o) = Queries::new(&old).find(&s) else {
                 panic!("the text is the same")
             };
             let change = compare((o, &catalog), (&s, &catalog), &config);

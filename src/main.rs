@@ -5,7 +5,8 @@ use weir::plan::Statement;
 use weir::rules::{MYSQL, Rules};
 use weir::suggest::Suggester;
 use weir::{
-    analyze, catalog::Catalog, collect, diff, ignore::Ignores, lower, map, map::Map, mybatis, print,
+    analyze, catalog::Catalog, collect::Collector, diff, ignore::Ignores, lower, map, map::Map,
+    mybatis, print,
 };
 
 const USAGE: &str = "\
@@ -298,13 +299,14 @@ fn draw(args: Args) -> Result<ExitCode, String> {
 
 fn collect(args: Args) -> Result<ExitCode, String> {
     let rules = args.database.unwrap_or(&MYSQL);
-    // A log can hold binary values, which are not valid UTF-8.
-    let read = |path: &String| match std::fs::read(path) {
-        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
-        Err(e) => Err(format!("{path}: {e}")),
-    };
-    let logs = args.files.iter().map(read).collect::<Result<Vec<_>, _>>()?;
-    let found = collect::collect(&logs, rules);
+    let mut collector = Collector::new(rules);
+    for path in &args.files {
+        let error = |e: std::io::Error| format!("{path}: {e}");
+        let log = std::fs::File::open(path).map_err(error)?;
+        let log = std::io::BufReader::with_capacity(1 << 16, log);
+        collector.read(log).map_err(error)?;
+    }
+    let found = collector.finish();
     for query in &found.queries {
         println!("{query};\n");
     }
@@ -377,6 +379,7 @@ fn compare(args: Args) -> Result<ExitCode, String> {
             lower_all(&args.files, &after)?,
         ),
     };
+    let known = diff::Queries::new(&old);
     let mut queries = vec![];
     let mut added = vec![];
     let mut ignored = vec![];
@@ -384,7 +387,7 @@ fn compare(args: Args) -> Result<ExitCode, String> {
         let side = (statement, &after);
         let found = match separate {
             None => diff::Match::Same(&old[i]),
-            Some(_) => diff::find(statement, &old),
+            Some(_) => known.find(statement),
         };
         let mut change = match found {
             diff::Match::Same(o) => diff::compare((o, &before), side, &ignores),

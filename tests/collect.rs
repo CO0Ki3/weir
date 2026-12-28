@@ -1,6 +1,6 @@
 use weir::catalog::Catalog;
 use weir::collect::collect;
-use weir::diff::{Match, find};
+use weir::diff::{Match, Queries};
 use weir::lower::lower_script;
 use weir::rules::{MARIADB, MYSQL, POSTGRESQL, SQLSERVER};
 
@@ -90,9 +90,9 @@ fn queries_are_matched_by_text_and_then_by_name() {
     let old = lower("select a from t where b = 1; -- name: recent\nselect a from t;");
     let new =
         lower("select a from t where b = 2; -- name: recent\nselect a, b from t; select c from t;");
-    assert!(matches!(find(&new[0], &old), Match::Same(o) if o.loc.line == 1));
-    assert!(matches!(find(&new[1], &old), Match::Renewed(o) if o.loc.line == 2));
-    assert!(matches!(find(&new[2], &old), Match::Added));
+    assert!(matches!(Queries::new(&old).find(&new[0]), Match::Same(o) if o.loc.line == 1));
+    assert!(matches!(Queries::new(&old).find(&new[1]), Match::Renewed(o) if o.loc.line == 2));
+    assert!(matches!(Queries::new(&old).find(&new[2]), Match::Added));
 }
 
 /// Entries of PostgreSQL 17 without the fields that are not read.

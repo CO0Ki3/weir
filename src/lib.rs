@@ -4,7 +4,7 @@
 //! `facts` derives keys and functional dependencies, `access` finds usable indexes,
 //! `analyze` reports diagnostics, `diff` compares them across two schemas, and
 //! `ignore` holds those that people know not to matter. `suggest` finds indexes
-//! that solve one.
+//! that solve one. `shape` tells the statements of a log apart quickly.
 
 pub mod access;
 pub mod analyze;
@@ -21,4 +21,5 @@ pub mod plan;
 pub mod postgres;
 pub mod print;
 pub mod rules;
+pub mod shape;
 pub mod suggest;
