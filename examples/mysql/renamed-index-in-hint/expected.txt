@@ -1,0 +1,6 @@
+query.sql:2 got worse
+  select id from orders force index (idx_user_created) where user_id = 7
++ warning[missing-index]: index hint names `idx_user_created`, which does not exist
+  - MySQL rejects this query
+
+1 queries compared, 1 got worse

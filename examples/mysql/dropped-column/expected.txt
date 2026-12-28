@@ -1,0 +1,10 @@
+schema changes
+  column orders.paid_at was dropped
+
+query.sql:2 got worse
+  select id, paid_at from orders where id = 7
+  column orders.paid_at was dropped
++ unknown[not-understood]: cannot resolve column: `paid_at`
+
+1 queries compared, 1 got worse
+1 not fully understood, so problems there can be missed

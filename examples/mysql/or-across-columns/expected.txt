@@ -1,0 +1,12 @@
+query loc("query.sql:2") {
+  %0 = scan @orders as orders
+  %1 = filter %0, orders.created_at >= '2026-01-01' or orders.paid_at >= '2026-01-01'
+  %2 = project %1, [orders.id]
+}
+
+warning[full-scan]: no index can narrow the read of `orders`
+  - no index narrows the first read by: orders.created_at, orders.paid_at
+
+warning[or-across-columns]: OR over different columns: orders.created_at | orders.paid_at
+  - not every branch has an index, so this only filters rows after they are read
+

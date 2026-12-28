@@ -1,0 +1,12 @@
+query loc("query.sql:2") {
+  %0 = scan @users as u
+  %1 = scan @orders as o
+  %2 = join left %0, %1 on o.user_id = u.id
+  %3 = filter %2, u.id = 7 and o.status = 'PAID'
+  %4 = project %3, [u.id, o.id]
+}
+
+warning[outer-join-nullified]: LEFT JOIN on `o` behaves as an INNER JOIN
+  - `o.status = 'PAID'` is never true for a row without a match
+  - if unmatched rows should be kept, move that condition into ON
+

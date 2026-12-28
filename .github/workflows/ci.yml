@@ -38,10 +38,10 @@ jobs:
       - run: timeout 60 bash -c 'until docker exec db mysql -h127.0.0.1 -e "select 1"; do sleep 1; done'
       - name: Migrate and test both sides
         run: |
-          mvn -q -B -f examples/hibernate-liquibase compile
+          mvn -q -B -f examples/apps/hibernate-liquibase compile
           for side in base branch; do
             docker exec db mysql -e "create database $side; set global general_log_file = '/var/lib/mysql/$side.log'; set global general_log = on"
-            mvn -q -B -f examples/hibernate-liquibase exec:java "-Dexec.args=jdbc:mysql://127.0.0.1:3306/$side $side"
+            mvn -q -B -f examples/apps/hibernate-liquibase exec:java "-Dexec.args=jdbc:mysql://127.0.0.1:3306/$side $side"
             docker exec db mysql -e "set global general_log = off"
             docker exec db cat "/var/lib/mysql/$side.log" > "$side.log"
             docker exec db mysqldump --no-data "$side" > "$side.sql"

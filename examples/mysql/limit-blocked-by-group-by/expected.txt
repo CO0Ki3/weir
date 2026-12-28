@@ -1,0 +1,11 @@
+query loc("query.sql:2") {
+  %0 = scan @orders as orders
+  %1 = aggregate %0, keys [orders.user_id], [sum(orders.total), sum(orders.total)]
+  %2 = sort %1, [sum(orders.total) desc]
+  %3 = limit %2, 10
+  %4 = project %3, [orders.user_id, sum(orders.total) as spent]
+}
+
+warning[limit-not-bounding]: LIMIT 10 does not bound the rows read
+  - every row is needed to sort by `sum(orders.total)`
+

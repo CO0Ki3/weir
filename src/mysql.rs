@@ -217,6 +217,14 @@ impl Chunk {
         out.join(" ")
     }
 
+    /// The text without comments in front of it.
+    fn without_heading(&self) -> String {
+        let blank = |t: &&TokenWithSpan| matches!(t.token, Token::Whitespace(_));
+        let tokens = self.tokens.iter().skip_while(blank);
+        let text: String = tokens.map(|t| t.token.to_string()).collect();
+        text.trim().to_string()
+    }
+
     pub fn text(&self) -> String {
         self.tokens
             .iter()
@@ -265,7 +273,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
             };
             let text = chunk.text();
             let (name, fingerprint) = (chunk.name(), chunk.fingerprint());
-            let sql = text.clone();
+            let sql = chunk.without_heading();
             let mut lower = Lower {
                 catalog,
                 relations: vec![],

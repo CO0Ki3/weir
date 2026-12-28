@@ -1,0 +1,14 @@
+query loc("query.sql:2") {
+  %0 = scan @orders as o
+  %1 = scan @payments as p
+  %2 = join inner %0, %1 on p.order_id = o.id
+  %3 = aggregate %2, keys [p.id], [max(p.amount)]
+  %4 = sort %3, [o.id desc]
+  %5 = limit %4, 20
+  %6 = project %5, [o.id, max(p.amount)]
+}
+
+warning[redundant-aggregate]: GROUP BY does nothing: every group has exactly one row
+  - proved from the unique keys and the join conditions
+  - without it, max(x), min(x) and sum(x) are just x
+

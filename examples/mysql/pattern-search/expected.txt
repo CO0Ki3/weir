@@ -1,0 +1,25 @@
+query loc("query.sql:2") {
+  %0 = scan @products as products
+  %1 = filter %0, products.name like '%lamp'
+  %2 = project %1, [products.id]
+}
+
+warning[full-scan]: no index can narrow the read of `products`
+  - no index narrows the first read by: products.name
+
+warning[unindexable-pattern]: `products.name like '%lamp'` cannot use a plain index
+  - a pattern that starts with a wildcard cannot narrow a B-tree range, so it is evaluated on every row the other conditions leave
+
+query loc("query.sql:4") {
+  %0 = scan @products as products
+  %1 = filter %0, products.name regexp '(desk|floor) lamp'
+  %2 = project %1, [products.id]
+}
+
+warning[full-scan]: no index can narrow the read of `products`
+  - no index narrows the first read by: products.name
+
+warning[unindexable-pattern]: `products.name regexp '(desk|floor) lamp'` cannot use a plain index
+  - a regular expression cannot narrow a B-tree range, so it is evaluated on every row the other conditions leave
+  - each evaluation is also far costlier than a comparison
+

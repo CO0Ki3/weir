@@ -2,9 +2,6 @@ use weir::analyze::{Diagnostic, Severity, analyze};
 use weir::catalog::Catalog;
 use weir::{mysql, print};
 
-const RECRUIT: &str = include_str!("../examples/recruit/schema.sql");
-const QUERY: &str = include_str!("../examples/recruit/query.sql");
-
 const SHOP: &str = "
 CREATE TABLE users (
   id bigint NOT NULL PRIMARY KEY,
@@ -44,34 +41,18 @@ fn find<'a>(diagnostics: &'a [Diagnostic], code: &str) -> &'a Diagnostic {
 }
 
 #[test]
-fn applicant_list() {
-    let found = run(RECRUIT, QUERY);
-    let codes: Vec<_> = found.iter().map(|d| d.code).collect();
-    assert_eq!(
-        codes,
-        [
-            "limit-not-bounding",
-            "redundant-aggregate",
-            "outer-join-nullified",
-            "or-across-columns",
-            "correlated-subquery",
-        ]
-    );
+fn removing_a_redundant_group_by_can_bound_the_limit() {
+    let schema = "create table a (id int primary key, x int);
+        create table b (id int primary key, a_id int not null);";
+    let sql = "select a.id from a join b on b.a_id = a.id group by b.id order by a.id desc limit 5";
+    let found = run(schema, sql);
     let limit = find(&found, "limit-not-bounding");
     assert!(
         limit.notes[1].contains("reading `a` first through PRIMARY"),
         "{limit}"
     );
-}
-
-#[test]
-fn applicant_list_with_tiebreaker_still_sorts() {
     // Checked on MySQL 8.4: a second key from another table brings the sort back.
-    let sql = QUERY.replace(
-        "a.application_id desc",
-        "a.application_id desc, s.review_sector_id",
-    );
-    let found = run(RECRUIT, &sql);
+    let found = run(schema, &sql.replace("a.id desc", "a.id desc, b.id"));
     let limit = find(&found, "limit-not-bounding");
     assert!(
         limit.notes[1].contains("removing it is not enough"),

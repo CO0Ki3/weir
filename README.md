@@ -57,7 +57,7 @@ Turn on the general log of the MySQL server that the tests use, and this extract
 every distinct statement from it. That works for any language and ORM. It misses
 queries that no test runs, and it does not know which line of code sent a query.
 
-`examples/hibernate-liquibase` is an application to try it with.
+`examples/apps/hibernate-liquibase` is an application to try it with.
 
 ## Running on pull requests
 
@@ -105,14 +105,16 @@ foreign keys. If query files are given, joins on a unique key add more, marked a
 ## Checking queries
 
 ```
-cargo run -- check --schema examples/recruit/schema.sql examples/recruit/query.sql
+cd examples/mysql/limit-blocked-by-sort
+weir check --schema schema.sql query.sql
 ```
 
 ```
-warning[limit-not-bounding]: LIMIT 30 does not bound the rows read
-  - all matching rows are grouped by `s.review_sector_id` and then sorted by `a.application_id` before the first row is returned
-  - GROUP BY is redundant; without it, reading `a` first through PRIMARY gives this order and can stop early (check EXPLAIN: the optimizer may need a join-order hint)
+warning[limit-not-bounding]: LIMIT 20 does not bound the rows read
+  - all matching rows are sorted by `u.email`, `o.created_at` first: no single index spans them
 ```
+
+`examples/mysql` has one folder per kind of problem, each with its expected output.
 
 `--json` prints the plan and the diagnostics as JSON.
 

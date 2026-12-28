@@ -1,0 +1,12 @@
+query loc("query.sql:2") {
+  %0 = scan @orders as o
+  %1 = scan @users as u
+  %2 = join inner %0, %1 on u.id = o.user_id
+  %3 = sort %2, [u.email, o.created_at desc]
+  %4 = limit %3, 20
+  %5 = project %4, [o.id, u.email]
+}
+
+warning[limit-not-bounding]: LIMIT 20 does not bound the rows read
+  - all matching rows are sorted by `u.email`, `o.created_at` first: no single index spans them
+

@@ -1,0 +1,18 @@
+query loc("query.sql:2") {
+  %0 = scan @users as u
+  %1 = filter %0, u.id < 100
+  $q0 = subquery(u.id) {
+    %2 = scan @payments as p
+    %3 = filter %2, p.user_id = u.id
+    %4 = aggregate %3, keys [], [max(p.amount)]
+    %5 = project %4, [max(p.amount)]
+  }
+  %6 = project %1, [u.id, $q0 as largest]
+}
+
+warning[correlated-subquery]: subquery runs again for each `u.id`
+  - no index starts with the correlated column
+
+warning[full-scan]: no index can narrow the read of `p`
+  - no index narrows the first read by: p.user_id
+
