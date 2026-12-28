@@ -13,7 +13,7 @@ use Illuminate\Filesystem\Filesystem;
 $parts = parse_url($url);
 $capsule = new Capsule;
 $capsule->addConnection([
-    'driver' => 'pgsql', 'host' => $parts['host'], 'port' => $parts['port'],
+    'driver' => $parts['scheme'] === 'mysql' ? 'mysql' : 'pgsql', 'host' => $parts['host'], 'port' => $parts['port'],
     'database' => ltrim($parts['path'], '/'), 'username' => $parts['user'], 'charset' => 'utf8',
 ]);
 $capsule->setAsGlobal();
@@ -50,7 +50,7 @@ class Order extends Model
 $email = 'a@example.com';
 $user = User::create(['email' => $email]);
 User::upsert([['email' => $email]], ['email'], ['email']);
-$order = ['user_id' => $user->id, 'status' => 'PAID', 'created_at' => date('c')];
+$order = ['user_id' => $user->id, 'status' => 'PAID', 'created_at' => date('Y-m-d H:i:s')];
 Order::insert([$order, $order]);
 User::where('email', $email)->firstOrFail();
 Order::where('user_id', $user->id)->orderByDesc('created_at')->limit(20)->get();

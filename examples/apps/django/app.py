@@ -6,10 +6,15 @@ import django
 from django.conf import settings
 
 url, side = urlparse(sys.argv[1]), sys.argv[2]
+if url.scheme == "mysql":
+    # In place of mysqlclient, which needs a compiler. Django checks the version.
+    import pymysql
+    pymysql.version_info = (2, 2, 8, "final", 0)
+    pymysql.install_as_MySQLdb()
 settings.configure(
     INSTALLED_APPS=["shop"],
     DATABASES={"default": {
-        "ENGINE": "django.db.backends.postgresql", "NAME": url.path[1:],
+        "ENGINE": f"django.db.backends.{url.scheme}", "NAME": url.path[1:],
         "USER": url.username, "HOST": url.hostname, "PORT": url.port,
     }},
     USE_TZ=True,

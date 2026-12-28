@@ -4,15 +4,17 @@ package main
 import (
 	"embed"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/pressly/goose/v3"
+	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-//go:embed base/*.sql branch/*.sql
+//go:embed base/*.sql branch/*.sql mysql/*/*.sql
 var migrations embed.FS
 
 type User struct {
@@ -37,13 +39,21 @@ func check(err error) {
 
 func main() {
 	url, side := os.Args[1], os.Args[2]
-	db, err := gorm.Open(postgres.Open(url+"?sslmode=disable"), &gorm.Config{})
+	dialect, joined := "postgres", `"User"`
+	open, folder := postgres.Open(url+"?sslmode=disable"), side
+	if rest, found := strings.CutPrefix(url, "mysql://"); found {
+		dialect, joined, folder = "mysql", "`User`", "mysql/"+side
+		// root@127.0.0.1:3306/base
+		rest = strings.Replace(rest, "@", "@tcp(", 1)
+		open = mysql.Open(strings.Replace(rest, "/", ")/", 1) + "?parseTime=true")
+	}
+	db, err := gorm.Open(open, &gorm.Config{})
 	check(err)
 	conn, err := db.DB()
 	check(err)
 	goose.SetBaseFS(migrations)
-	check(goose.SetDialect("postgres"))
-	check(goose.Up(conn, side))
+	check(goose.SetDialect(dialect))
+	check(goose.Up(conn, folder))
 
 	email := "a@example.com"
 	user := User{Email: email}
@@ -63,7 +73,7 @@ func main() {
 	check(db.Where("email = ?", email).First(&User{}).Error)
 	check(db.Where("user_id = ?", user.ID).Order("created_at desc").Limit(20).Find(&orders).Error)
 	check(db.Preload("Orders").Find(&users, user.ID).Error)
-	check(db.Joins("User").Where(`"User".email = ? AND status = ?`, email, "PAID").Find(&orders).Error)
+	check(db.Joins("User").Where(joined+".email = ? AND status = ?", email, "PAID").Find(&orders).Error)
 	check(db.Find(&orders, []int{1, 2, 3}).Error)
 	check(db.Model(&Order{}).Where("id = ?", 1).Update("status", "SHIPPED").Error)
 	check(db.Delete(&Order{}, 2).Error)

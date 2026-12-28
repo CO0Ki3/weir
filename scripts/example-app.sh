@@ -2,50 +2,57 @@
 # Migrates and runs an application from examples/apps on a throwaway server,
 # once for each side, and leaves the four files that the action takes.
 #
-# usage: scripts/example-app.sh APP mysql|postgresql|sqlserver|sqlite
+# usage: scripts/example-app.sh APP mysql|mariadb|postgresql|sqlserver|sqlite
 set -euo pipefail
 
 app=examples/apps/$1
 database=$2
+# Drivers reach MariaDB as if it were MySQL.
+scheme=${database/mariadb/mysql}
 
 # run HOST:PORT USER SIDE
 if [ -f "$app/pom.xml" ]; then
   mvn -q -B -f "$app" compile
-  run() { mvn -q -B -f "$app" exec:java "-Dexec.args=jdbc:$database://$1/$3 $2 $3"; }
+  run() { mvn -q -B -f "$app" exec:java "-Dexec.args=jdbc:$scheme://$1/$3 $2 $3"; }
 elif [ -f "$app/requirements.txt" ]; then
   env=$(mktemp -d)
   python3 -m venv "$env"
   "$env/bin/pip" install -q -r "$app/requirements.txt"
-  run() { (cd "$app" && "$env/bin/python" app.py "$database://$2@$1/$3" "$3"); }
+  run() { (cd "$app" && "$env/bin/python" app.py "$scheme://$2@$1/$3" "$3"); }
 elif [ -f "$app/go.mod" ]; then
   binary=$(mktemp)
   (cd "$app" && go build -o "$binary" .)
-  run() { "$binary" "$database://$2@$1/$3" "$3"; }
+  run() { "$binary" "$scheme://$2@$1/$3" "$3"; }
 elif [ -f "$app/Gemfile" ]; then
   (cd "$app" && bundle install --quiet)
-  run() { (cd "$app" && bundle exec ruby app.rb "$database://$2@$1/$3" "$3"); }
+  run() { (cd "$app" && bundle exec ruby app.rb "$scheme://$2@$1/$3" "$3"); }
 elif [ -f "$app/composer.json" ]; then
   composer install --no-interaction --no-progress --working-dir "$app"
-  run() { php "$app/app.php" "$database://$2@$1/$3" "$3"; }
+  run() { php "$app/app.php" "$scheme://$2@$1/$3" "$3"; }
 elif ls "$app"/*.csproj > /dev/null 2>&1; then
   dotnet build "$app" -v quiet --nologo
-  run() { dotnet run --no-build --project "$app" -- "$database://$2@$1/$3" "$3"; }
+  run() { dotnet run --no-build --project "$app" -- "$scheme://$2@$1/$3" "$3"; }
 else
   npm ci --prefix "$app" --no-audit --no-fund
-  run() { npm start --silent --prefix "$app" -- "$database://$2@$1/$3" "$3"; }
+  run() { npm start --silent --prefix "$app" -- "$scheme://$2@$1/$3" "$3"; }
 fi
 wait_for() { for _ in $(seq 60); do "$@" > /dev/null 2>&1 && return; sleep 1; done; echo "server did not start" >&2; exit 1; }
 
 case "$database" in
-  mysql)
-    docker run -d --rm --name db -p 3306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=1 -e MYSQL_ROOT_HOST=% mysql:8.4
-    wait_for docker exec db mysql -h127.0.0.1 -e "select 1"
+  mysql | mariadb)
+    if [ "$database" = mysql ]; then
+      image=mysql:8.4 client=mysql dump=mysqldump
+    else
+      image=mariadb:11.4 client=mariadb dump=mariadb-dump
+    fi
+    docker run -d --rm --name db -p 3306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=1 -e MYSQL_ROOT_HOST=% "$image"
+    wait_for docker exec db "$client" -h127.0.0.1 -e "select 1"
     for side in base branch; do
-      docker exec db mysql -e "create database $side; set global general_log_file = '/var/lib/mysql/$side.log'; set global general_log = on"
+      docker exec db "$client" -e "create database $side; set global general_log_file = '/var/lib/mysql/$side.log'; set global general_log = on"
       run 127.0.0.1:3306 root "$side"
-      docker exec db mysql -e "set global general_log = off"
+      docker exec db "$client" -e "set global general_log = off"
       docker exec db cat "/var/lib/mysql/$side.log" > "$side.log"
-      docker exec db mysqldump --no-data "$side" > "$side.sql"
+      docker exec db "$dump" --no-data "$side" > "$side.sql"
     done
     ;;
   postgresql)
@@ -83,5 +90,5 @@ case "$database" in
       sqlite3 "$side.db" .schema > "$side.sql"
     done
     ;;
-  *) echo "usage: $0 APP mysql|postgresql|sqlserver|sqlite" >&2; exit 2 ;;
+  *) echo "usage: $0 APP mysql|mariadb|postgresql|sqlserver|sqlite" >&2; exit 2 ;;
 esac

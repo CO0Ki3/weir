@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 
 const [url, side] = process.argv.slice(2);
 process.env.DATABASE_URL = url;
-const schema = `${side}/schema.prisma`;
+const schema = `${url.startsWith("mysql") ? "mysql/" : ""}${side}/schema.prisma`;
 for (const args of [["generate"], ["migrate", "deploy"]]) {
   execFileSync("npx", ["prisma", ...args, "--schema", schema], { stdio: ["ignore", "ignore", "inherit"] });
 }

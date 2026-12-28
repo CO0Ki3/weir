@@ -50,6 +50,8 @@ GEM
     prism (2.3.0-x86_64-linux-musl)
     securerandom (0.4.1)
     timeout (0.6.1)
+    trilogy (2.13.3)
+      bigdecimal
     tzinfo (2.0.6)
       concurrent-ruby (~> 1.0)
     uri (1.1.4)
@@ -69,6 +71,7 @@ PLATFORMS
 DEPENDENCIES
   activerecord (~> 8.0)
   pg (~> 1.5)
+  trilogy (~> 2.9)
 
 BUNDLED WITH
    2.6.9

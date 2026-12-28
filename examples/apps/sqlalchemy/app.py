@@ -7,11 +7,11 @@ from datetime import datetime, timezone
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import DateTime, ForeignKey, String, create_engine, event, func, select
-from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, joinedload, mapped_column, relationship, selectinload
 
-url, side = sys.argv[1].replace("postgresql://", "postgresql+psycopg://"), sys.argv[2]
+url, side = sys.argv[1].replace("postgresql://", "postgresql+psycopg://").replace("mysql://", "mysql+pymysql://"), sys.argv[2]
 
 
 if url.startswith("sqlite"):
@@ -21,7 +21,12 @@ if url.startswith("sqlite"):
         log = open(os.environ["WEIR_LOG"], "a", buffering=1)
         connection.set_trace_callback(lambda sql: print(json.dumps({"sql": sql}), file=log))
 
-insert = (sqlite if url.startswith("sqlite") else postgresql).insert
+
+def upsert(email):
+    if url.startswith("mysql"):
+        return mysql.insert(User).values(email=email).on_duplicate_key_update(email=email)
+    insert = (sqlite if url.startswith("sqlite") else postgresql).insert
+    return insert(User).values(email=email).on_conflict_do_update(index_elements=[User.email], set_={"email": email})
 
 
 class Base(DeclarativeBase):
@@ -54,7 +59,7 @@ with Session(create_engine(url)) as db:
     user = User(email=email, orders=[Order(status="PAID", created_at=now) for _ in range(2)])
     db.add(user)
     db.commit()
-    db.execute(insert(User).values(email=email).on_conflict_do_update(index_elements=[User.email], set_={"email": email}))
+    db.execute(upsert(email))
     db.scalars(select(User).where(User.email == email)).all()
     db.scalars(select(Order).where(Order.user_id == user.id).order_by(Order.created_at.desc()).limit(20)).all()
     db.scalars(select(User).where(User.id == user.id).options(selectinload(User.orders))).all()

@@ -3,6 +3,7 @@ require "active_record"
 require "erb"
 
 url, side = ARGV
+mysql = url.sub!("mysql://", "trilogy://")
 # In Rails, these two settings do the same:
 #   config.active_record.query_log_tags_enabled = true
 #   config.active_record.query_log_tags = [:source_location]
@@ -25,7 +26,7 @@ end
 
 email = "a@example.com"
 user = User.create!(email: email)
-User.upsert({ email: email }, unique_by: :email)
+User.upsert({ email: email }, **(mysql ? {} : { unique_by: :email }))
 Order.insert_all!([{ user_id: user.id, status: "PAID", created_at: Time.now }] * 2)
 User.find_by!(email: email)
 Order.where(user_id: user.id).order(created_at: :desc).limit(20).to_a

@@ -5,6 +5,10 @@ import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { integer, pgTable, serial, timestamp, varchar } from "drizzle-orm/pg-core";
 
 const [url, side] = process.argv.slice(2);
+if (url.startsWith("mysql")) {
+  await import("./mysql.js");
+  process.exit();
+}
 
 const users = pgTable("users", { id: serial().primaryKey(), email: varchar({ length: 100 }).notNull().unique() });
 const orders = pgTable("orders", {

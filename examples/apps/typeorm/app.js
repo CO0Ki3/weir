@@ -3,6 +3,9 @@ import "reflect-metadata";
 import { DataSource, EntitySchema, In, Like } from "typeorm";
 
 const [url, side] = process.argv.slice(2);
+const mysql = url.startsWith("mysql");
+const id = mysql ? "int AUTO_INCREMENT PRIMARY KEY" : "SERIAL PRIMARY KEY";
+const time = mysql ? "datetime" : "timestamptz";
 
 const User = new EntitySchema({
   name: "User", tableName: "users",
@@ -14,29 +17,29 @@ const Order = new EntitySchema({
   columns: {
     id: { type: Number, primary: true, generated: true },
     status: { type: "varchar", length: 20 },
-    createdAt: { type: "timestamptz", name: "created_at" },
+    createdAt: { type: time, name: "created_at" },
   },
   relations: { user: { type: "many-to-one", target: "User", joinColumn: { name: "user_id" }, inverseSide: "orders" } },
 });
 
 class Tables1700000000000 {
   async up(runner) {
-    await runner.query(`CREATE TABLE "users" ("id" SERIAL PRIMARY KEY, "email" varchar(100) NOT NULL UNIQUE)`);
-    await runner.query(`CREATE TABLE "orders" ("id" SERIAL PRIMARY KEY, "user_id" integer NOT NULL REFERENCES "users"("id"), "status" varchar(20) NOT NULL, "created_at" timestamptz NOT NULL)`);
-    await runner.query(`CREATE INDEX "idx_user_created" ON "orders" ("user_id", "created_at")`);
+    await runner.query(`CREATE TABLE users (id ${id}, email varchar(100) NOT NULL UNIQUE)`);
+    await runner.query(`CREATE TABLE orders (id ${id}, user_id integer NOT NULL, status varchar(20) NOT NULL, created_at ${time} NOT NULL, FOREIGN KEY (user_id) REFERENCES users (id))`);
+    await runner.query("CREATE INDEX idx_user_created ON orders (user_id, created_at)");
   }
   async down() {}
 }
 class ShortenIndex1700000000001 {
   async up(runner) {
-    await runner.query(`CREATE INDEX "idx_user" ON "orders" ("user_id")`);
-    await runner.query(`DROP INDEX "idx_user_created"`);
+    await runner.query("CREATE INDEX idx_user ON orders (user_id)");
+    await runner.query(`DROP INDEX idx_user_created${mysql ? " ON orders" : ""}`);
   }
   async down() {}
 }
 
 const db = await new DataSource({
-  type: "postgres", url, entities: [User, Order],
+  type: mysql ? "mysql" : "postgres", url, entities: [User, Order],
   migrations: side === "branch" ? [Tables1700000000000, ShortenIndex1700000000001] : [Tables1700000000000],
 }).initialize();
 await db.runMigrations();
