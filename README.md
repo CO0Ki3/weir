@@ -5,15 +5,31 @@ Finds slow SQL queries before they are deployed.
 A weir is a low dam that measures how much water flows over it. This one reads
 the queries an application sends to its database.
 
-The long-term goal is a pull request check: plan the queries of `main` and of
-the branch, compare them, and report queries that got more expensive, including the
-ones broken by a dropped index that no query change mentions.
+It reads a MySQL schema and `SELECT` statements and reports problems that follow
+from the shape of the query. It uses no row counts and needs no database.
 
-Today it reads a MySQL schema and `SELECT` statements, prints the logical plan, and
-reports problems that follow from the shape of the query. It uses no row counts.
+## Comparing two schemas
 
 ```
-cargo run -- --schema examples/shop/schema.sql examples/shop/query.sql
+weir diff --before main.sql --after branch.sql queries.sql
+```
+
+```
+queries.sql:2 got worse
+  index orders.idx_user_created (user_id, created_at) was dropped
++ warning[limit-not-bounding]: LIMIT 20 does not bound the rows read
+  - all matching rows are sorted by `orders.created_at` first: no index gives it
+```
+
+Only problems that the new schema adds are listed, so existing ones do not block
+anyone. The exit code is 1 if a query got worse, 0 if none did, and 2 on errors.
+
+Changes to the queries themselves are not compared yet.
+
+## Checking queries
+
+```
+cargo run -- check --schema examples/shop/schema.sql examples/shop/query.sql
 ```
 
 ```
@@ -29,6 +45,8 @@ warning[limit-not-bounding]: LIMIT 30 does not bound the rows read
 | Code | Meaning |
 |---|---|
 | `limit-not-bounding` | Grouping or sorting has to finish before `LIMIT` applies |
+| `full-scan` | No index narrows a table the query restricts |
+| `index-lost` | Only from `diff`: an index the query could seek on is gone |
 | `redundant-aggregate` | `GROUP BY` or `DISTINCT` where every group has one row |
 | `arbitrary-value` | A selected column that `GROUP BY` does not determine |
 | `outer-join-nullified` | `LEFT JOIN` whose unmatched rows are filtered out later |

@@ -96,7 +96,7 @@ def main():
         (tmp / "schema.sql").write_text(SCHEMA)
         (tmp / "queries.sql").write_text(";\n".join(q["sql"] for q in queries))
         report = json.loads(subprocess.run(
-            [ROOT / "target/debug/weir", "--schema", tmp / "schema.sql", "--json", tmp / "queries.sql"],
+            [ROOT / "target/debug/weir", "check", "--schema", tmp / "schema.sql", "--json", tmp / "queries.sql"],
             check=True, capture_output=True, text=True).stdout)
     assert len(report) == len(queries)
 
