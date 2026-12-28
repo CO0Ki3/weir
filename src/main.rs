@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use weir::plan::Statement;
 use weir::rules::{MYSQL, Rules};
@@ -110,11 +112,19 @@ fn run() -> Result<ExitCode, String> {
     }
 }
 
-/// Every XML file below a folder, in a stable order. Builds leave copies behind.
-fn xml_files(path: &std::path::Path, found: &mut Vec<String>) -> Result<(), String> {
+/// Every XML file below a folder, in a stable order.
+fn xml_files(
+    path: &Path,
+    seen: &mut BTreeSet<PathBuf>,
+    found: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     let error = |e: std::io::Error| format!("{}: {e}", path.display());
     if !path.is_dir() {
-        found.push(path.display().to_string());
+        found.push(path.to_path_buf());
+        return Ok(());
+    }
+    // A link can lead back to where it is.
+    if !seen.insert(path.canonicalize().map_err(error)?) {
         return Ok(());
     }
     let mut inside = vec![];
@@ -122,40 +132,62 @@ fn xml_files(path: &std::path::Path, found: &mut Vec<String>) -> Result<(), Stri
         inside.push(entry.map_err(error)?.path());
     }
     inside.sort();
-    for path in inside {
+    let has = |name: &str| inside.iter().any(|p| p.ends_with(name));
+    // Next to a build file, these folders hold copies.
+    let builds = has("pom.xml") || has("build.gradle") || has("build.gradle.kts");
+    for path in &inside {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let skipped = ["target", "build", "node_modules"].contains(&name.as_ref());
+        let copies = builds && ["target", "build"].contains(&name.as_ref());
+        let skipped = copies || name == "node_modules" || name.starts_with('.');
         let xml = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("xml"));
-        if path.is_dir() && !skipped && !name.starts_with('.') || path.is_file() && xml {
-            xml_files(&path, found)?;
+        if path.is_dir() && !skipped || path.is_file() && xml {
+            xml_files(path, seen, found)?;
         }
     }
     Ok(())
 }
 
+/// Text of a file in UTF-8 or, if it says so, UTF-16.
+fn decoded(bytes: &[u8]) -> String {
+    let wide = |read: fn([u8; 2]) -> u16| {
+        let units = bytes[2..].chunks_exact(2).map(|b| read([b[0], b[1]]));
+        let text = String::from_utf16_lossy(&units.collect::<Vec<_>>());
+        // The declaration names the old encoding.
+        text.replacen("UTF-16", "UTF-8", 1)
+    };
+    match bytes {
+        [0xFF, 0xFE, ..] => wide(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => wide(u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 fn extract(args: Args) -> Result<ExitCode, String> {
     let rules = args.database.unwrap_or(&MYSQL);
-    let mut paths = vec![];
-    for file in &args.files {
-        xml_files(std::path::Path::new(file), &mut paths)?;
-    }
     let mut sources = vec![];
-    for path in paths {
-        // Other XML files can have any encoding.
-        let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        sources.push(mybatis::Source { path, text });
+    for root in &args.files {
+        let mut paths = vec![];
+        xml_files(Path::new(root), &mut BTreeSet::new(), &mut paths)?;
+        for path in paths {
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let label = path.strip_prefix(root).unwrap_or(&path);
+            sources.push(mybatis::Source {
+                label: label.display().to_string(),
+                path: path.display().to_string(),
+                text: decoded(&bytes),
+            });
+        }
     }
-    let found = mybatis::extract(&sources, rules, args.bare)?;
+    let found = mybatis::extract(&sources, rules, args.bare);
     for s in &found.statements {
         println!(
             "-- name: {}\n-- from: {}:{}\n{}\n;\n",
             s.name, s.path, s.line, s.sql
         );
     }
-    let mut reasons: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    let mut reasons: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (name, reason) in &found.skipped {
         reasons.entry(reason).or_default().push(name);
     }
@@ -163,7 +195,14 @@ fn extract(args: Args) -> Result<ExitCode, String> {
         eprintln!("skipped {}, such as {}: {reason}", names.len(), names[0]);
     }
     eprintln!("{} statements", found.statements.len());
-    Ok(ExitCode::SUCCESS)
+    // The others are written, but a comparison must not go on without these.
+    if !found.broken.is_empty() {
+        return Err(found.broken.join("\n"));
+    }
+    match found.statements.is_empty() {
+        true => Err("no statements in these mappers".into()),
+        false => Ok(ExitCode::SUCCESS),
+    }
 }
 
 fn read(path: &str) -> Result<String, String> {

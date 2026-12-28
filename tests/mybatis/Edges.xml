@@ -36,4 +36,38 @@
       </choose>
     </where>
   </select>
+
+  <!-- Cases that a review found. -->
+  <sql id="columns">id, memo</sql>
+  <sql id="filter"><trim prefix="${word}" suffixOverrides=",">id = #{id},</trim></sql>
+  <select id="joined" resultType="map">select <include refid="columns"/>from orders<if test="id != null">where id = #{id}</if><if test="uid != null">and user_id = #{uid}</if></select>
+  <!-- `head` asks for `columns`, which means those of this mapper. -->
+  <select id="foreign" resultType="map"><include refid="shop.UserMapper.head"/> where id = #{id}</select>
+  <select id="guest" resultType="map">
+    select id from orders <where>
+      <if test="uid != null and uid != ''">and user_id = #{uid}</if>
+      <if test="uid == null or uid == ''">and memo = 'guest'</if>
+    </where>
+  </select>
+  <select id="flag" resultType="map">select id from orders <if test="newest">order by id desc</if><if test="!newest">order by id</if></select>
+  <select id="first" resultType="map">
+    select id from orders where <foreach collection="ids" item="i" index="n"><if test="n > 0">or</if> id = #{i}</foreach>
+  </select>
+  <select id="plainList" resultType="map">
+    select id from orders where id in <trim prefix="(" suffix=")" suffixOverrides=","><foreach collection="ids" item="i">#{i},</foreach></trim>
+  </select>
+  <select id="words2" resultType="map">select id from orders <include refid="filter"><property name="word" value="where"/></include></select>
+  <select id="quotes" resultType="map">
+    -- the user's orders
+    select id from orders where memo = 'it''s' and id = #{id}
+  </select>
+  <select id="vendor" resultType="map">
+    select id from orders
+    <choose><when test="_databaseId == 'oracle'">where rownum &lt;= 1</when><otherwise>limit 1</otherwise></choose>
+  </select>
+  <update id="stock">
+    update orders set memo = 'x' where id = #{id}
+    <if test="_databaseId == 'oracle' or _databaseId == 'dm'">and rownum &lt;= 1</if>
+    <if test="_databaseId == 'mysql' or _databaseId == 'mariadb'">limit 1</if>
+  </update>
 </mapper>

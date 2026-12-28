@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="shop.UserMapper">
+  <sql id="columns">id, name, email</sql>
+  <sql id="head">select <include refid="columns"/> from users</sql>
   <select id="today" resultType="map" databaseId="oracle">select id from users where created_at > trunc(sysdate)</select>
   <select id="today" resultType="map">select id from users where created_at > current_date</select>
   <select id="list" resultType="map">

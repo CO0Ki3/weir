@@ -1,6 +1,6 @@
 //! Writes out the SQL that the XML mappers of MyBatis hold. Dynamic parts depend
 //! on values that only the application knows, so each statement is written with
-//! its optional parts in place, and again for other branches of a choice.
+//! its optional parts in place, and once for each branch of a choice.
 
 use crate::rules::{Engine, Rules};
 use roxmltree::{Document, Node, ParsingOptions};
@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A mapper file and its text.
 pub struct Source {
     pub path: String,
+    /// Tells it from others when names repeat.
+    pub label: String,
     pub text: String,
 }
 
@@ -25,10 +27,11 @@ pub struct Extracted {
     pub statements: Vec<Rendered>,
     /// Statements that are left out, with the reason.
     pub skipped: Vec<(String, String)>,
+    /// Mappers that are no XML.
+    pub broken: Vec<String>,
 }
 
-/// Choices are combined by position, not with each other.
-const MAX_VARIANTS: usize = 8;
+const MAX_BRANCHES: usize = 16;
 const MAX_DEPTH: usize = 60;
 
 /// Stand for `#{...}`, and for the start and end of a `${...}`.
@@ -36,154 +39,221 @@ const PARAM: char = '\u{E000}';
 const OPEN: char = '\u{E001}';
 const CLOSE: char = '\u{E002}';
 
-#[derive(Clone, Copy)]
-enum Variant {
-    /// Optional parts are in, and choices take the branch with this number.
-    Full(usize),
-    /// Optional parts are out.
-    Bare,
-}
+type Fragments<'a, 'i> = BTreeMap<String, Node<'a, 'i>>;
 
-type Fragments<'a, 'i> = BTreeMap<String, (Node<'a, 'i>, String)>;
+/// A place where only one of several parts is used: a `<choose>`, or `<if>`
+/// elements that cannot all hold. Named by its first element.
+#[derive(Clone, PartialEq, Eq)]
+struct Choice {
+    id: u32,
+    /// The test of each part.
+    tests: Vec<String>,
+    /// The choice whose part it is in.
+    outer: Option<u32>,
+}
 
 struct Render<'r, 'a, 'i> {
     fragments: &'r Fragments<'a, 'i>,
     rules: &'static Rules,
-    variant: Variant,
-    /// The most branches that any choice has.
-    branches: usize,
+    /// Namespace of the statement. Fragments of others look for theirs here too.
+    space: &'r str,
+    /// Which part to take where, if not the usual one.
+    picks: &'r BTreeMap<u32, usize>,
+    /// Leaves out what is optional.
+    bare: bool,
+    /// Choices that were met.
+    choices: Vec<Choice>,
+    /// The choice whose part is being written.
+    within: Option<u32>,
+    /// Name and value of the index in the innermost `<foreach>`.
+    index: Option<(String, usize)>,
     problem: Option<String>,
 }
 
 /// With `bare`, each statement also comes without its optional parts.
-pub fn extract(sources: &[Source], rules: &'static Rules, bare: bool) -> Result<Extracted, String> {
+pub fn extract(sources: &[Source], rules: &'static Rules, bare: bool) -> Extracted {
+    let mut found = Extracted::default();
     let mut documents = vec![];
-    for source in sources.iter().filter(|s| s.text.contains("<mapper")) {
+    let looks_right = |s: &&Source| s.text.contains("<mapper") && s.text.contains("namespace");
+    for source in sources.iter().filter(looks_right) {
         let options = ParsingOptions {
             allow_dtd: true,
             ..Default::default()
         };
-        let document = Document::parse_with_options(&source.text, options);
-        let document = document.map_err(|e| format!("{}: {e}", source.path))?;
-        if document.root_element().has_tag_name("mapper") {
-            documents.push((source, document));
+        match Document::parse_with_options(&source.text, options) {
+            Ok(d) if d.root_element().has_tag_name("mapper") => documents.push((source, d)),
+            Ok(_) => {}
+            Err(e) => found.broken.push(format!("{}: {e}", source.path)),
         }
     }
     let mut fragments = Fragments::new();
     for (_, document) in &documents {
         let root = document.root_element();
         let space = root.attribute("namespace").unwrap_or_default();
-        for sql in root.children().filter(|n| n.has_tag_name("sql")) {
-            if let Some(id) = sql.attribute("id")
-                && fits(sql, rules)
-            {
-                let key = format!("{space}.{id}");
-                // One for this database goes before one for all.
-                if sql.has_attribute("databaseId") || !fragments.contains_key(&key) {
-                    fragments.insert(key, (sql, space.to_string()));
-                }
+        for sql in for_database(root, &["sql"], rules) {
+            if let Some(id) = sql.attribute("id") {
+                fragments.insert(format!("{space}.{id}"), sql);
             }
         }
     }
-    let mut found = Extracted::default();
+    let kinds = ["select", "insert", "update", "delete"];
+    let mut homes_of = vec![];
     for (source, document) in &documents {
         let root = document.root_element();
         let space = root.attribute("namespace").unwrap_or_default();
-        let kinds = ["select", "insert", "update", "delete"];
-        let wanted = |n: &Node| kinds.iter().any(|k| n.has_tag_name(*k)) && fits(*n, rules);
-        let own: BTreeSet<&str> = root
-            .children()
-            .filter(|n| wanted(n) && n.has_attribute("databaseId"))
-            .filter_map(|n| n.attribute("id"))
-            .collect();
-        for node in root.children().filter(wanted) {
-            let id = node.attribute("id").unwrap_or("?");
-            if own.contains(id) && !node.has_attribute("databaseId") {
-                continue;
-            }
-            let name = format!("{space}.{id}");
-            let mut write = |node: Node, name: String| {
+        for node in for_database(root, &kinds, rules) {
+            let name = format!("{space}.{}", node.attribute("id").unwrap_or("?"));
+            let keys = for_database(node, &["selectKey"], rules);
+            let keys = keys.into_iter().map(|k| (k, format!("{name}!selectKey")));
+            for (node, name) in std::iter::once((node, name.clone())).chain(keys) {
                 let line = document.text_pos_at(node.range().start).row;
-                let at = (source.path.clone(), line);
-                statement(node, name, space, at, &fragments, rules, bare, &mut found);
-            };
-            write(node, name.clone());
-            for (i, key) in node
-                .children()
-                .filter(|n| n.has_tag_name("selectKey"))
-                .enumerate()
-            {
-                let number = if i == 0 {
-                    String::new()
-                } else {
-                    (i + 1).to_string()
+                let written = Written {
+                    node,
+                    space,
+                    fragments: &fragments,
+                    rules,
                 };
-                write(key, format!("{name}!selectKey{number}"));
+                if let Err(reason) = written.all(&name, bare, &mut |name, sql| {
+                    found.statements.push(Rendered {
+                        name,
+                        path: source.path.clone(),
+                        line,
+                        sql,
+                    })
+                }) {
+                    found.skipped.push((name, reason));
+                }
+                homes_of.resize(found.statements.len(), source.label.as_str());
             }
         }
     }
-    Ok(found)
+    // Two modules can have the same mapper, and a comparison goes by name.
+    let mut homes: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (statement, label) in found.statements.iter().zip(&homes_of) {
+        homes.entry(&statement.name).or_default().insert(*label);
+    }
+    let shared: Vec<bool> = {
+        let names = found
+            .statements
+            .iter()
+            .map(|s| homes[s.name.as_str()].len() > 1);
+        names.collect()
+    };
+    for ((statement, label), shared) in found.statements.iter_mut().zip(&homes_of).zip(shared) {
+        if shared {
+            statement.name = format!("{} ({label})", statement.name);
+        }
+    }
+    found
 }
 
-#[allow(clippy::too_many_arguments)]
-fn statement(
-    node: Node,
-    name: String,
-    space: &str,
-    (path, line): (String, u32),
-    fragments: &Fragments,
+struct Written<'r, 'a, 'i> {
+    node: Node<'a, 'i>,
+    space: &'r str,
+    fragments: &'r Fragments<'a, 'i>,
     rules: &'static Rules,
-    bare: bool,
-    found: &mut Extracted,
-) {
-    let mut seen: Vec<String> = vec![];
-    let mut write = |variant: Variant, label: String| -> Result<usize, String> {
+}
+
+impl Written<'_, '_, '_> {
+    fn once(
+        &self,
+        picks: &BTreeMap<u32, usize>,
+        bare: bool,
+    ) -> Result<(String, Vec<Choice>), String> {
         let mut render = Render {
-            fragments,
-            rules,
-            variant,
-            branches: 1,
+            fragments: self.fragments,
+            rules: self.rules,
+            space: self.space,
+            picks,
+            bare,
+            choices: vec![],
+            within: None,
+            index: None,
             problem: None,
         };
-        let text = render.children(node, space, &BTreeMap::new(), 0);
+        let text = render.children(self.node, &BTreeMap::new(), 0);
         if text.contains(&format!("{OPEN}criterion.")) {
             return Err("its conditions come from Example objects".into());
         }
         if let Some(problem) = render.problem {
             return Err(problem);
         }
-        let sql = fill_in(&text, rules);
+        let sql = fill_in(&text, self.rules);
         let sql = sql.trim().trim_end_matches(';').trim_end().to_string();
-        if sql.starts_with('{') || node.attribute("statementType") == Some("CALLABLE") {
+        if sql.starts_with('{') || self.node.attribute("statementType") == Some("CALLABLE") {
             return Err("it calls a procedure".into());
         }
-        let plain = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !sql.is_empty() && !seen.contains(&plain) {
-            seen.push(plain);
-            found.statements.push(Rendered {
-                name: label,
-                path: path.clone(),
-                line,
-                sql,
-            });
+        Ok((sql, render.choices))
+    }
+
+    /// Takes each part of each choice once, with the usual part everywhere else.
+    /// Names say which part it is, not its place, since others can be added.
+    fn all(
+        &self,
+        name: &str,
+        bare: bool,
+        write: &mut dyn FnMut(String, String),
+    ) -> Result<(), String> {
+        let (usual, choices) = self.once(&BTreeMap::new(), false)?;
+        let mut write = |label: &str, sql: &str| {
+            if !sql.is_empty() {
+                let label = match label {
+                    "" => name.to_string(),
+                    label => format!("{name}[{label}]"),
+                };
+                write(label, sql.to_string());
+            }
+        };
+        if choices.is_empty() {
+            write("", &usual);
         }
-        Ok(render.branches)
-    };
-    let result = write(Variant::Full(0), name.clone()).and_then(|branches| {
-        for i in 1..branches.min(MAX_VARIANTS) {
-            write(Variant::Full(i), format!("{name}#{}", i + 1))?;
+        let mut open: Vec<(BTreeMap<u32, usize>, String, Choice)> = vec![];
+        let start = choices.iter().filter(|c| c.outer.is_none()).rev();
+        open.extend(start.map(|c| (BTreeMap::new(), String::new(), c.clone())));
+        let mut count = 0;
+        let mut left_out = false;
+        while let Some((picks, around, choice)) = open.pop() {
+            for (i, test) in choice.tests.iter().enumerate() {
+                if count == MAX_BRANCHES {
+                    left_out = true;
+                    break;
+                }
+                count += 1;
+                let mut picks = picks.clone();
+                picks.insert(choice.id, i);
+                let label = match around.as_str() {
+                    "" => test.clone(),
+                    around => format!("{around}; {test}"),
+                };
+                let (sql, met) = self.once(&picks, false)?;
+                // Choices inside this part.
+                let inside = |c: &Choice| c.outer == Some(choice.id);
+                let inner: Vec<Choice> = met.into_iter().filter(inside).collect();
+                if inner.is_empty() {
+                    write(&label, &sql);
+                }
+                let inner = inner.into_iter().rev();
+                open.extend(inner.map(|c| (picks.clone(), label.clone(), c)));
+            }
         }
         if bare {
-            write(Variant::Bare, format!("{name}#bare"))?;
+            let (sql, _) = self.once(&BTreeMap::new(), true)?;
+            let plain = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            if plain(&sql) != plain(&usual) {
+                write("nothing given", &sql);
+            }
         }
-        Ok(())
-    });
-    if let Err(reason) = result {
-        found.skipped.push((name, reason));
+        match left_out {
+            true => Err(format!(
+                "it has more than {MAX_BRANCHES} branches, and the rest is not written"
+            )),
+            false => Ok(()),
+        }
     }
 }
 
-/// Names that projects give their databases in a `databaseIdProvider`.
+/// Names that projects give their databases in a `databaseIdProvider`, the best
+/// fit first.
 fn aliases(rules: &Rules) -> &'static [&'static str] {
     match rules.engine {
         Engine::MySql => &["mysql"],
@@ -195,48 +265,134 @@ fn aliases(rules: &Rules) -> &'static [&'static str] {
     }
 }
 
-fn is_this(rules: &Rules, name: &str) -> bool {
-    aliases(rules).contains(&name.to_lowercase().as_str())
+fn rank(rules: &Rules, name: &str) -> Option<usize> {
+    let name = name.to_lowercase();
+    aliases(rules).iter().position(|a| *a == name)
 }
 
-fn fits(node: Node, rules: &Rules) -> bool {
-    node.attribute("databaseId")
-        .is_none_or(|d| is_this(rules, d))
-}
-
-/// `a.b == 1` as the value, the operator and what it is compared with.
-fn comparison(test: &str) -> Option<(&str, &str, &str)> {
-    if [" and ", " or ", "&&", "||", "?"]
-        .iter()
-        .any(|w| test.contains(w))
-    {
-        return None;
-    }
-    let signs = [("==", "=="), ("!=", "!="), (" eq ", "=="), (" neq ", "!=")];
-    signs.iter().find_map(|(sign, meaning)| {
-        let (left, right) = test.split_once(sign)?;
-        Some((left.trim(), *meaning, right.trim()))
-    })
-}
-
-/// Whether two tests on the same value cannot both hold.
-fn exclude_each_other(a: &str, b: &str) -> bool {
-    let (Some((x, how, v)), Some((y, also, w))) = (comparison(a), comparison(b)) else {
-        return false;
+/// Elements for this database. Of several with one id, that is the one which
+/// names it, or else the one for all.
+fn for_database<'a, 'i>(parent: Node<'a, 'i>, kinds: &[&str], rules: &Rules) -> Vec<Node<'a, 'i>> {
+    let place = |n: &Node| match n.attribute("databaseId") {
+        Some(name) => rank(rules, name),
+        None => Some(usize::MAX),
     };
-    x == y
-        && match (how, also) {
-            ("==", "==") => v != w,
-            ("==", "!=") | ("!=", "==") => v == w,
-            _ => false,
+    let mut best: BTreeMap<&str, usize> = BTreeMap::new();
+    let nodes = parent.children();
+    let nodes: Vec<Node> = nodes
+        .filter(|n| kinds.iter().any(|k| n.has_tag_name(*k)))
+        .collect();
+    for node in &nodes {
+        if let Some(place) = place(node) {
+            let id = node.attribute("id").unwrap_or_default();
+            let known = best.entry(id).or_insert(place);
+            *known = place.min(*known);
         }
+    }
+    let fits = |n: &Node| {
+        let id = n.attribute("id").unwrap_or_default();
+        place(n).is_some_and(|p| best.get(id) == Some(&p))
+    };
+    nodes.into_iter().filter(fits).collect()
+}
+
+/// One comparison of a test. `right` is empty for a flag such as `newest`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Term {
+    left: String,
+    equal: bool,
+    right: String,
+}
+
+impl Term {
+    fn read(text: &str) -> Option<Term> {
+        let text = text.trim();
+        if text.is_empty() || text.contains(['(', ')', '?', '<', '>']) && !text.contains("()") {
+            return None;
+        }
+        let signs = [
+            ("==", true),
+            ("!=", false),
+            (" eq ", true),
+            (" neq ", false),
+        ];
+        let found = signs.iter().find_map(|(sign, equal)| {
+            let (left, right) = text.split_once(sign)?;
+            // The two kinds of quotes mean the same.
+            let right = right.trim().trim_end_matches(".toString()");
+            let right = right.replace('"', "'");
+            Some(Term {
+                left: left.trim().into(),
+                equal: *equal,
+                right,
+            })
+        });
+        found.or_else(|| {
+            let bare = text.strip_prefix('!').or_else(|| text.strip_prefix("not "));
+            let left = bare.unwrap_or(text).trim();
+            (!left.contains([' ', '&', '|'])).then(|| Term {
+                left: left.into(),
+                equal: bare.is_none(),
+                right: String::new(),
+            })
+        })
+    }
+
+    fn negated(&self) -> Term {
+        Term {
+            equal: !self.equal,
+            ..self.clone()
+        }
+    }
+
+    /// Whether both cannot hold.
+    fn excludes(&self, other: &Term) -> bool {
+        self.left == other.left
+            && match (self.equal, other.equal) {
+                (true, true) => self.right != other.right,
+                (false, false) => false,
+                _ => self.right == other.right,
+            }
+    }
+}
+
+/// The terms between `and` or between `or`, if a test has only one of them.
+fn terms(test: &str, word: &str, sign: &str) -> Option<BTreeSet<Term>> {
+    let text = test.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = text.replace(sign, &format!(" {word} "));
+    let word = format!(" {word} ");
+    let parts = text.split(word.as_str()).map(Term::read);
+    let parts: BTreeSet<Term> = parts.collect::<Option<_>>()?;
+    let other = |t: &Term| {
+        [" and ", " or ", "&&", "||"]
+            .iter()
+            .any(|w| t.right.contains(w))
+    };
+    (!parts.iter().any(other)).then_some(parts)
+}
+
+fn exclude_each_other(a: &str, b: &str) -> bool {
+    let all = |t: &str| terms(t, "and", "&&");
+    let any = |t: &str| terms(t, "or", "||");
+    // A term of each that rule each other out.
+    if let (Some(a), Some(b)) = (all(a), all(b))
+        && a.iter().any(|x| b.iter().any(|y| x.excludes(y)))
+    {
+        return true;
+    }
+    // One is exactly what the other is not.
+    let opposite = |a: &str, b: &str| {
+        let turned = |set: BTreeSet<Term>| set.iter().map(Term::negated).collect::<BTreeSet<_>>();
+        matches!((all(a), any(b)), (Some(a), Some(b)) if a == turned(b.clone()))
+    };
+    opposite(a, b) || opposite(b, a)
 }
 
 impl<'a, 'i> Render<'_, 'a, 'i> {
+    /// Text of the parts, with a space in between, as MyBatis joins them.
     fn children(
         &mut self,
         node: Node<'a, 'i>,
-        space: &str,
         properties: &BTreeMap<String, String>,
         depth: usize,
     ) -> String {
@@ -245,94 +401,160 @@ impl<'a, 'i> Render<'_, 'a, 'i> {
             return String::new();
         }
         let mut out = String::new();
-        let left_out = self.alternatives(node);
+        let (left_out, groups) = self.alternatives(node);
+        let around = self.within;
         for child in node.children() {
-            if child.is_text() {
-                out += &mark(child.text().unwrap_or_default(), properties);
+            let part = if child.is_text() {
+                mark(child.text().unwrap_or_default(), properties)
             } else if child.is_element() && !left_out.contains(&child.id().get()) {
-                out += &self.element(child, space, properties, depth + 1);
+                self.within = groups.get(&child.id().get()).copied().or(around);
+                let part = self.element(child, properties, depth + 1);
+                self.within = around;
+                part
+            } else {
+                continue;
+            };
+            if !out.is_empty() && !part.is_empty() {
+                out.push(' ');
             }
+            out += &part;
         }
         out
     }
 
+    /// What a test comes to where that does not depend on the caller.
+    fn known(&self, test: &str) -> Option<bool> {
+        if let Some((name, value)) = &self.index
+            && let Some(rest) = test.trim().strip_prefix(name.as_str())
+        {
+            let rest: String = rest.split_whitespace().collect();
+            match rest.as_str() {
+                ">0" | "gt0" | "!=0" | "neq0" => return Some(*value > 0),
+                "==0" | "eq0" => return Some(*value == 0),
+                _ => {}
+            }
+        }
+        if !test.contains("_databaseId") {
+            return None;
+        }
+        let holds = |t: &Term| {
+            let same = rank(self.rules, t.right.trim_matches('\'')).is_some();
+            (t.left == "_databaseId").then_some(same == t.equal)
+        };
+        if let Some(terms) = terms(test, "and", "&&") {
+            let values: Vec<Option<bool>> = terms.iter().map(holds).collect();
+            return match values.contains(&Some(false)) {
+                true => Some(false),
+                false => values.iter().all(|v| *v == Some(true)).then_some(true),
+            };
+        }
+        let values: Vec<Option<bool>> = terms(test, "or", "||")?.iter().map(holds).collect();
+        match values.contains(&Some(true)) {
+            true => Some(true),
+            false => values.iter().all(|v| *v == Some(false)).then_some(false),
+        }
+    }
+
+    /// Notes a choice and says which part to take.
+    fn choose(&mut self, id: u32, tests: Vec<String>, usual: usize) -> usize {
+        let picked = self.picks.get(&id).copied();
+        if tests.len() > 1 {
+            let choice = Choice {
+                id,
+                tests,
+                outer: self.within,
+            };
+            if !self.choices.contains(&choice) {
+                self.choices.push(choice);
+            }
+        }
+        picked.unwrap_or(usual)
+    }
+
     /// `<if>` elements next to each other that cannot all hold, such as one for
-    /// each value of a sort key, are a choice as well. Returns those not taken.
-    fn alternatives(&mut self, node: Node<'a, 'i>) -> BTreeSet<u32> {
-        // Which database it is can be told, so that is no choice.
-        let ifs = node.children().filter(|n| {
-            let test = n.attribute("test").unwrap_or_default();
-            n.has_tag_name("if") && !test.contains("_databaseId")
-        });
-        let ifs: Vec<(u32, &str)> = ifs
-            .map(|n| (n.id().get(), n.attribute("test").unwrap_or_default()))
-            .collect();
+    /// each value of a sort key, are a choice as well. Returns those not taken,
+    /// and the choice that each taken one belongs to.
+    fn alternatives(&mut self, node: Node<'a, 'i>) -> (BTreeSet<u32>, BTreeMap<u32, u32>) {
         let mut groups: Vec<Vec<(u32, &str)>> = vec![];
-        for (id, test) in ifs {
+        for part in node.children().filter(|n| n.has_tag_name("if")) {
+            let test = part.attribute("test").unwrap_or_default();
+            if self.known(test).is_some() {
+                continue;
+            }
             let fitting = groups
                 .iter_mut()
                 .find(|g| g.iter().all(|(_, other)| exclude_each_other(test, other)));
             match fitting {
-                Some(group) => group.push((id, test)),
-                None => groups.push(vec![(id, test)]),
+                Some(group) => group.push((part.id().get(), test)),
+                None => groups.push(vec![(part.id().get(), test)]),
             }
         }
         let mut out = BTreeSet::new();
-        for group in groups.iter().filter(|g| g.len() > 1) {
-            self.branches = self.branches.max(group.len());
-            if let Variant::Full(pick) = self.variant {
-                let taken = group[pick % group.len()].0;
-                out.extend(group.iter().map(|(id, _)| *id).filter(|id| *id != taken));
-            }
+        let mut chosen = BTreeMap::new();
+        let bare = self.bare;
+        for group in groups.iter().filter(|g| g.len() > 1 && !bare) {
+            let tests = group.iter().map(|(_, test)| shown(test)).collect();
+            let taken = self.choose(group[0].0, tests, 0);
+            chosen.extend(group.get(taken).map(|(id, _)| (*id, group[0].0)));
+            let others = group.iter().enumerate().filter(|(i, _)| *i != taken);
+            out.extend(others.map(|(_, (id, _))| *id));
         }
-        out
+        (out, chosen)
     }
 
     fn element(
         &mut self,
         node: Node<'a, 'i>,
-        space: &str,
         properties: &BTreeMap<String, String>,
         depth: usize,
     ) -> String {
-        let attribute = |name: &str| node.attribute(name).unwrap_or_default();
+        let attribute =
+            |name: &str| substitute(node.attribute(name).unwrap_or_default(), properties);
         let known = ["include", "if", "choose", "where", "set", "trim", "foreach"];
         let kind = known.into_iter().find(|k| node.has_tag_name(*k));
         match kind.unwrap_or_default() {
-            "include" => self.include(node, space, properties, depth),
-            "if" => {
-                let test = attribute("test");
-                // This one can be told.
-                if let Some(("_databaseId", how, value)) = comparison(test) {
-                    let same = is_this(self.rules, value.trim_matches(['\'', '"']));
-                    return match same == (how == "==") {
-                        true => self.children(node, space, properties, depth),
-                        false => String::new(),
-                    };
-                }
-                match self.variant {
-                    Variant::Full(_) => self.children(node, space, properties, depth),
-                    Variant::Bare => String::new(),
-                }
-            }
+            "include" => self.include(node, properties, depth),
+            "if" => match self.known(&attribute("test")).unwrap_or(!self.bare) {
+                true => self.children(node, properties, depth),
+                false => String::new(),
+            },
             "choose" => {
-                let named =
-                    |name: &'static str| node.children().filter(move |n| n.has_tag_name(name));
-                let mut options: Vec<Node> = named("when").collect();
-                let otherwise = named("otherwise").next();
-                options.extend(otherwise);
-                self.branches = self.branches.max(options.len());
-                let taken = match self.variant {
-                    Variant::Full(_) if options.is_empty() => None,
-                    Variant::Full(pick) => Some(options[pick % options.len()]),
-                    Variant::Bare => otherwise,
+                let mut options: Vec<(Node, String)> = vec![];
+                let mut settled = false;
+                for when in node.children().filter(|n| n.has_tag_name("when")) {
+                    let test = attribute_of(when, "test", properties);
+                    let holds = self.known(&test);
+                    if holds != Some(false) && !settled {
+                        options.push((when, shown(&test)));
+                        settled = holds == Some(true);
+                    }
+                }
+                let otherwise = node.children().find(|n| n.has_tag_name("otherwise"));
+                let otherwise = otherwise.filter(|_| !settled);
+                options.extend(otherwise.map(|n| (n, "otherwise".to_string())));
+                if self.bare && !(settled && options.len() == 1) {
+                    return otherwise
+                        .map_or(String::new(), |n| self.children(n, properties, depth));
+                }
+                // The part for all other cases stays the usual one when some are added.
+                let usual = if otherwise.is_some() {
+                    options.len() - 1
+                } else {
+                    0
                 };
-                taken.map_or(String::new(), |n| {
-                    self.children(n, space, properties, depth)
-                })
+                let tests = options.iter().map(|(_, test)| test.clone()).collect();
+                let taken = self.choose(node.id().get(), tests, usual);
+                let taken = options.get(taken).map(|(n, _)| *n);
+                let around = self.within;
+                if options.len() > 1 {
+                    self.within = Some(node.id().get());
+                }
+                let text = taken.map_or(String::new(), |n| self.children(n, properties, depth));
+                self.within = around;
+                text
             }
             "where" => {
-                let inner = self.children(node, space, properties, depth);
+                let inner = self.children(node, properties, depth);
                 let first = [
                     "AND ", "OR ", "AND\n", "OR\n", "AND\r", "OR\r", "AND\t", "OR\t",
                 ];
@@ -340,39 +562,51 @@ impl<'a, 'i> Render<'_, 'a, 'i> {
             }
             "set" => {
                 // An UPDATE without any column would be no statement.
-                let around = self.variant;
-                if matches!(around, Variant::Bare) {
-                    self.variant = Variant::Full(0);
-                }
-                let inner = self.children(node, space, properties, depth);
-                self.variant = around;
+                let around = std::mem::replace(&mut self.bare, false);
+                let inner = self.children(node, properties, depth);
+                self.bare = around;
                 trim(&inner, "SET", &[","], "", &[","])
             }
             "trim" => {
-                let inner = self.children(node, space, properties, depth);
-                let list = |name: &str| -> Vec<&str> {
-                    let list = node.attribute(name).into_iter();
-                    list.flat_map(|l| l.split('|'))
-                        .filter(|o| !o.is_empty())
-                        .collect()
+                let inner = self.children(node, properties, depth);
+                let (first, last) = (attribute("prefixOverrides"), attribute("suffixOverrides"));
+                let list = |text: &'_ str| -> Vec<String> {
+                    let parts = text.split('|').filter(|o| !o.is_empty());
+                    parts.map(str::to_string).collect()
                 };
-                let (first, last) = (list("prefixOverrides"), list("suffixOverrides"));
+                let (first, last) = (list(&first), list(&last));
+                let first: Vec<&str> = first.iter().map(String::as_str).collect();
+                let last: Vec<&str> = last.iter().map(String::as_str).collect();
                 trim(
                     &inner,
-                    attribute("prefix"),
+                    &attribute("prefix"),
                     &first,
-                    attribute("suffix"),
+                    &attribute("suffix"),
                     &last,
                 )
             }
             "foreach" => {
                 // Twice, since one value would prove more than a list does.
-                let inner = self.children(node, space, properties, depth);
-                let (open, close) = (attribute("open"), attribute("close"));
-                match node.attribute("separator") {
-                    Some(separator) => format!("{open}{inner}{separator}{inner}{close}"),
-                    None => format!("{open}{inner}{close}"),
+                let name = attribute("index");
+                let mut around = self.index.take();
+                let mut parts = vec![];
+                for i in 0..2 {
+                    self.index = (!name.is_empty()).then(|| (name.clone(), i));
+                    parts.push(self.children(node, properties, depth));
                 }
+                self.index = around.take();
+                let separator = attribute("separator");
+                let separator = if separator.is_empty() {
+                    " ".into()
+                } else {
+                    separator
+                };
+                format!(
+                    "{}{}{}",
+                    attribute("open"),
+                    parts.join(&separator),
+                    attribute("close")
+                )
             }
             // <selectKey> is written as a statement of its own.
             _ => String::new(),
@@ -382,24 +616,32 @@ impl<'a, 'i> Render<'_, 'a, 'i> {
     fn include(
         &mut self,
         node: Node<'a, 'i>,
-        space: &str,
         properties: &BTreeMap<String, String>,
         depth: usize,
     ) -> String {
-        let refid = substitute(node.attribute("refid").unwrap_or_default(), properties);
-        let local = format!("{space}.{refid}");
+        let refid = attribute_of(node, "refid", properties);
+        let local = format!("{}.{refid}", self.space);
         let fragments = self.fragments;
-        let Some((fragment, home)) = fragments.get(&local).or_else(|| fragments.get(&refid)) else {
+        let Some(fragment) = fragments.get(&local).or_else(|| fragments.get(&refid)) else {
             self.problem = Some(format!("fragment `{refid}` is not in the mappers"));
             return String::new();
         };
         let mut inner = properties.clone();
         for property in node.children().filter(|n| n.has_tag_name("property")) {
-            let get = |name: &str| property.attribute(name).unwrap_or_default();
-            inner.insert(get("name").into(), substitute(get("value"), properties));
+            let name = property.attribute("name").unwrap_or_default();
+            inner.insert(name.into(), attribute_of(property, "value", properties));
         }
-        self.children(*fragment, home, &inner, depth)
+        self.children(*fragment, &inner, depth)
     }
+}
+
+fn attribute_of(node: Node, name: &str, properties: &BTreeMap<String, String>) -> String {
+    substitute(node.attribute(name).unwrap_or_default(), properties)
+}
+
+/// A test on one line, as part of a name.
+fn shown(test: &str) -> String {
+    test.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// What `<trim>` does: overrides are cut at the ends, whatever their case.
@@ -471,53 +713,61 @@ fn fill_in(text: &str, rules: &Rules) -> String {
         Engine::SqlServer => "@p1",
         _ => "?",
     };
+    let part = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = String::new();
-    let mut quote: Option<char> = None;
+    // The end of what is not looked into: a quote, or a comment.
+    let mut until: Option<&str> = None;
     let mut sorting = false;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let mut step = c.len_utf8();
+        if let Some(end) = until {
+            if rest.starts_with(end) {
+                out += end;
+                rest = &rest[end.len()..];
+                until = None;
+                continue;
+            }
+        } else {
+            let starts = [
+                ("--", "\n"),
+                ("/*", "*/"),
+                ("'", "'"),
+                ("\"", "\""),
+                ("`", "`"),
+            ];
+            if let Some((start, end)) = starts.iter().find(|(start, _)| rest.starts_with(start)) {
+                out += start;
+                rest = &rest[start.len()..];
+                until = Some(end);
+                continue;
+            }
+        }
         match c {
-            PARAM => out += value,
-            OPEN => {
-                let name: String = chars.by_ref().take_while(|c| *c != CLOSE).collect();
-                if quote.is_some() {
-                    out.push('x');
-                    continue;
+            PARAM => {
+                out += if until.is_some() { "?" } else { value };
+                // `$1and` would be one word.
+                if rest[step..].starts_with(part) {
+                    out.push(' ');
                 }
-                let before = out.trim_end();
-                let word = last_word(before);
-                let valued = before.ends_with(['=', '<', '>', '('])
-                    && !last_word(before.trim_end_matches('(').trim_end())
-                        .eq_ignore_ascii_case("from")
-                    || [
-                        "limit", "offset", "top", "like", "between", "interval", "in", "values",
-                    ]
-                    .contains(&word.to_lowercase().as_str());
-                let glued = out.len() == before.len() && !before.ends_with([',', '(', '=']);
-                let named = before.ends_with(|c: char| c.is_alphanumeric() || "_)`\"]".contains(c));
-                let listed = before.strip_suffix('(').map(|b| last_word(b.trim_end()));
-                if listed.is_some_and(|w| w.eq_ignore_ascii_case("in")) {
-                    // More than one, as for <foreach>.
-                    out += &format!("{value}, {value}");
-                } else if valued {
-                    out += value;
-                } else if sorting && named && !glued && !word.eq_ignore_ascii_case("by") {
-                    // ASC or DESC
+            }
+            OPEN => {
+                let end = rest.find(CLOSE).unwrap_or(rest.len() - CLOSE.len_utf8());
+                let name = &rest[step..end];
+                step = end + CLOSE.len_utf8();
+                let name = name.split([',', '(']).next().unwrap_or_default();
+                let clean = |c: char| if c.is_ascii_alphanumeric() { c } else { '_' };
+                let name: String = name.chars().map(clean).collect();
+                let name = format!("mybatis_{name}");
+                if let Some(end) = until {
+                    out += if end == "'" { "x" } else { &name };
                 } else {
-                    let name = name.split([',', '(']).next().unwrap_or_default();
-                    let clean = |c: char| if c.is_ascii_alphanumeric() { c } else { '_' };
-                    out += "mybatis_";
-                    out.extend(name.chars().map(clean));
+                    paste(&mut out, &name, value, sorting);
                 }
             }
             _ => {
-                match quote {
-                    Some(q) if q == c => quote = None,
-                    None if ['\'', '"', '`'].contains(&c) => quote = Some(c),
-                    _ => {}
-                }
                 out.push(c);
-                if quote.is_none() && !c.is_alphanumeric() && c != '_' {
+                if until.is_none() && !part(c) {
                     let words = out.trim_end();
                     let word = last_word(words).to_lowercase();
                     if word == "by" {
@@ -530,8 +780,33 @@ fn fill_in(text: &str, rules: &Rules) -> String {
                 }
             }
         }
+        rest = &rest[step..];
     }
     out
+}
+
+/// Adds the text of a `${...}`, going by what stands in front.
+fn paste(out: &mut String, name: &str, value: &str, sorting: bool) {
+    let before = out.trim_end();
+    let word = last_word(before).to_lowercase();
+    let list = before
+        .strip_suffix('(')
+        .map(|b| last_word(b.trim_end()).to_lowercase());
+    let glued = out.len() == before.len() && !before.ends_with([',', '(', '=']);
+    let named = before.ends_with(|c: char| c.is_alphanumeric() || "_)`\"]".contains(c));
+    if list.as_deref() == Some("in") {
+        // More than one, as for <foreach>.
+        *out += &format!("{value}, {value}");
+    } else if list.as_deref() == Some("values")
+        || before.ends_with(['=', '<', '>'])
+        || ["limit", "offset", "top", "like", "between", "interval"].contains(&word.as_str())
+    {
+        *out += value;
+    } else if sorting && named && !glued && word != "by" {
+        // ASC or DESC
+    } else {
+        *out += name;
+    }
 }
 
 fn last_word(text: &str) -> &str {

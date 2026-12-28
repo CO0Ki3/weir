@@ -100,9 +100,9 @@ written under its namespace and id, with the file and line it comes from. Values
 become placeholders and `<foreach>` a list of two.
 
 Optional parts are left in. A statement with a `<choose>`, or with `<if>` tests that
-cannot all hold, is written once for each branch, up to eight times. With `--bare` it
-also comes without its optional parts, which shows what is read when a caller passes
-no condition at all.
+cannot all hold, is written once for each branch, up to 16 times, and named after the
+test, as in `shop.find[by == 'email']`. With `--bare` it also comes without its
+optional parts, which shows what is read when a caller passes no condition at all.
 
 Text that is pasted in by `${...}` is only known to the application. Where a value
 belongs it counts as one, and elsewhere the query is reported as not understood.
