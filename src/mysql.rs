@@ -47,6 +47,99 @@ impl Chunk {
         }
     }
 
+    /// Unquoted words of the statement with their positions, in upper case.
+    fn words(&self) -> impl Iterator<Item = (usize, String)> + '_ {
+        self.tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| match &t.token {
+                Token::Word(w) if w.quote_style.is_none() => Some((i, w.value.to_uppercase())),
+                _ => None,
+            })
+    }
+
+    pub fn starts_with(&self, words: &[&str]) -> bool {
+        let mut found = self.words().map(|(_, w)| w);
+        words.iter().all(|w| found.next().as_deref() == Some(w))
+    }
+
+    pub fn is_create_view(&self) -> bool {
+        let head = self.words().map(|(_, w)| w).take_while(|w| w != "AS");
+        self.starts_with(&["CREATE"]) && head.into_iter().any(|w| w == "VIEW")
+    }
+
+    /// Nesting depth in front of every token.
+    fn depths(&self) -> Vec<i32> {
+        let mut depth = 0;
+        let step = |t: &TokenWithSpan| {
+            let now = depth;
+            match t.token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+            now
+        };
+        self.tokens.iter().map(step).collect()
+    }
+
+    /// Removes a trailing `PARTITION BY`, which the parser does not know.
+    pub fn cut_partitions(&mut self) -> bool {
+        let depths = self.depths();
+        let start = self
+            .words()
+            .find(|(i, w)| w == "PARTITION" && depths[*i] == 0)
+            .map(|(i, _)| i);
+        if let Some(start) = start {
+            self.tokens.truncate(start);
+        }
+        start.is_some()
+    }
+
+    /// Removes `INVISIBLE` and `VISIBLE` from index definitions and returns
+    /// the names of the invisible ones, in lower case.
+    pub fn cut_invisible(&mut self) -> Vec<String> {
+        let depths = self.depths();
+        let mut names = vec![];
+        let mut cut = vec![];
+        for (i, word) in self.words() {
+            if depths[i] != 1 || !matches!(word.as_str(), "INVISIBLE" | "VISIBLE") {
+                continue;
+            }
+            // The definition starts after the previous comma of the table body.
+            let start = (0..i)
+                .rev()
+                .find(|j| {
+                    let token = &self.tokens[*j].token;
+                    (*token == Token::Comma && depths[*j] == 1)
+                        || (*token == Token::LParen && depths[*j] == 0)
+                })
+                .map_or(0, |j| j + 1);
+            let mut after_key = self.tokens[start..i]
+                .iter()
+                .filter_map(|t| match &t.token {
+                    Token::Word(w) => Some(w),
+                    _ => None,
+                })
+                .skip_while(|w| {
+                    w.quote_style.is_some()
+                        || !matches!(w.value.to_uppercase().as_str(), "KEY" | "INDEX")
+                });
+            // An invisible column has no KEY in front. Leave it to the parser.
+            if after_key.next().is_none() {
+                continue;
+            }
+            cut.push(i);
+            if word == "INVISIBLE" {
+                names.extend(after_key.next().map(|w| w.value.to_lowercase()));
+            }
+        }
+        for i in cut.into_iter().rev() {
+            self.tokens.remove(i);
+        }
+        names
+    }
+
     fn text(&self) -> String {
         self.tokens
             .iter()
