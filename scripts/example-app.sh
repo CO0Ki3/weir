@@ -25,7 +25,7 @@ elif [ -f "$app/Gemfile" ]; then
   (cd "$app" && bundle install --quiet)
   run() { (cd "$app" && bundle exec ruby app.rb "$database://$2@$1/$3" "$3"); }
 elif [ -f "$app/composer.json" ]; then
-  composer install --quiet --no-interaction --working-dir "$app"
+  composer install --no-interaction --no-progress --working-dir "$app"
   run() { php "$app/app.php" "$database://$2@$1/$3" "$3"; }
 elif ls "$app"/*.csproj > /dev/null 2>&1; then
   dotnet build "$app" -v quiet --nologo
