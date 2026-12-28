@@ -2,11 +2,12 @@
 //!
 //! `catalog` reads the schema, `mysql` lowers MySQL statements into the logical plan in `plan`,
 //! `facts` derives keys and functional dependencies, `access` finds usable indexes,
-//! and `analyze` reports diagnostics.
+//! `analyze` reports diagnostics, and `diff` compares them across two schemas.
 
 pub mod access;
 pub mod analyze;
 pub mod catalog;
+pub mod diff;
 pub mod facts;
 pub mod mysql;
 pub mod plan;
