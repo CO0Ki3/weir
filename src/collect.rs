@@ -70,29 +70,65 @@ impl From<String> for Logged {
 
 /// How many other statements can stand between two runs of one. Loading an entry
 /// can take several.
-const BETWEEN: usize = 3;
+const BETWEEN: usize = 9;
+
+#[derive(Default)]
+struct Run {
+    /// Where it was last.
+    at: usize,
+    count: usize,
+    values: Vec<String>,
+    differs: bool,
+}
 
 /// Follows one connection to see which queries run again and again.
 #[derive(Default)]
 struct Session {
     position: usize,
-    /// For each query: where it ran last, how often in a row, and with which values.
-    runs: BTreeMap<String, (usize, usize, BTreeSet<String>)>,
+    /// Queries since the last end of a transaction.
+    together: usize,
+    runs: BTreeMap<String, Run>,
 }
 
 impl Session {
     /// Counts a run and returns how many there are in a row, and whether the
     /// values differ.
-    fn count(&mut self, query: &str, values: String) -> (usize, bool) {
+    fn count(&mut self, query: &str, values: Vec<String>) -> (usize, bool) {
         self.position += 1;
-        let run = self.runs.entry(query.to_string()).or_default();
-        if run.1 == 0 || self.position - run.0 > BETWEEN + 1 {
-            *run = (0, 0, BTreeSet::new());
+        self.together += 1;
+        match self.runs.get_mut(query) {
+            Some(run) if self.position - run.at <= BETWEEN + 1 => {
+                run.at = self.position;
+                run.count += 1;
+                run.differs |= run.values != values;
+                (run.count, run.differs)
+            }
+            _ => {
+                let run = Run {
+                    at: self.position,
+                    count: 1,
+                    values,
+                    differs: false,
+                };
+                self.runs.insert(query.to_string(), run);
+                (1, false)
+            }
         }
-        run.0 = self.position;
-        run.1 += 1;
-        run.2.insert(values);
-        (run.1, run.2.len() > 1)
+    }
+
+    /// A transaction is one piece of work, and the next one another, such as the
+    /// next test. Unless each query has its own, as without a service around them.
+    fn end_transaction(&mut self) {
+        if self.together > 1 {
+            self.runs.clear();
+        }
+        self.together = 0;
+    }
+
+    /// Tests write their data first. What was read before belongs to another one.
+    fn write(&mut self) {
+        self.runs.clear();
+        self.together += 1;
     }
 }
 
@@ -133,15 +169,15 @@ pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
             continue;
         };
         for chunk in chunks {
-            // Another transaction is another piece of work, such as the next test.
-            let ends = [["COMMIT"], ["ROLLBACK"], ["BEGIN"], ["START"]];
-            if ends.iter().any(|e| chunk.starts_with(e)) {
-                *session = Session::default();
-            }
             let kinds = [
                 "SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE",
             ];
             let wanted = kinds.iter().any(|k| chunk.starts_with(&[k]));
+            // The JDBC driver of SQL Server sends `IF @@TRANCOUNT > 0 COMMIT TRAN`.
+            let ends = ["COMMIT", "ROLLBACK", "BEGIN", "START"];
+            if !wanted && ends.iter().any(|e| chunk.has_word(e)) {
+                session.end_transaction();
+            }
             // `SELECT @@version` and the like read no table.
             let connection = chunk.starts_with(&["SELECT"]) && !chunk.has_word("FROM")
                 || rules.is_oracle() && reads_only_dual(&chunk);
@@ -153,20 +189,26 @@ pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
                     format!("-- params: {params}\n")
                 };
                 let key = chunk.fingerprint() + &typed;
-                let counts = chunk.starts_with(&["SELECT"]) || chunk.starts_with(&["WITH"]);
-                // Oracle lists a statement once for each table that it reads.
-                let runs = match continues || rules.is_oracle() {
-                    true => (1, false),
-                    false => session.count(&key, chunk.untagged() + &values),
+                let writes = ["INSERT", "UPDATE", "DELETE", "MERGE"];
+                let reads = chunk.starts_with(&["SELECT"])
+                    || chunk.starts_with(&["WITH"]) && !writes.iter().any(|w| chunk.has_word(w));
+                // Oracle lists a statement once for each table that it reads. A list of
+                // values reads many rows at once already.
+                let runs = if !reads {
+                    session.write();
+                    (1, false)
+                } else if continues || rules.is_oracle() || chunk.has_value_list() {
+                    (1, false)
+                } else {
+                    let own = chunk.values().into_iter().chain([values.clone()]);
+                    session.count(&chunk.fingerprint(), own.collect())
                 };
                 let seen = distinct.entry(key).or_insert_with(|| Seen {
                     sql: typed + &chunk.untagged(),
                     ..Seen::default()
                 });
                 seen.origins.extend(chunk.origins());
-                if counts {
-                    seen.runs = seen.runs.max(runs);
-                }
+                seen.runs = seen.runs.max(runs);
             }
         }
     }
@@ -298,6 +340,12 @@ fn plain_statements(log: &str) -> Vec<Logged> {
 /// query with parameters to a procedure, as text.
 fn sqlserver_statements(log: &str) -> Vec<Logged> {
     let mut found = vec![];
+    // `sp_prepexec` returns a number that later calls name.
+    let mut prepared: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    let number = |text: &str| -> String {
+        let text = text.trim_start();
+        text.chars().take_while(char::is_ascii_digit).collect()
+    };
     for line in log.lines() {
         let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -326,13 +374,28 @@ fn sqlserver_statements(log: &str) -> Vec<Logged> {
             // The other way round, and the types can be missing.
             let params = parts.first().filter(declares).cloned();
             let sql = parts.get(usize::from(params.is_some()));
+            let params = params.unwrap_or_default();
+            if let (Some(sql), Some((_, handle))) = (sql, lower.split_once("set @p1=")) {
+                let key = (session.clone(), number(handle));
+                prepared.insert(key, (sql.clone(), params.clone()));
+            }
             found.extend(sql.cloned().map(|sql| Logged {
                 sql,
-                params: params.unwrap_or_default(),
-                session: session.clone(),
+                params,
+                session,
                 values: text.to_string(),
                 ..Logged::default()
             }));
+        } else if let Some((_, call)) = lower.split_once("sp_execute ") {
+            if let Some((sql, params)) = prepared.get(&(session.clone(), number(call))) {
+                found.push(Logged {
+                    sql: sql.clone(),
+                    params: params.clone(),
+                    session,
+                    values: text.to_string(),
+                    ..Logged::default()
+                });
+            }
         } else {
             found.push(Logged {
                 session,

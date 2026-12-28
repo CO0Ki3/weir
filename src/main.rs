@@ -34,7 +34,8 @@ them too.
 check and diff read weir.toml in the current folder, if there is one, for problems
 to ignore. --config takes another file.
 
-diff exits with 1 if a query got worse, or with --strict if a new query has problems. Any error exits with 2.";
+diff exits with 1 if a query got worse, or with --strict if a new query has problems
+or an old one runs more often. Any error exits with 2.";
 
 /// Long chains of AND and OR nest deeply, so the work gets a roomy stack.
 const STACK: usize = 256 * 1024 * 1024;
@@ -406,8 +407,9 @@ fn compare(args: Args) -> Result<ExitCode, String> {
             queries.push((statement, change));
         }
     }
-    let worse = queries.iter().filter(|(_, c)| !c.worse.is_empty()).count();
-    let failed = worse > 0 || (args.strict && !added.is_empty());
+    let worse = queries.iter().filter(|(_, c)| c.is_worse()).count();
+    let more = queries.iter().filter(|(_, c)| !c.worse.is_empty()).count() - worse;
+    let failed = worse > 0 || (args.strict && (more > 0 || !added.is_empty()));
     let code = ExitCode::from(u8::from(failed));
 
     if args.mermaid {
@@ -444,10 +446,10 @@ fn compare(args: Args) -> Result<ExitCode, String> {
     }
     for (statement, change) in &queries {
         let loc = &statement.loc;
-        let verdict = if change.worse.is_empty() {
-            "got better"
-        } else {
-            "got worse"
+        let verdict = match (change.is_worse(), change.worse.is_empty()) {
+            (true, _) => "got worse",
+            (false, false) => "runs more often",
+            (false, true) => "got better",
         };
         println!("{}:{} {verdict}", loc.file, loc.line);
         println!("  {}", one_line(&statement.sql));

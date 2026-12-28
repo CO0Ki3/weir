@@ -374,6 +374,9 @@ fn patterns_put_together() {
         ("mysql", "?"),
         ("postgresql", "'%' || $1 || '%'"),
         ("sqlserver", "'%' + @p1 + '%'"),
+        ("sqlserver", "N'%' + @p1"),
+        ("sqlserver", "N'%x%'"),
+        ("sqlserver", "concat('', N'%', @p1)"),
         ("sqlite", "'%' || ? || '%'"),
         ("oracle", "'%' || :1 || '%'"),
     ] {

@@ -420,6 +420,24 @@ pub enum Expr {
     },
 }
 
+/// A literal without its quotes, and the `N` or `E` in front.
+fn content(literal: &str) -> &str {
+    let quotes = ['\'', '"'];
+    let bare = literal.trim_start_matches(['N', 'n', 'E', 'e']);
+    let bare = if bare.starts_with(quotes) {
+        bare
+    } else {
+        literal
+    };
+    bare.trim_matches(quotes)
+}
+
+/// The first of several joined texts that is not empty.
+fn first_part(args: &[Expr]) -> Option<&Expr> {
+    let empty = |e: &&Expr| matches!(e, Expr::Literal { value, .. } if content(value).is_empty());
+    args.iter().find(|e| !empty(e))
+}
+
 fn joins_text(function: &str) -> bool {
     ["concat", "||", "+"].contains(&function.to_lowercase().as_str())
 }
@@ -435,11 +453,9 @@ impl Expr {
     /// True for a LIKE pattern such as `'%kim'` or `concat('%', ?)`.
     pub fn starts_with_wildcard(&self) -> bool {
         match self {
-            Expr::Literal { value, .. } => value
-                .trim_start_matches(['\'', '"'])
-                .starts_with(['%', '_']),
+            Expr::Literal { value, .. } => content(value).starts_with(['%', '_']),
             Expr::Call { name, args } if joins_text(name) => {
-                args.first().is_some_and(Expr::starts_with_wildcard)
+                first_part(args).is_some_and(Expr::starts_with_wildcard)
             }
             _ => false,
         }
@@ -450,7 +466,7 @@ impl Expr {
         match self {
             Expr::Literal { .. } => false,
             Expr::Call { name, args } if joins_text(name) => {
-                args.first().is_none_or(Expr::starts_unknown)
+                first_part(args).is_none_or(Expr::starts_unknown)
             }
             _ => true,
         }

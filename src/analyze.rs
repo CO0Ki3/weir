@@ -219,14 +219,18 @@ impl Reporter<'_> {
             return;
         };
         let message = format!("runs {} times in a row", runs.count);
-        let note = if runs.same {
-            "the values are the same each time, so the first result can be kept"
+        // The same page can have several tests.
+        let (severity, note) = if runs.same {
+            let note = "the values are the same each time, so the first result can be kept";
+            (Severity::Info, note)
         } else {
-            "each time with other values; a join or IN (...) can read all of them at once"
+            let note = "each time with other values; if these are the rows of another query, a join or \
+                        IN (...) can read all of them at once";
+            (Severity::Warning, note)
         };
         let tables = self.tables.iter().flatten().cloned().collect();
         self.add(
-            Severity::Warning,
+            severity,
             "repeated-query",
             tables,
             message,

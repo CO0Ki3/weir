@@ -1,7 +1,7 @@
 //! Compares what two versions of a schema mean for the same queries.
 
 use crate::access::{self, Access, Block, Path, Scan};
-use crate::analyze::{Diagnostic, Severity, analyze, full_scan};
+use crate::analyze::{Diagnostic, REPEATED, Severity, analyze, full_scan};
 use crate::catalog::{Catalog, Index, Table, View};
 use crate::facts::Context;
 use crate::ignore::Ignores;
@@ -21,7 +21,15 @@ pub struct Change {
     pub schema: Vec<String>,
 }
 
+/// How often a query runs depends on the tests as well, so it alone fails nothing.
+const REPEATS: &str = "repeated-query";
+
 impl Change {
+    /// Whether the query itself got worse, and does not only run more often.
+    pub fn is_worse(&self) -> bool {
+        self.worse.iter().any(|d| d.code != REPEATS)
+    }
+
     fn new(
         worse: Vec<Diagnostic>,
         mut better: Vec<Diagnostic>,
@@ -133,7 +141,7 @@ pub fn compare(before: Side, after: Side, ignores: &Ignores) -> Change {
     worse.extend(missing_from(&new, &old, &plain, &plain, &excuses));
     better.extend(missing_from(&old, &new, &plain, &plain, &remains));
     worse.extend(more_runs(&new, before.0, after.0));
-    better.extend(more_runs(&old, after.0, before.0));
+    better.extend(no_more_runs(&old, after.0));
     worse.extend(lost_paths(&old_blocks, &new_blocks, before.0, &Some));
 
     let read = before.0.relations.iter().filter_map(|r| r.table.as_ref());
@@ -201,7 +209,7 @@ fn compare_by_table(before: Side, after: Side, views: Vec<String>, ignores: &Ign
     }
     let pair = |rel: RelId| pairs.get(&rel).copied();
     worse.extend(more_runs(&new, before.0, after.0));
-    better.extend(more_runs(&old, after.0, before.0));
+    better.extend(no_more_runs(&old, after.0));
     worse.extend(lost_paths(&old_blocks, &new_blocks, before.0, &pair));
 
     let names = before.0.relations.iter().chain(&after.0.relations);
@@ -266,7 +274,11 @@ pub fn compare_rewritten(before: Side, after: Side, ignores: &Ignores) -> Change
             .cloned()
             .collect()
     };
-    let (worse, better) = (without(&new, &old, &excuses), without(&old, &new, &remains));
+    let (mut worse, mut better) = (without(&new, &old, &excuses), without(&old, &new, &remains));
+    worse.retain(|d| d.code != REPEATS);
+    better.retain(|d| d.code != REPEATS);
+    worse.extend(more_runs(&new, before.0, after.0));
+    better.extend(no_more_runs(&old, after.0));
     Change::new(worse, better, vec![], ignores, (before, after))
 }
 
@@ -323,7 +335,7 @@ fn missing_from(
     a.iter()
         .enumerate()
         .filter(|(_, d)| d.severity != Severity::Info)
-        .filter(|(_, d)| !["full-scan", "repeated-query"].contains(&d.code))
+        .filter(|(_, d)| !["full-scan", REPEATS].contains(&d.code))
         .filter(|(_, d)| !ADVICE.contains(&d.code))
         .filter(|(i, d)| {
             let own = key(d, text_a);
@@ -364,11 +376,19 @@ fn more_runs(found: &[Diagnostic], before: &Statement, after: &Statement) -> Vec
     let count = |s: &Statement| s.runs.map_or(1, |r| r.count);
     let (old, new) = (count(before), count(after));
     let mut found: Vec<Diagnostic> = found.to_vec();
-    found.retain(|d| d.code == "repeated-query" && new >= 2 * old);
+    found.retain(|d| d.code == REPEATS && d.severity != Severity::Info && new >= 2 * old);
     for d in &mut found {
         d.notes.push(format!("it was {old} before"));
     }
     found
+}
+
+/// The repetition in `found` if there is none any more.
+fn no_more_runs(found: &[Diagnostic], after: &Statement) -> Vec<Diagnostic> {
+    let few = after.runs.is_none_or(|r| r.count < REPEATED);
+    let found = found.iter().filter(|d| d.code == REPEATS && few);
+    let found = found.filter(|d| d.severity != Severity::Info);
+    found.cloned().collect()
 }
 
 /// Index seeks the old schema allowed and the new one does not. Row counts

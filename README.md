@@ -76,20 +76,24 @@ queries that no test runs.
 
 Loading a list and then one more query for each entry, known as N+1, makes a page slow
 although every single query is fast. `collect` notes how often a query ran in a row on
-one connection, with at most three others in between, and `check` and `diff` report it
+one connection, with at most nine others in between, and `check` and `diff` report it
 from three times on:
 
 ```
 warning[repeated-query]: runs 40 times in a row
-  - each time with other values; a join or IN (...) can read all of them at once
+  - each time with other values; if these are the rows of another query, a join or IN (...) can read all of them at once
 ```
 
-`diff` says that a query got worse if it runs at least twice as often in a row as
-before. The end of a transaction ends a row, so that tests of the same page do not add
-up. Give your tests a list with three entries or more, or there is nothing to see. For
-Oracle this does not work, since its audit log repeats statements by itself. For SQLite,
-add the key `session` to each line if there are several connections, and `values` if the
-values are not in the text.
+`diff` reports a query that runs at least twice as often in a row as before, or that is
+new. A log cannot tell a loop in the application from three tests of one page, so this
+fails the check only with `--strict`. To keep tests apart, a write or the end of a
+transaction with several queries ends a row.
+
+Give your tests a list with three entries or more, or there is nothing to see. Queries
+that an application sends in parallel over several connections are not found, and none
+are for Oracle, whose audit log repeats statements by itself. For SQLite, add the key
+`session` to each line if there are several connections, and `values` if the values are
+not in the text.
 
 A log does not say which code sent a query, but many libraries can add that as a
 comment. Reports then show the place, such as `from app/models/order.rb:31`. Both

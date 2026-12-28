@@ -1172,6 +1172,35 @@ impl Chunk {
         self.comments().filter_map(read).collect()
     }
 
+    /// The values in the text.
+    pub fn values(&self) -> Vec<String> {
+        let tokens = self.tokens.iter().map(|t| &t.token);
+        let value = |t: &&Token| {
+            matches!(
+                t,
+                Token::Number(..)
+                    | Token::SingleQuotedString(_)
+                    | Token::DoubleQuotedString(_)
+                    | Token::NationalStringLiteral(_)
+            )
+        };
+        tokens.filter(value).map(|t| t.to_string()).collect()
+    }
+
+    /// Whether it has an `IN` with more than one value.
+    pub fn has_value_list(&self) -> bool {
+        let tokens = self.tokens.iter().map(|t| &t.token);
+        let tokens: Vec<&Token> = tokens
+            .filter(|t| !matches!(t, Token::Whitespace(_)))
+            .collect();
+        tokens.windows(4).any(|w| {
+            matches!(w[0], Token::Word(word) if word.value.eq_ignore_ascii_case("in"))
+                && *w[1] == Token::LParen
+                && !matches!(w[2], Token::Word(_))
+                && *w[3] == Token::Comma
+        })
+    }
+
     /// From the `-- runs: 12` line that `weir collect` writes.
     fn runs(&self) -> Option<Runs> {
         let mut lines = self
@@ -1249,8 +1278,12 @@ impl Chunk {
                 | Token::DoubleQuotedString(s)
                 | Token::NationalStringLiteral(s) => {
                     // Whether a pattern starts with a wildcard decides if an index helps.
-                    let joined = ["like", "concat", "("].map(String::from);
-                    let pattern = out.last().is_some_and(|w| w == "like") || out.ends_with(&joined);
+                    let joined = ["concat", "("].map(String::from);
+                    let mut before = out.as_slice();
+                    while let Some(rest) = before.strip_suffix(&joined) {
+                        before = rest;
+                    }
+                    let pattern = before.last().is_some_and(|w| w == "like");
                     if pattern && s.starts_with(['%', '_']) {
                         "?%"
                     } else {
