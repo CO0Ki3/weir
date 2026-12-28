@@ -16,6 +16,11 @@ pub struct Relation {
     pub table: Option<String>,
     /// Output columns of a derived table or union, where known.
     pub columns: Option<Vec<String>>,
+    /// The columns that `columns` pass on unchanged, where they do.
+    pub origins: Vec<Option<ColumnRef>>,
+    /// Inside a CTE that is used more than once. What holds for one use need
+    /// not hold for the text they share.
+    pub shared: bool,
     /// Indexes named in `USE`, `FORCE` or `IGNORE INDEX`.
     pub index_hints: Vec<String>,
 }
@@ -85,6 +90,10 @@ pub struct Write {
     pub columns: Vec<Expr>,
     /// Values per row of an INSERT, if that is known.
     pub width: Option<usize>,
+    /// Columns that are given nothing but DEFAULT.
+    pub defaulted: Vec<usize>,
+    /// `INSERT IGNORE` fills in missing values.
+    pub ignore: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

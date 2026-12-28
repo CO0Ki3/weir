@@ -75,6 +75,10 @@ def generate(rng):
         if rng.random() < 0.15:
             on.append(f"{column(rels[i:i+1])} = (select max(q.id) from t2 q where q.t1_id = {column(rels[:i])})")
         kinds.append(rng.choice(["join", "left join"]))
+        shared = sorted(set(COLUMNS[rels[i][0]]) & set(COLUMNS[rels[i - 1][0]]))
+        if i == 1 and shared and rng.random() < 0.15:
+            source += f" {kinds[-1]} {table(i)} using ({rng.choice(shared)})"
+            continue
         source += f" {kinds[-1]} {table(i)} on {' and '.join(on)}"
     where = [condition(rels) for _ in range(rng.choice([0, 1, 1, 2]))]
     if where:
