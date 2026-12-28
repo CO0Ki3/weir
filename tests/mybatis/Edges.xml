@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="shop.Edges">
+  <select id="leading" resultType="map">
+    select id from orders
+    <where>
+      <if test="userId != null">
+        OR
+        user_id = #{userId}</if>
+      <if test="status != null">	and	status = #{status}</if>
+    </where>
+  </select>
+  <update id="suffixes">
+    update orders <set>status = #{status}, <if test="memo != null">memo = #{memo} , </if></set> where id = #{id}
+  </update>
+  <!-- `android` starts with "and" but not with "and ". -->
+  <select id="words" resultType="map">
+    select id from orders <where>android = #{id}</where> <trim prefix="and" prefixOverrides="OR|AND">order_no = #{id}</trim>
+  </select>
+  <select id="nested" resultType="map">
+    select id from orders where
+    <foreach collection="orders" item="o" open="(" close=")" separator=" or ">
+      (user_id = #{o.userId} <if test="ids != null">and id in <foreach collection="ids" item="i" open="(" close=")" separator=",">#{i}</foreach></if>)
+    </foreach>
+  </select>
+  <select id="text" resultType="map">
+    select '#' , '$', "a" , `status` from orders where memo &lt;&gt; '&amp;' and memo = #{memo, typeHandler=org.apache.ibatis.type.StringTypeHandler} /* and #1 */
+  </select>
+  <select id="lone" resultType="map">select id from orders <where><if test="id != null">/* by id */ and id = #{id}</if></where></select>
+  <select id="empty" resultType="map">select id from orders <where> </where><trim prefix="x"> </trim> limit 5</select>
+  <select id="deep" resultType="map">
+    select id from orders <where>
+      <choose>
+        <when test="by == 'first'"><if test="kind == 'paid'">and status = 'x'</if><if test="kind == 'open'">and status = 'z'</if></when>
+        <when test="by == 'second'"><if test="kind == 'paid'">and memo = 'x'</if><if test="kind == 'open'">and memo = 'y'</if></when>
+      </choose>
+    </where>
+  </select>
+</mapper>

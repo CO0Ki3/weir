@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="shop.OrderMapper">
+  <!-- Not every row: <if> in a comment is text. -->
+  <sql id="columns">o.id, o.user_id, o.status, o.created_at</sql>
+  <sql id="page">limit #{limit} offset #{offset}</sql>
+  <sql id="owned">${alias}.user_id = #{userId}</sql>
+
+  <select id="find" resultType="map">
+    select <include refid="columns"/>
+    from orders o
+    <where>
+      <if test="userId != null">and o.user_id = #{userId}</if>
+      <if test="status != null and status != ''">
+        and o.status = #{status,jdbcType=VARCHAR}
+      </if>
+      <if test="from != null"><![CDATA[ and o.created_at >= #{from} and o.created_at < #{to} ]]></if>
+      <if test="ids != null and ids.size() > 0">
+        and o.id in
+        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+      </if>
+    </where>
+    order by o.created_at desc
+    <include refid="page"/>
+  </select>
+
+  <select id="search" resultType="map">
+    select o.id from orders o
+    where o.user_id = #{userId}
+    <choose>
+      <when test="by == 'status'">and o.status = #{value}</when>
+      <when test="by == 'memo'">and o.memo like concat('%', #{value}, '%')</when>
+      <otherwise>and o.shipped_at is null</otherwise>
+    </choose>
+  </select>
+
+  <select id="sorted" resultType="map">
+    select o.id from orders o where o.user_id = #{userId}
+    <if test="sort == 'new'">order by o.created_at desc</if>
+    <if test="sort == 'old'">order by o.created_at</if>
+    limit 20
+  </select>
+
+  <select id="ofOwner" resultType="map">
+    select o.id from orders o where
+    <include refid="owned"><property name="alias" value="o"/></include>
+    and exists (select 1 from orders p where <include refid="shop.OrderMapper.owned"><property name="alias" value="p"/></include>)
+  </select>
+
+  <update id="change">
+    update orders
+    <set>
+      <if test="status != null">status = #{status},</if>
+      <if test="memo != null">memo = #{memo},</if>
+    </set>
+    where id = #{id}
+  </update>
+
+  <update id="ship">
+    update orders
+    <trim prefix="SET" suffixOverrides=",">shipped_at = now(), memo = #{memo},</trim>
+    <trim prefix="where (" prefixOverrides="and |or " suffix=")"> or id = #{id} and status = 'PAID'</trim>
+  </update>
+
+  <insert id="addAll" useGeneratedKeys="true" keyProperty="id">
+    insert into orders (user_id, status, created_at) values
+    <foreach collection="orders" item="o" separator=",">(#{o.userId}, #{o.status}, now())</foreach>
+  </insert>
+
+  <insert id="add">
+    <selectKey keyProperty="id" resultType="long" order="AFTER">select last_insert_id()</selectKey>
+    insert into orders (user_id, status, created_at) values (#{userId}, #{status}, now())
+  </insert>
+
+  <delete id="removeOld">
+    delete from orders where created_at &lt; #{before} -- expired
+  </delete>
+</mapper>

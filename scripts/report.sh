@@ -3,8 +3,15 @@
 set -euo pipefail
 
 work=$(mktemp -d)
-"$WEIR" collect --database "$DATABASE" "$BEFORE_LOG" > "$work/before-queries.sql"
-"$WEIR" collect --database "$DATABASE" "$AFTER_LOG" > "$work/after-queries.sql"
+# Statements from another source, such as `weir mybatis`, come as SQL already.
+queries() {
+  case "$1" in
+    *.sql) cat "$1" ;;
+    *) "$WEIR" collect --database "$DATABASE" "$1" ;;
+  esac
+}
+queries "$BEFORE_LOG" > "$work/before-queries.sql"
+queries "$AFTER_LOG" > "$work/after-queries.sql"
 for side in before after; do
   # Nothing to compare would look like nothing got worse.
   if ! [ -s "$work/$side-queries.sql" ]; then

@@ -76,6 +76,8 @@ jobs:
           - { app: sqlalchemy, database: postgresql }
           - { app: sqlalchemy, database: sqlite }
           - { app: sqlalchemy, database: oracle }
+          - { app: mybatis, database: mysql }
+          - { app: mybatis, database: postgresql }
           - { app: hibernate-liquibase, database: oracle }
           - { app: django, database: postgresql }
           - { app: gorm, database: postgresql }
@@ -92,7 +94,7 @@ jobs:
           - { app: efcore, database: mysql }
     steps:
       - uses: actions/checkout@v4
-      - if: matrix.app == 'hibernate-liquibase'
+      - if: contains(fromJSON('["hibernate-liquibase", "mybatis"]'), matrix.app)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -147,3 +149,13 @@ jobs:
           "$RUNNER_TEMP/weir/release/weir" check --database sqlserver --schema base.sql queries.sql | grep -q converted-column
       - if: contains(fromJSON('["activerecord", "hibernate-liquibase"]'), matrix.app)
         run: grep -qE "from (app.rb|App.java):" "$RUNNER_TEMP/weir-report.txt"
+      # The mappers alone lead to the same finding, without a log.
+      - if: matrix.app == 'mybatis'
+        run: |
+          weir="$RUNNER_TEMP/weir/release/weir"
+          "$weir" mybatis --database ${{ matrix.database }} examples/apps/mybatis/src/main/resources > mappers.sql
+          "$weir" diff --database ${{ matrix.database }} --before base.sql --after branch.sql mappers.sql > mappers.txt || test $? = 1
+          grep -q "1 got worse" mappers.txt
+          grep -q "from examples/apps/mybatis/src/main/resources/mappers/ShopMapper.xml:" mappers.txt
+          "$weir" mybatis tests/mybatis > fixtures.sql
+          java -cp "$(find ~/.m2 -name 'mybatis-3*.jar')" tests/mybatis/Check.java fixtures.sql tests/mybatis/*.xml

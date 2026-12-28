@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="shop">
+  <sql id="columns">o.id, o.user_id, o.status, o.created_at</sql>
+
+  <insert id="addUser">insert into users (email) values (#{email})</insert>
+  <select id="userByEmail" resultType="int">select id from users where email = #{email}</select>
+
+  <insert id="addOrders">
+    insert into orders (user_id, status, created_at) values
+    <foreach collection="orders" item="o" separator=",">(#{o.userId}, #{o.status}, current_timestamp)</foreach>
+  </insert>
+
+  <select id="recentOrders" resultType="map">
+    select <include refid="columns"/> from orders o
+    <where>
+      <if test="userId != null">and o.user_id = #{userId}</if>
+    </where>
+    order by o.created_at desc limit 20
+  </select>
+
+  <select id="findOrders" resultType="map">
+    select <include refid="columns"/> from orders o join users u on u.id = o.user_id
+    <where>
+      <if test="email != null">and u.email = #{email}</if>
+      <if test="status != null">and o.status = #{status}</if>
+      <if test="ids != null">and o.id in <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach></if>
+    </where>
+  </select>
+
+  <update id="changeOrder">
+    update orders <set><if test="status != null">status = #{status},</if></set> where id = #{id}
+  </update>
+  <delete id="removeOrder">delete from orders where id = #{id}</delete>
+</mapper>

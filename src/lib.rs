@@ -12,6 +12,7 @@ pub mod diff;
 pub mod facts;
 pub mod lower;
 pub mod map;
+pub mod mybatis;
 pub mod origin;
 pub mod plan;
 pub mod postgres;

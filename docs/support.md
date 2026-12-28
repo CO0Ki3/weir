@@ -35,6 +35,7 @@ SQL, such as MongoDB, are out of scope: the analysis depends on relational plans
 | Stack | MySQL | MariaDB | PostgreSQL | SQL Server | SQLite | Oracle |
 |---|---|---|---|---|---|---|
 | Hibernate with Liquibase | Yes | Yes | Yes | | | Yes |
+| MyBatis with Flyway | Yes | | Yes | | | |
 | Drizzle | Yes | | Yes | | | |
 | Prisma | Yes | Yes | Yes | | | |
 | TypeORM | Yes | | Yes | | | |

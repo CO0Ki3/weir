@@ -11,10 +11,10 @@ inputs:
     description: Schema of the pull request
     required: true
   before-log:
-    description: MySQL general log or PostgreSQL JSON log of the tests on the base commit
+    description: MySQL general log or PostgreSQL JSON log of the tests on the base commit, or a .sql file from weir mybatis
     required: true
   after-log:
-    description: The same log of the tests on the pull request
+    description: The same of the tests on the pull request
     required: true
   strict:
     description: Also fail if a new query has problems

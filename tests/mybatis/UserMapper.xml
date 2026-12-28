@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="shop.UserMapper">
+  <select id="today" resultType="map" databaseId="oracle">select id from users where created_at > trunc(sysdate)</select>
+  <select id="today" resultType="map">select id from users where created_at > current_date</select>
+  <select id="list" resultType="map">
+    select id from users
+    <if test="_databaseId == 'oracle'">where rownum &lt;= 10</if>
+    <if test="_databaseId != 'oracle'">limit 10</if>
+  </select>
+  <select id="withOrders" resultType="map">
+    select <include refid="shop.OrderMapper.columns"/> from users u join orders o on o.user_id = u.id where u.email = #{email}
+  </select>
+  <select id="byText" resultType="map">
+    select id from users where email = '${email}' or email like '%${part}%' or id in (${ids}) or id = ${id}
+    order by ${sort} ${direction} limit ${size}
+  </select>
+  <select id="fromTable" resultType="map">select id from users_${year}</select>
+  <select id="report" statementType="CALLABLE">{call monthly_report(#{month})}</select>
+  <select id="byExample" resultType="map">
+    select id from users
+    <where><foreach collection="oredCriteria" item="criteria" separator="or"><foreach collection="criteria.criteria" item="criterion">and ${criterion.condition} #{criterion.value}</foreach></foreach></where>
+  </select>
+  <select id="broken" resultType="map">select <include refid="nowhere"/> from users</select>
+</mapper>

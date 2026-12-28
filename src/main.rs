@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 use weir::plan::Statement;
 use weir::rules::{MYSQL, Rules};
-use weir::{analyze, catalog::Catalog, collect, diff, lower, map, map::Map, print};
+use weir::{analyze, catalog::Catalog, collect, diff, lower, map, map::Map, mybatis, print};
 
 const USAGE: &str = "\
 usage: weir check --schema <schema.sql> [--json] <query.sql>...
@@ -9,6 +9,7 @@ usage: weir check --schema <schema.sql> [--json] <query.sql>...
        weir diff --before <schema.sql> --after <schema.sql>
                  --before-queries <query.sql> --after-queries <query.sql> [--strict] [--json|--mermaid]
        weir collect <log>...
+       weir mybatis [--bare] <mapper.xml or folder>...
        weir map --schema <schema.sql> [--mermaid] [query.sql]...
 
 Every command takes --database mysql (the default), mariadb, postgresql,
@@ -20,6 +21,10 @@ Queries given to map add the relations that their joins suggest.
 
 collect prints the distinct statements in a general log of MySQL or a JSON log of
 PostgreSQL.
+
+mybatis prints the statements in XML mappers, for --before-queries, --after-queries
+or check. Optional parts are in place, and with --bare each statement comes without
+them too.
 
 diff exits with 1 if a query got worse, or with --strict if a new query has problems. Any error exits with 2.";
 
@@ -51,6 +56,7 @@ struct Args {
     before_queries: Option<String>,
     after_queries: Option<String>,
     strict: bool,
+    bare: bool,
     json: bool,
     mermaid: bool,
     files: Vec<String>,
@@ -73,6 +79,7 @@ fn run() -> Result<ExitCode, String> {
             ("diff", "--before-queries") => parsed.before_queries = Some(value()?),
             ("diff", "--after-queries") => parsed.after_queries = Some(value()?),
             ("diff", "--strict") => parsed.strict = true,
+            ("mybatis", "--bare") => parsed.bare = true,
             ("check" | "diff", "--json") => parsed.json = true,
             ("diff" | "map", "--mermaid") => parsed.mermaid = true,
             (_, "--database") => {
@@ -90,7 +97,7 @@ fn run() -> Result<ExitCode, String> {
             _ => parsed.files.push(arg),
         }
     }
-    if parsed.files.is_empty() && matches!(command.as_str(), "check" | "collect") {
+    if parsed.files.is_empty() && matches!(command.as_str(), "check" | "collect" | "mybatis") {
         return Err(format!("no query files\n{USAGE}"));
     }
     match command.as_str() {
@@ -98,8 +105,65 @@ fn run() -> Result<ExitCode, String> {
         "diff" => compare(parsed),
         "map" => draw(parsed),
         "collect" => collect(parsed),
+        "mybatis" => extract(parsed),
         other => Err(format!("unknown command {other}\n{USAGE}")),
     }
+}
+
+/// Every XML file below a folder, in a stable order. Builds leave copies behind.
+fn xml_files(path: &std::path::Path, found: &mut Vec<String>) -> Result<(), String> {
+    let error = |e: std::io::Error| format!("{}: {e}", path.display());
+    if !path.is_dir() {
+        found.push(path.display().to_string());
+        return Ok(());
+    }
+    let mut inside = vec![];
+    for entry in std::fs::read_dir(path).map_err(error)? {
+        inside.push(entry.map_err(error)?.path());
+    }
+    inside.sort();
+    for path in inside {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let skipped = ["target", "build", "node_modules"].contains(&name.as_ref());
+        let xml = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("xml"));
+        if path.is_dir() && !skipped && !name.starts_with('.') || path.is_file() && xml {
+            xml_files(&path, found)?;
+        }
+    }
+    Ok(())
+}
+
+fn extract(args: Args) -> Result<ExitCode, String> {
+    let rules = args.database.unwrap_or(&MYSQL);
+    let mut paths = vec![];
+    for file in &args.files {
+        xml_files(std::path::Path::new(file), &mut paths)?;
+    }
+    let mut sources = vec![];
+    for path in paths {
+        // Other XML files can have any encoding.
+        let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        sources.push(mybatis::Source { path, text });
+    }
+    let found = mybatis::extract(&sources, rules, args.bare)?;
+    for s in &found.statements {
+        println!(
+            "-- name: {}\n-- from: {}:{}\n{}\n;\n",
+            s.name, s.path, s.line, s.sql
+        );
+    }
+    let mut reasons: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for (name, reason) in &found.skipped {
+        reasons.entry(reason).or_default().push(name);
+    }
+    for (reason, names) in reasons {
+        eprintln!("skipped {}, such as {}: {reason}", names.len(), names[0]);
+    }
+    eprintln!("{} statements", found.statements.len());
+    Ok(ExitCode::SUCCESS)
 }
 
 fn read(path: &str) -> Result<String, String> {

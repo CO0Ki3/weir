@@ -89,6 +89,26 @@ looking up the place is slow. For Hibernate,
 
 `examples/apps` has applications to try it with.
 
+### From MyBatis mappers
+
+```
+weir mybatis src/main/resources > queries.sql
+```
+
+MyBatis keeps its SQL in XML files, so nothing has to run. Every statement is
+written under its namespace and id, with the file and line it comes from. Values
+become placeholders and `<foreach>` a list of two.
+
+Optional parts are left in. A statement with a `<choose>`, or with `<if>` tests that
+cannot all hold, is written once for each branch, up to eight times. With `--bare` it
+also comes without its optional parts, which shows what is read when a caller passes
+no condition at all.
+
+Text that is pasted in by `${...}` is only known to the application. Where a value
+belongs it counts as one, and elsewhere the query is reported as not understood.
+Statements that call procedures, the `Example` queries of MyBatis Generator, and SQL in
+annotations are left out.
+
 ## Running on pull requests
 
 Weir only needs two schema dumps and two general logs, so your workflow keeps
@@ -117,7 +137,8 @@ For PostgreSQL, `scripts/example-app.sh` shows the same steps.
     after-log: branch.log
 ```
 
-An empty log fails the check, since nothing would look worse.
+In place of a log, `before-log` and `after-log` also take a `.sql` file, such as the
+output of `weir mybatis`. An empty log fails the check, since nothing would look worse.
 
 The report goes to the job summary and to one comment that later pushes update.
 The comment needs `pull-requests: write` and is skipped for forks. It contains
@@ -125,7 +146,7 @@ the SQL of your tests, including the values that the log shows in it. Set `comme
 leave it out.
 
 `.github/workflows/ci.yml` runs the applications in `examples/apps` this way.
-They use Hibernate with Liquibase, Drizzle, Prisma, TypeORM, SQLAlchemy with
+They use Hibernate with Liquibase, MyBatis with Flyway, Drizzle, Prisma, TypeORM, SQLAlchemy with
 Alembic, Django, EF Core, Active Record, Eloquent, and GORM with goose.
 
 ## Mapping a database
