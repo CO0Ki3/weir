@@ -25,7 +25,7 @@ impl<'a> Context<'a> {
         self.catalog.table(self.relations[rel.0].table.as_deref()?)
     }
 
-    fn class(&self, c: &ColumnRef) -> Option<&'a TypeClass> {
+    pub fn class(&self, c: &ColumnRef) -> Option<&'a TypeClass> {
         Some(&self.table(c.rel)?.column(&c.name)?.class)
     }
 }
