@@ -1,10 +1,10 @@
 //! Compares what two versions of a schema mean for the same queries.
 
-use crate::access::{self, Path};
-use crate::analyze::{Diagnostic, Severity, analyze};
-use crate::catalog::{Catalog, Index, Table};
+use crate::access::{self, Block, Path};
+use crate::analyze::{Diagnostic, Severity, analyze, full_scan};
+use crate::catalog::{Catalog, Index, SeekPart, Table};
 use crate::facts::Context;
-use crate::plan::Statement;
+use crate::plan::{RelId, Statement};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -18,14 +18,22 @@ pub struct Change {
     pub schema: Vec<String>,
 }
 
+type Side<'a> = (&'a Statement, &'a Catalog);
+
+/// Problems that a schema change can add without making the query slower.
+const ADVICE: &[&str] = &["redundant-aggregate", "outer-join-nullified"];
+
 /// `before` and `after` are the same query lowered against each schema. Lowering
 /// numbers relations in the order of the text, so their ids match.
-pub fn compare(before: (&Statement, &Catalog), after: (&Statement, &Catalog)) -> Change {
+pub fn compare(before: Side, after: Side) -> Change {
     let old = analyze(before.0, before.1);
     let new = analyze(after.0, after.1);
-    let mut worse = missing_from(&new, &old);
-    let better = missing_from(&old, &new);
-    worse.extend(lost_paths(before, after));
+    let (old_blocks, new_blocks) = (blocks(before), blocks(after));
+    let mut worse = new_scans(&new_blocks, &old_blocks, after.0);
+    let mut better = new_scans(&old_blocks, &new_blocks, before.0);
+    worse.extend(missing_from(&new, &old));
+    better.extend(missing_from(&old, &new));
+    worse.extend(lost_paths(&old_blocks, &new_blocks, before.0));
 
     let tables: BTreeSet<&String> = before
         .0
@@ -44,65 +52,80 @@ pub fn compare(before: (&Statement, &Catalog), after: (&Statement, &Catalog)) ->
     }
 }
 
-/// Problems in `a` without a match in `b`. Notes are left out of the comparison:
-/// they explain a problem, so different notes do not make a new one.
+fn blocks((statement, catalog): Side) -> Vec<Block> {
+    let relations = &statement.relations;
+    access::of_statement(statement, &Context { catalog, relations })
+}
+
+/// Problems that occur more often in `a` than in `b`. Notes are left out of the
+/// comparison: they explain a problem, so different notes do not make a new one.
 fn missing_from(a: &[Diagnostic], b: &[Diagnostic]) -> Vec<Diagnostic> {
+    let same = |x: &Diagnostic, y: &Diagnostic| {
+        x.code == y.code && x.severity == y.severity && x.message == y.message
+    };
     a.iter()
-        .filter(|d| d.severity != Severity::Info)
-        .filter(|d| {
-            !b.iter()
-                .any(|o| o.code == d.code && o.severity == d.severity && o.message == d.message)
+        .enumerate()
+        .filter(|(_, d)| d.severity != Severity::Info && d.code != "full-scan")
+        .filter(|(_, d)| !ADVICE.contains(&d.code))
+        .filter(|(i, d)| {
+            let earlier = a[..*i].iter().filter(|o| same(o, d)).count();
+            earlier >= b.iter().filter(|o| same(o, d)).count()
         })
-        .cloned()
+        .map(|(_, d)| d.clone())
+        .collect()
+}
+
+/// Full scans in `a` of tables that `b` does not have to scan. More tables to
+/// choose from is not a new scan, so any overlap counts as the same one.
+fn new_scans(a: &[Block], b: &[Block], statement: &Statement) -> Vec<Diagnostic> {
+    a.iter()
+        .flat_map(|block| &block.scans)
+        .filter(|scan| {
+            let old = b.iter().flat_map(|block| &block.scans);
+            scan.avoidable && old.into_iter().all(|o| o.rels.is_disjoint(&scan.rels))
+        })
+        .map(|scan| full_scan(scan, &statement.relations))
         .collect()
 }
 
 /// Index seeks the old schema allowed and the new one does not. Row counts
 /// would tell whether MySQL used them; without any, losing one is a risk.
-fn lost_paths(before: (&Statement, &Catalog), after: (&Statement, &Catalog)) -> Vec<Diagnostic> {
-    let access = |(statement, catalog): (&Statement, &Catalog)| {
-        access::of_statement(
-            statement,
-            &Context {
-                catalog,
-                relations: &statement.relations,
-            },
-        )
+fn lost_paths(before: &[Block], after: &[Block], statement: &Statement) -> Vec<Diagnostic> {
+    let scanned = |blocks: &[Block], rel: RelId| {
+        let mut scans = blocks.iter().flat_map(|b| &b.scans);
+        scans.any(|s| s.rels == BTreeSet::from([rel]))
     };
-    let new = access(after);
     let mut found = vec![];
-    for old in access(before).into_iter().flat_map(|b| b.tables) {
-        // Nothing to compare with if the new plan was not understood, and a
-        // full scan is reported on its own.
-        let Some(block) = new
-            .iter()
-            .find(|b| b.tables.iter().any(|a| a.rel == old.rel))
-        else {
+    for old in before.iter().flat_map(|b| &b.tables) {
+        // Without a counterpart the new query was not understood, and that is
+        // reported. A new full scan is reported as well.
+        let mut tables = after.iter().flat_map(|b| &b.tables);
+        let Some(now) = tables.find(|a| a.rel == old.rel) else {
             continue;
         };
-        let Some(now) = block.tables.iter().find(|a| a.rel == old.rel) else {
-            continue;
-        };
-        if block.scans.iter().any(|s| s.rels.contains(&old.rel))
-            || now.paths.iter().any(|p| p.point)
-        {
+        if scanned(after, old.rel) && !scanned(before, old.rel) {
             continue;
         }
-        let covered = |path: &Path| {
-            now.paths.iter().any(|p| {
-                path.columns.iter().all(|c| p.columns.contains(c)) && (p.point || !path.point)
-            })
-        };
-        let mut lost: Vec<&Path> = old.paths.iter().filter(|p| !covered(p)).collect();
-        let all = lost.clone();
-        lost.retain(|p| {
-            !all.iter()
-                .any(|q| q.columns.len() > p.columns.len() && q.columns.starts_with(&p.columns))
-        });
-        for path in lost {
-            let name = &before.0.relations[old.rel.0].name;
-            let list = |p: &Path| format!("({})", p.columns.join(", "));
-            let left: Vec<String> = now.paths.iter().map(list).collect();
+        let lost: Vec<&Path> = old
+            .paths
+            .iter()
+            .filter(|p| !now.paths.iter().any(|n| n.covers(p)))
+            .collect();
+        let name = &statement.relations[old.rel.0].name;
+        let list = |p: &Path| format!("({})", p.columns.join(", "));
+        let mut shown: Vec<&Path> = vec![];
+        for path in &lost {
+            // One dropped index can take several paths with it. Show the longest.
+            let longer = lost.iter().any(|q| {
+                q.columns.len() > path.columns.len() && q.columns.starts_with(&path.columns)
+            });
+            if longer || shown.iter().any(|s| s.columns == path.columns) {
+                continue;
+            }
+            shown.push(path);
+            let mut left: Vec<String> = now.paths.iter().map(list).collect();
+            left.sort();
+            left.dedup();
             let note = if left.is_empty() {
                 "no index narrows it now".to_string()
             } else {
@@ -154,20 +177,11 @@ fn table_changes(name: &str, before: &Catalog, after: &Catalog) -> Vec<String> {
     changes
 }
 
-fn shape(index: &Index) -> (bool, bool, Vec<(&str, bool)>) {
-    let parts = index
-        .parts
-        .iter()
-        .map(|p| (p.column.as_str(), p.desc))
-        .collect();
-    (index.unique, index.complete, parts)
+fn shape(index: &Index) -> (bool, &[SeekPart]) {
+    (index.unique, &index.seek)
 }
 
 fn describe(index: &Index) -> String {
-    let parts: Vec<String> = index
-        .parts
-        .iter()
-        .map(|p| format!("{}{}", p.column, if p.desc { " desc" } else { "" }))
-        .collect();
+    let parts: Vec<&str> = index.seek.iter().map(|p| p.label.as_str()).collect();
     format!("{} ({})", index.name, parts.join(", "))
 }

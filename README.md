@@ -47,6 +47,7 @@ warning[limit-not-bounding]: LIMIT 30 does not bound the rows read
 | `limit-not-bounding` | Grouping or sorting has to finish before `LIMIT` applies |
 | `full-scan` | No index narrows a table the query restricts |
 | `index-lost` | Only from `diff`: an index the query could seek on is gone |
+| `missing-index` | `FORCE INDEX` or similar names an index that is gone |
 | `redundant-aggregate` | `GROUP BY` or `DISTINCT` where every group has one row |
 | `arbitrary-value` | A selected column that `GROUP BY` does not determine |
 | `outer-join-nullified` | `LEFT JOIN` whose unmatched rows are filtered out later |
