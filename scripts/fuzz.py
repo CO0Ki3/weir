@@ -162,7 +162,7 @@ def main():
         q["codes"] = {d["code"] for d in r["diagnostics"]
                       if d["severity"] != "unknown" and not d["message"].startswith("DISTINCT")}
         # The keys of a derived table that is not merged are not worked out, so nothing is claimed.
-        q["opaque"] = "distinct" in q["source"] or " wt" in q["source"] or "union" in q["source"]
+        q["opaque"] = "distinct" in q["source"] or re.search(r"\bwt\d", q["source"]) or "union" in q["source"]
         q["unknown"] = [d["message"] for d in r["diagnostics"] if d["severity"] == "unknown"]
         ask = lambda tag, sql: batch.append(f"select '#{i} {tag}'; {sql};")
         if q["group"]:
