@@ -9,6 +9,7 @@ pub mod analyze;
 pub mod catalog;
 pub mod diff;
 pub mod facts;
+pub mod map;
 pub mod mysql;
 pub mod plan;
 pub mod print;

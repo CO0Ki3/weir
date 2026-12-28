@@ -15,16 +15,38 @@ weir diff --before main.sql --after branch.sql queries.sql
 ```
 
 ```
+schema changes
+  index orders.idx_user_created (user_id, created_at) was dropped
+
 queries.sql:2 got worse
   index orders.idx_user_created (user_id, created_at) was dropped
 + warning[limit-not-bounding]: LIMIT 20 does not bound the rows read
   - all matching rows are sorted by `orders.created_at` first: no index gives it
+
+2 queries compared, 1 got worse
 ```
+
+A schema file holds `CREATE TABLE` statements or the output of
+`mysqldump --no-data`. Without query files only the schemas are compared.
 
 Only problems that the new schema adds are listed, so existing ones do not block
 anyone. The exit code is 1 if a query got worse, 0 if none did, and 2 on errors.
 
 Changes to the queries themselves are not compared yet.
+
+`--mermaid` draws the changed tables and the tables related to them, which GitHub
+renders in comments.
+
+## Mapping a database
+
+```
+weir map --schema schema.sql queries.sql > map.json
+weir map --schema schema.sql --mermaid
+```
+
+The map lists tables, columns, keys, indexes, and relations. Relations come from
+foreign keys. If query files are given, joins on a unique key add more, marked as
+`inferred` and drawn with a dotted line.
 
 ## Checking queries
 
@@ -75,9 +97,10 @@ enough matches.
 ## Not supported yet
 
 Writes, `UNION`, common table expressions, derived tables, window functions,
-and schemas given as migrations. Invisible indexes and partitioned tables stop
-the schema from loading, with an error that names the line. Two databases that share a table name cannot
-be loaded together.
+views, and schemas given as migrations. Run the migrations against an empty MySQL
+and dump the result instead. Two databases that share a table name cannot be
+loaded together. A partitioned table loads, but the extra cost of a lookup that
+has to try every partition is not considered.
 
 ## Tests
 
