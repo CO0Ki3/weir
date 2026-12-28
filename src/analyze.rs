@@ -108,6 +108,7 @@ struct Arrival<'a> {
     order: Order,
     sort: &'a [SortKey],
     aggregates: Vec<(&'a Vec<Expr>, bool)>,
+    windows: Vec<Expr>,
     source: &'a Op,
     facts: Facts,
 }
@@ -701,6 +702,7 @@ impl Reporter<'_> {
             order,
             sort,
             aggregates,
+            windows,
             source,
             facts,
         } = self.arrival(input, &outputs);
@@ -726,7 +728,12 @@ impl Reporter<'_> {
             if removable && facts.is_unique(&columns, source, &self.cx) {
                 let clause = if *distinct { "DISTINCT" } else { "GROUP BY" };
                 let sort: Vec<SortKey> = sort.iter().map(ungroup).collect();
-                notes.push(match self.order(source, &facts, &sort, None) {
+                let windows: Vec<&Expr> = windows.iter().collect();
+                let left = match windows.as_slice() {
+                    [] => self.order(source, &facts, &sort, None),
+                    windows => self.windowed(source, &facts, &sort, windows, &[]),
+                };
+                notes.push(match left {
                     Order::Index { rel, index } => format!(
                         "{clause} is redundant; without it, reading `{}` first through {index} \
                          gives this order and can stop early (check EXPLAIN: the optimizer may \
@@ -777,7 +784,10 @@ impl Reporter<'_> {
         let windows: Vec<&Expr> = computed.flat_map(Expr::windows).collect();
         let order = match aggregates.as_slice() {
             _ if !windows.is_empty() => self.windowed(source, &facts, sort, &windows, &aggregates),
-            [] => self.order(source, &facts, sort, None),
+            [] => match self.through(source, sort) {
+                Some(order) => order,
+                None => self.order(source, &facts, sort, None),
+            },
             // Rows keep their order while duplicates are removed.
             [(_, distinct)]
                 if (*distinct && self.cx.catalog.rules.distinct_stops_early)
@@ -806,9 +816,53 @@ impl Reporter<'_> {
             order,
             sort,
             aggregates,
+            windows: windows.into_iter().cloned().collect(),
             source,
             facts,
         }
+    }
+
+    /// The order of a subquery with window functions, asked for from outside.
+    fn through(&self, source: &Op, sort: &[SortKey]) -> Option<Order> {
+        let rules = self.cx.catalog.rules;
+        if sort.is_empty() || !(rules.is_postgres() || rules.is_sqlserver()) {
+            return None;
+        }
+        let mut op = source;
+        while let Op::Filter { input, .. } = op {
+            op = input;
+        }
+        let Op::Derived {
+            rel,
+            queries,
+            fence: false,
+            ..
+        } = op
+        else {
+            return None;
+        };
+        let [query] = queries.as_slice() else {
+            return None;
+        };
+        let (outputs, inner) = outputs(query);
+        let windowed = outputs.iter().any(|e| !e.windows().is_empty());
+        if !windowed || matches!(inner, Op::Limit { .. } | Op::Sort { .. }) {
+            return None;
+        }
+        let names = self.cx.relations[rel.0].columns.as_ref()?;
+        let keys = sort.iter().map(|key| {
+            let column = key.expr.as_column().filter(|c| c.rel == *rel)?;
+            let at = names.iter().position(|n| *n == column.name)?;
+            Some(SortKey {
+                expr: (*outputs.get(at)?).clone(),
+                ..key.clone()
+            })
+        });
+        let sorted = Op::Sort {
+            input: Box::new(inner.clone()),
+            keys: keys.collect::<Option<_>>()?,
+        };
+        Some(self.arrival(&sorted, &outputs).order)
     }
 
     /// How rows come out of window functions, which sort them by partition and
@@ -827,7 +881,7 @@ impl Reporter<'_> {
             return Order::Free;
         }
         let mut sort = sort.to_vec();
-        // SQL Server knows that row_number() counts upwards.
+        // SQL Server knows that these count upwards.
         if rules.is_sqlserver()
             && let [key] = sort.as_slice()
             && let Expr::Window {
@@ -836,7 +890,7 @@ impl Reporter<'_> {
                 order,
                 ..
             } = &key.expr
-            && func == "row_number"
+            && ["row_number", "rank", "dense_rank"].contains(&func.as_str())
             && partition.is_empty()
             && !key.desc
         {
@@ -875,6 +929,21 @@ impl Reporter<'_> {
             });
             orders.push((keys.chain(order.iter().cloned()).collect(), partition.len()));
         }
+        if rules.is_sqlite() {
+            let text = |keys: &[SortKey]| {
+                let keys = keys.iter().map(|k| (self.show(&k.expr), k.desc));
+                keys.collect::<Vec<_>>()
+            };
+            let first = text(&orders[0].0);
+            let settled = |k: &SortKey| k.expr.columns().is_subset(&constants);
+            let asked: Vec<SortKey> = sort.iter().filter(|k| !settled(k)).cloned().collect();
+            if orders.iter().any(|(keys, _)| text(keys) != first) {
+                return Order::Blocked("SQLite reads all rows for each further window".into());
+            }
+            if !first.starts_with(&text(&asked)) {
+                return Order::Blocked("all rows are sorted again after the window".into());
+            }
+        }
         orders.push((sort.clone(), 0));
         // One sort serves them all if each is the start of the longest.
         for (keys, _) in &mut orders {
@@ -890,6 +959,16 @@ impl Reporter<'_> {
         }
         orders.sort_by_key(|(keys, _)| std::cmp::Reverse(keys.len()));
         let (longest, fixed) = orders[0].clone();
+        // SQL Server takes the columns of a partition in any order.
+        if rules.is_sqlserver() {
+            for (keys, partition) in &mut orders[1..] {
+                let end = (*partition).min(keys.len());
+                keys[..end].sort_by_key(|k| {
+                    let text = self.show(&k.expr);
+                    longest.iter().position(|l| self.show(&l.expr) == text)
+                });
+            }
+        }
         let same = |a: &SortKey, b: &SortKey, turned: bool| {
             self.show(&a.expr) == self.show(&b.expr) && (a.desc != b.desc) == turned
         };
@@ -899,9 +978,11 @@ impl Reporter<'_> {
                 let mut pairs = keys.iter().zip(&longest);
                 pairs.all(|(a, b)| same(a, b, turned))
             };
-            // A partition may come in either direction.
-            let flexible = keys.len() <= fixed.max(*partition) && starts(true);
-            let batches = rules.incremental_sort
+            // SQL Server reads a partition in either direction.
+            let flexible =
+                rules.is_sqlserver() && keys.len() <= fixed.max(*partition) && starts(true);
+            // SQLite does all of it again for a second window or a longer sort.
+            let batches = rules.is_postgres()
                 && keys
                     .first()
                     .zip(longest.first())
@@ -919,8 +1000,11 @@ impl Reporter<'_> {
             }
             turned |= flexible && !starts(false);
         }
-        // The columns of a partition have no order of their own.
-        let partition = fixed.min(longest.len());
+        let partition = if rules.is_sqlserver() {
+            fixed.min(longest.len())
+        } else {
+            0
+        };
         let mut first = None;
         for start in 0..partition.max(1) {
             let mut keys = longest.clone();
@@ -934,6 +1018,15 @@ impl Reporter<'_> {
                     k.nulls_first ^= turn;
                 });
                 let order = match aggregates {
+                    // PostgreSQL finds duplicates by sorting or hashing all
+                    // columns, which takes every row unless the first is in order.
+                    [(distinct, true)]
+                        if !rules.distinct_stops_early
+                            && distinct.first().map(|d| self.show(d))
+                                != keys.first().map(|k| self.show(&k.expr)) =>
+                    {
+                        Order::Blocked("DISTINCT compares every matching row".into())
+                    }
                     [] | [(_, true)] => self.order(source, facts, &keys, None),
                     [(group, false)] => self.order(source, facts, &keys, Some(group)),
                     _ => Order::Blocked("GROUP BY and DISTINCT both have to finish first".into()),
@@ -950,20 +1043,36 @@ impl Reporter<'_> {
     /// `WHERE n <= 10` over a subquery that numbers its rows, the way to page
     /// before OFFSET existed.
     fn numbered(&mut self, op: &Op) {
-        let mut queries: BTreeMap<RelId, &Op> = BTreeMap::new();
+        let mut queries: BTreeMap<RelId, (&Op, bool)> = BTreeMap::new();
         op.walk(&mut |op| {
             if let Op::Derived {
-                rel, queries: q, ..
+                rel,
+                queries: q,
+                fence,
+                ..
             } = op
                 && let [query] = q.as_slice()
             {
-                queries.insert(*rel, query);
+                queries.insert(*rel, (query, *fence));
             }
         });
         let mut found = vec![];
         op.walk(&mut |op| {
-            let Op::Filter { predicate, .. } = op else {
-                return;
+            let (predicate, bounded) = match op {
+                Op::Filter { predicate, input } => (predicate, input.relations()),
+                Op::Join {
+                    kind: JoinKind::Inner,
+                    on: Some(on),
+                    ..
+                } => (on, op.relations()),
+                // Rows of the left side stay whatever ON says.
+                Op::Join {
+                    kind: JoinKind::Left,
+                    on: Some(on),
+                    right,
+                    ..
+                } => (on, right.relations()),
+                _ => return,
             };
             for part in predicate.conjuncts() {
                 let (column, bound) = match part {
@@ -977,30 +1086,40 @@ impl Reporter<'_> {
                 };
                 if let Some(c) = column.as_column()
                     && bound.columns().is_empty()
-                    && let Some(query) = queries.get(&c.rel)
+                    && bounded.contains(&c.rel)
+                    && let Some((query, fence)) = queries.get(&c.rel)
                 {
-                    found.push((part, c, *query));
+                    found.push((part, c, *query, *fence));
                 }
             }
         });
         // `n > 10 AND n <= 20` has one upper end, but be safe.
         let mut done = BTreeSet::new();
-        for (part, column, query) in found {
+        for (part, column, query, fence) in found {
             let (outputs, inner) = outputs(query);
             let names = self.cx.relations[column.rel.0].columns.as_ref();
             let at = names.and_then(|n| n.iter().position(|n| *n == column.name));
             let Some(Expr::Window {
-                func, partition, ..
+                func,
+                partition,
+                whole,
+                ..
             }) = at.and_then(|i| outputs.get(i))
             else {
                 continue;
             };
             let bounded = matches!(inner, Op::Limit { .. });
-            if func != "row_number" || !partition.is_empty() || bounded || !done.insert(column) {
+            // PostgreSQL knows of every function that only grows.
+            let grows = ["rank", "dense_rank", "count"].contains(&func.as_str());
+            let counts =
+                func == "row_number" || (grows && !whole && self.cx.catalog.rules.is_postgres());
+            if !counts || !partition.is_empty() || bounded || !done.insert(column) {
                 continue;
             }
             let rules = self.cx.catalog.rules;
-            let reason = if !rules.row_number_stops {
+            let reason = if fence {
+                format!("`{}` is computed in full first", self.name(column.rel))
+            } else if !rules.row_number_stops {
                 format!("{} numbers every row first; LIMIT can stop", rules.name)
             } else {
                 match self.arrival(inner, &outputs).order {

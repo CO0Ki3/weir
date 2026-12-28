@@ -169,3 +169,189 @@ fn conditions_enter_whole_partitions_only() {
         assert_eq!(count(&latest("id = 77")), 1, "{database}");
     }
 }
+
+// The rest are cases that a review found, each confirmed on a real server.
+
+const SCHEMA_WITHOUT_A: &str = "
+create table t (id int not null primary key, g int not null, a int, b int, s varchar(20));
+create index iga on t (g, a);
+";
+
+fn silent(database: &str, sql: &str) {
+    assert!(
+        codes(database, sql).is_empty(),
+        "{database}: {sql}: {:?}",
+        codes(database, sql)
+    );
+}
+
+fn warned(database: &str, sql: &str) {
+    assert_eq!(
+        codes(database, sql),
+        ["limit-not-bounding"],
+        "{database}: {sql}"
+    );
+}
+
+#[test]
+fn conditions_left_outside() {
+    let mixed = "select id from (select id, g, row_number() over (partition by g order by a) n, sum(b) over (partition by g, b) m from t) x where g = 77";
+    let union = "select g from (select g, row_number() over (partition by g order by a) n from t union all select g, 1 from t) x where g = 77";
+    let grouped = "select g from (select g, row_number() over (partition by g order by count(*)) n from t group by g, a) x where g = 77";
+    for (sql, alone) in [(mixed, "sqlite"), (grouped, "mariadb")] {
+        for database in ALL {
+            let catalog = catalog(database);
+            let statements = lower_script(sql, "q.sql", &catalog).unwrap();
+            let plan = serde_json::to_string(&statements[0].root).unwrap();
+            let copies = plan.matches("\"77\"").count();
+            assert_eq!(copies == 1, database == alone, "{database}: {sql}");
+        }
+    }
+    // It gets as far as the union, but not into its parts.
+    for database in ALL {
+        let catalog = catalog(database);
+        let statements = lower_script(union, "q.sql", &catalog).unwrap();
+        let plan = serde_json::to_string(&statements[0].root).unwrap();
+        let copies = plan.matches("\"77\"").count();
+        assert_eq!(copies == 2, database == "sqlite", "{database}: {copies}");
+    }
+}
+
+#[test]
+fn order_of_a_numbered_subquery() {
+    let page = |by: &str| {
+        format!(
+            "select id from (select id, a, row_number() over (order by a) n from t) x where n > 10 order by {by} limit 5"
+        )
+    };
+    silent("sqlserver", &page("a"));
+    silent("sqlserver", &page("n"));
+    silent("postgresql", &page("a"));
+    warned("postgresql", &page("n"));
+    warned("sqlite", &page("a"));
+    for function in ["rank()", "dense_rank()"] {
+        silent(
+            "sqlserver",
+            &format!("select id, {function} over (order by a) n from t order by n limit 5"),
+        );
+    }
+    warned(
+        "sqlserver",
+        "select id, row_number() over (order by a) n from t order by n desc limit 5",
+    );
+    warned(
+        "sqlserver",
+        "select id, count(*) over (order by a) n from t order by n limit 5",
+    );
+}
+
+#[test]
+fn limits_on_other_counters() {
+    for function in ["rank()", "dense_rank()", "count(*)"] {
+        let sql = |by: &str| {
+            format!(
+                "select id from (select id, {function} over (order by {by}) n from t) x where n <= 5"
+            )
+        };
+        silent("postgresql", &sql("a"));
+        warned("postgresql", &sql("b"));
+    }
+    let on = |kind: &str| {
+        format!(
+            "select y.id from t y {kind} join (select id, row_number() over (order by a) n from t) x on y.id = x.id and x.n <= 5"
+        )
+    };
+    for kind in ["", "left"] {
+        silent("sqlserver", &on(kind));
+        silent("postgresql", &on(kind));
+        warned("mysql", &on(kind));
+    }
+    let cte = "with x as materialized (select id, row_number() over (order by a) n from t) select id from x where n <= 5";
+    warned("postgresql", cte);
+}
+
+#[test]
+fn what_sqlite_reads_in_full() {
+    for sql in [
+        "select id, lead(b) over (order by a) n from t limit 5",
+        "select id, row_number() over () n from t order by a limit 5",
+        "select id, row_number() over (order by a) n from t order by a, id limit 5",
+        "select id, row_number() over (partition by g order by a) n, count(*) over (partition by g) m from t limit 5",
+    ] {
+        warned("sqlite", sql);
+        silent("postgresql", sql);
+    }
+    for sql in [
+        "select id, lag(b) over (order by a) n from t limit 5",
+        "select id, lead(b) over (partition by g order by a) n from t limit 5",
+        "select id, rank() over (order by a) n, row_number() over (order by a) m from t limit 5",
+        "select id, row_number() over (partition by g order by a) n from t order by g limit 5",
+    ] {
+        silent("sqlite", sql);
+    }
+    let first = "select id, first_value(b) over (order by a rows between unbounded preceding and unbounded following) n from t limit 5";
+    warned("sqlite", first);
+    warned("sqlserver", first);
+    silent("postgresql", first);
+}
+
+#[test]
+fn columns_of_a_partition() {
+    let turned = "select id, count(*) over (partition by g) n from t order by g desc limit 5";
+    let swapped = "select id, sum(id) over (partition by b, a) n from t limit 5";
+    for database in ["postgresql", "sqlite"] {
+        warned(database, turned);
+        warned(database, swapped);
+    }
+    silent("sqlserver", turned);
+    silent(
+        "sqlserver",
+        "select id, sum(id) over (partition by g, a) n, count(*) over (partition by a, g) m from t limit 5",
+    );
+}
+
+#[test]
+fn distinct_with_a_window() {
+    silent(
+        "postgresql",
+        "select distinct a, row_number() over (order by a) n from t limit 5",
+    );
+    warned(
+        "postgresql",
+        "select distinct b, row_number() over (order by a) n from t limit 5",
+    );
+    let rules = Rules::named("postgresql").unwrap();
+    let catalog = Catalog::read(SCHEMA_WITHOUT_A, rules).unwrap();
+    let sql = "select distinct id, row_number() over (order by b) n from t limit 5";
+    let statements = lower_script(sql, "q.sql", &catalog).unwrap();
+    let found = analyze(&statements[0], &catalog);
+    let limit = found
+        .iter()
+        .find(|d| d.code == "limit-not-bounding")
+        .unwrap();
+    assert!(
+        limit.notes.iter().any(|n| n.contains("not enough")),
+        "{limit}"
+    );
+}
+
+#[test]
+fn rare_syntax() {
+    for (database, call) in [
+        (
+            "postgresql",
+            "sum(b) over (order by a rows between 1 preceding and 1 following exclude current row)",
+        ),
+        (
+            "sqlite",
+            "sum(b) over (order by a groups between 1 preceding and current row exclude no others)",
+        ),
+        (
+            "mysql",
+            "nth_value(b, 2) from first respect nulls over (order by a)",
+        ),
+        ("mysql", "first_value(b) respect nulls over (order by a)"),
+    ] {
+        silent(database, &format!("select id, {call} n from t"));
+    }
+}

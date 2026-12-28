@@ -100,8 +100,9 @@ Window functions were measured on all five:
 | `WHERE n <= 20` on a `row_number()` from a subquery | Numbers every row | Numbers every row | Stops early | Stops early | Numbers every row |
 | `ORDER BY` the `row_number()` itself | Sorts again | Sorts again | Sorts again | No second sort | Sorts again |
 
-On all of them a condition from outside enters such a subquery only if it is on a
-column of PARTITION BY.
+A condition from outside enters such a subquery only if it is on a column of
+PARTITION BY. SQLite also wants all windows to have the same partition and no UNION
+around them, and MariaDB no GROUP BY below them.
 
 An answer for one is often wrong for the other, so these rules are kept in one
 place per database, and each has to be confirmed on a real server.

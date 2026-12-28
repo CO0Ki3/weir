@@ -114,6 +114,7 @@ impl Chunk {
         } else if self.rules.is_sqlserver() {
             self.simplify_t_sql();
         }
+        self.simplify_windows();
         let mut parser = Parser::new(self.rules.dialect).with_tokens_with_locations(self.tokens);
         let statement = parser.parse_statement().map_err(|e| e.to_string())?;
         match parser.peek_token().token {
@@ -334,6 +335,45 @@ impl Chunk {
                     self.tokens.splice(open..open, group);
                 }
             }
+        }
+    }
+
+    /// Removes parts of a window function that the parser does not know and
+    /// that change nothing about the rows it reads.
+    fn simplify_windows(&mut self) {
+        let words: Vec<(usize, String)> = self.words().collect();
+        let has = |n: usize, text: &[&str]| {
+            let found = words.iter().skip(n).map(|(_, w)| w.as_str());
+            found.take(text.len()).eq(text.iter().copied())
+        };
+        let mut cut = vec![];
+        for (n, (i, _)) in words.iter().enumerate() {
+            let before = self.tokens[..*i].iter().rev();
+            let mut before = before.filter(|t| !matches!(t.token, Token::Whitespace(_)));
+            let before = before.next().map(|t| t.token.to_string().to_uppercase());
+            let before = before.unwrap_or_default();
+            let excluded: [&[&str]; 4] = [
+                &["EXCLUDE", "CURRENT", "ROW"],
+                &["EXCLUDE", "GROUP"],
+                &["EXCLUDE", "TIES"],
+                &["EXCLUDE", "NO", "OTHERS"],
+            ];
+            let frame = ["ROW", "PRECEDING", "FOLLOWING"].contains(&before.as_str());
+            let after_call =
+                before == ")" || (before == "FIRST" && has(n.wrapping_sub(2), &["FROM", "FIRST"]));
+            let options: [&[&str]; 2] = [&["FROM", "FIRST"], &["RESPECT", "NULLS"]];
+            let excluded = excluded.iter().filter(|e| frame && has(n, e));
+            let options = options.iter().filter(|o| {
+                let over =
+                    has(n + o.len(), &["OVER"]) || has(n + o.len(), &["RESPECT", "NULLS", "OVER"]);
+                after_call && over && self.rules.is_mysql() && has(n, o)
+            });
+            for text in excluded.chain(options) {
+                cut.push(*i..=words[n + text.len() - 1].0);
+            }
+        }
+        for range in cut.into_iter().rev() {
+            self.tokens.drain(range);
         }
     }
 
@@ -1355,7 +1395,7 @@ impl Lower<'_> {
             .unwrap_or(Op::Values { values: vec![] });
         if let Some(predicate) = &select.selection {
             let predicate = self.expr(predicate);
-            push_down(&mut op, &predicate);
+            push_down(&mut op, &predicate, self.catalog.rules);
             op = Op::Filter {
                 input: Box::new(op),
                 predicate,
@@ -1572,8 +1612,8 @@ impl Lower<'_> {
             };
             let (mut l, mut r) = if swap { (right, left) } else { (left, right) };
             if let (JoinKind::Inner, Some(on)) = (kind, &on) {
-                push_down(&mut l, on);
-                push_down(&mut r, on);
+                push_down(&mut l, on, self.catalog.rules);
+                push_down(&mut r, on, self.catalog.rules);
             }
             left = Op::Join {
                 kind,
@@ -2659,6 +2699,13 @@ impl Lower<'_> {
         ];
         let ranks_all = ["ntile", "percent_rank", "cume_dist"].contains(&func.as_str());
         let running = running.contains(&func.as_str());
+        // Only PostgreSQL returns the first value before it has seen the last,
+        // and SQLite looks one row ahead by reading to the end.
+        let rules = self.catalog.rules;
+        let picks = ["first_value", "nth_value"].contains(&func.as_str());
+        let ranks_all = ranks_all
+            || (picks && to_the_end && !rules.is_postgres())
+            || (func == "lead" && rules.is_sqlite());
         let whole =
             ranks_all || (!running && (to_the_end || (order.is_empty() && frame.is_none())));
         Expr::Window {
@@ -2820,15 +2867,15 @@ fn is_mergeable(input: &Op, items: &[Item], joined: bool) -> bool {
 
 /// Copies conditions on a derived table into the queries behind it, as MySQL
 /// does, so that indexes inside can serve them.
-fn push_down(op: &mut Op, predicate: &Expr) {
+fn push_down(op: &mut Op, predicate: &Expr, rules: &Rules) {
     match op {
-        Op::Filter { input, .. } => push_down(input, predicate),
+        Op::Filter { input, .. } => push_down(input, predicate, rules),
         Op::Join {
             kind, left, right, ..
         } => {
-            push_down(left, predicate);
+            push_down(left, predicate, rules);
             if *kind == JoinKind::Inner {
-                push_down(right, predicate);
+                push_down(right, predicate, rules);
             }
         }
         Op::Derived { fence: true, .. } => {}
@@ -2845,8 +2892,13 @@ fn push_down(op: &mut Op, predicate: &Expr) {
                         .map(|c| names.iter().position(|n| *n == c.name))
                         .collect();
                     if let Some(used) = used {
+                        // SQLite leaves a UNION alone if any part has a window.
+                        if rules.is_sqlite() && queries.len() > 1 && queries.iter().any(has_window)
+                        {
+                            continue;
+                        }
                         for query in queries.iter_mut() {
-                            push_into(query, part, &names, &used);
+                            push_into(query, part, &names, &used, rules);
                         }
                     }
                 }
@@ -2856,7 +2908,7 @@ fn push_down(op: &mut Op, predicate: &Expr) {
     }
 }
 
-fn push_into(query: &mut Op, predicate: &Expr, names: &[String], used: &[usize]) {
+fn push_into(query: &mut Op, predicate: &Expr, names: &[String], used: &[usize], rules: &Rules) {
     let Op::Project { input, items } = query else {
         return;
     };
@@ -2873,6 +2925,24 @@ fn push_into(query: &mut Op, predicate: &Expr, names: &[String], used: &[usize])
         }
         _ => {}
     });
+    let windows: Vec<&Expr> = items.iter().flat_map(|i| i.expr.windows()).collect();
+    let partition = |w: &Expr| match w {
+        Expr::Window { partition, .. } => {
+            let columns = partition.iter().map(|p| p.as_column().cloned());
+            columns.collect::<BTreeSet<_>>()
+        }
+        _ => BTreeSet::new(),
+    };
+    // SQLite looks only at windows with the same partition, and MariaDB not at
+    // windows over groups.
+    let mixed = windows
+        .iter()
+        .any(|w| partition(w) != partition(windows[0]));
+    let left_alone = (rules.is_sqlite() && mixed)
+        || (rules.engine == Engine::MariaDb && !windows.is_empty() && has_groups(input));
+    if left_alone {
+        return;
+    }
     // A window has to see all rows of a partition, or none.
     let split = |i: &usize| {
         let mut windows = items.iter().flat_map(|i| i.expr.windows());
@@ -2897,12 +2967,24 @@ fn push_into(query: &mut Op, predicate: &Expr, names: &[String], used: &[usize])
         Some(items[at].expr.clone())
     });
     let source = input.source_mut();
-    push_down(source, &inner);
+    push_down(source, &inner, rules);
     let old = std::mem::replace(source, Op::Values { values: vec![] });
     *source = Op::Filter {
         input: Box::new(old),
         predicate: inner,
     };
+}
+
+fn has_window(query: &Op) -> bool {
+    let mut found = false;
+    query.walk(&mut |op| found |= op.exprs().iter().any(|e| !e.windows().is_empty()));
+    found
+}
+
+fn has_groups(query: &Op) -> bool {
+    let mut found = false;
+    query.walk(&mut |op| found |= matches!(op, Op::Aggregate { .. }));
+    found
 }
 
 /// The keyword DEFAULT in place of a value.
