@@ -230,3 +230,7 @@ has to try every partition is not considered.
 `cargo test` needs nothing else. `scripts/fuzz.py` and `scripts/fuzz_postgres.py`
 compare the analyzer's claims with a real server on random queries; see their
 headers for setup.
+
+## License
+
+[MIT](LICENSE)
