@@ -53,8 +53,8 @@ pub struct Block {
     pub scans: Vec<Scan>,
     /// Conditions that an index could serve, whether or not there is one.
     pub seeks: Vec<Seek>,
-    /// Columns in conditions on a single table.
-    pub restricted: BTreeSet<ColumnRef>,
+    /// What can remove rows, apart from equal columns of two tables.
+    pub filters: Vec<Filter>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +62,8 @@ pub enum Kind {
     One,
     /// Several exact values. The next index column stays usable.
     Many,
+    /// The same, for values that a subquery finds.
+    Found,
     /// IS NULL, which not every index can answer.
     Null,
     Range,
@@ -76,7 +78,7 @@ pub enum Kind {
 impl Kind {
     /// Leaves the next index column usable.
     fn is_exact(self) -> bool {
-        matches!(self, Kind::One | Kind::Many | Kind::Null)
+        matches!(self, Kind::One | Kind::Many | Kind::Found | Kind::Null)
     }
 }
 
@@ -87,6 +89,60 @@ pub struct Seek {
     pub column: ColumnRef,
     pub kind: Kind,
     pub sources: BTreeSet<RelId>,
+}
+
+/// A condition that rows have to meet.
+#[derive(Debug, Clone)]
+pub struct Filter {
+    pub rels: BTreeSet<RelId>,
+    /// How an index can serve it. Empty if none can.
+    pub seeks: Vec<(ColumnRef, Kind)>,
+}
+
+/// Unlike `conditions_of` this has those on the optional side of a join, such as
+/// `p.id IS NULL`, and none that only decide what is joined.
+fn filters_of(source: &Op, own: &BTreeSet<RelId>, cx: &Context) -> Vec<Filter> {
+    fn collect<'a>(op: &'a Op, out: &mut Vec<&'a Expr>) {
+        match op {
+            Op::Filter { input, predicate } => {
+                out.extend(predicate.conjuncts());
+                collect(input, out);
+            }
+            Op::Join {
+                kind,
+                left,
+                right,
+                on,
+            } => match kind {
+                JoinKind::Inner => {
+                    out.extend(on.iter().flat_map(|e| e.conjuncts()));
+                    collect(left, out);
+                    collect(right, out);
+                }
+                JoinKind::Left => collect(left, out),
+                JoinKind::Full => {}
+            },
+            _ => {}
+        }
+    }
+    let mut conditions = vec![];
+    collect(source, &mut conditions);
+    let mut found = vec![];
+    for expr in conditions {
+        let rels = expr.columns().into_iter().map(|c| c.rel);
+        let rels: BTreeSet<RelId> = rels.filter(|r| own.contains(r)).collect();
+        let joins = matches!(expr, Expr::Compare { op: CompareOp::Eq, left, right }
+            if left.as_column().is_some() && right.as_column().is_some());
+        if rels.is_empty() || (joins && rels.len() == 2) {
+            continue;
+        }
+        let mut seeks = vec![];
+        seeks_of(expr, own, cx, &mut seeks);
+        seeks.retain(|s| s.sources.is_empty());
+        let seeks = seeks.into_iter().map(|s| (s.column, s.kind)).collect();
+        found.push(Filter { rels, seeks });
+    }
+    found
 }
 
 /// Access to every table of a statement, subqueries included.
@@ -273,7 +329,7 @@ pub fn of_block(root: &Op, cx: &Context) -> Block {
         tables: tables.collect(),
         scans,
         seeks,
-        restricted,
+        filters: filters_of(source, &own, cx),
     }
 }
 
@@ -636,7 +692,7 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
         Expr::InList { arg, list } => add(arg, Kind::Many, &list.iter().collect::<Vec<_>>()),
         Expr::InQuery { arg, query } => {
             let first = first_output(query);
-            add(arg, Kind::Many, &first.into_iter().collect::<Vec<_>>())
+            add(arg, Kind::Found, &first.into_iter().collect::<Vec<_>>())
         }
         // Turned into a join, which can start inside: the rows found there say
         // what to look up here. NOT EXISTS has to look at every row.
@@ -651,8 +707,8 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
                     right,
                 } = condition
                 {
-                    add(left, Kind::Many, &[right]);
-                    add(right, Kind::Many, &[left]);
+                    add(left, Kind::Found, &[right]);
+                    add(right, Kind::Found, &[left]);
                 }
             }
         }

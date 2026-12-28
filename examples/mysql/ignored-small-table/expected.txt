@@ -27,7 +27,7 @@ query loc("query.sql:8") {
 
 warning[full-scan]: one of `o`, `c` has to be read in full
   - no index narrows the first read by: o.country_id, o.note, c.continent, c.name
-  - an index on orders (country_id) would avoid this
+  - an index on orders (note, country_id) would avoid this
 
 ignored[full-scan]: no index can narrow the read of `c`
   - a fixed list of about 200 rows

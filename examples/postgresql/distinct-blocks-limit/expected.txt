@@ -7,4 +7,5 @@ query loc("query.sql:2") {
 
 warning[limit-not-bounding]: LIMIT 5 does not bound the rows read
   - all matching rows are grouped by `orders.status` first: no index gives it
+  - an index on orders (status) would avoid this
 

@@ -245,3 +245,27 @@ fn exists_can_look_up_the_outer_table() {
         ["full-scan"]
     );
 }
+
+/// Seen on MySQL 8.4 and MariaDB 11.4: the index is read in the order of what
+/// follows, but the column does not count as fixed where the query names it.
+#[test]
+fn is_null_keeps_the_order_of_an_index() {
+    let schema =
+        "create table o (id int not null primary key, d datetime, c int not null, key kd (d, c));";
+    let blocked = |sql: &str| {
+        let found = run(schema, sql);
+        found.iter().any(|d| d.code == "limit-not-bounding")
+    };
+    assert!(!blocked(
+        "select id from o where d is null order by c desc limit 5"
+    ));
+    assert!(!blocked(
+        "select c, count(*) from o where d is null group by c limit 5"
+    ));
+    assert!(blocked(
+        "select id from o where d is null order by c, d limit 5"
+    ));
+    assert!(blocked(
+        "select id from o where d is not null order by c limit 5"
+    ));
+}

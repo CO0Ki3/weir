@@ -1649,6 +1649,14 @@ impl Reporter<'_> {
             return Order::Undecided(format!("the indexes of `{name}` are not known"));
         }
         let held = access::held(source);
+        let mut skipped = constants.clone();
+        if self.cx.catalog.rules.null_skips_key {
+            let null = held.iter().filter_map(|(rel, e)| match e {
+                Expr::IsNull { arg } => arg.as_column().filter(|c| c.rel == *rel),
+                _ => None,
+            });
+            skipped.extend(null.cloned());
+        }
         for rel in source.relations() {
             // A NULL-extended table cannot be the first one read.
             if facts.optional.contains(&rel) {
@@ -1676,7 +1684,7 @@ impl Reporter<'_> {
                     )
                 });
                 let rules = self.cx.catalog.rules;
-                if yields(parts, &needed, &grouped, &constants, facts, rules) {
+                if yields(parts, &needed, &grouped, &skipped, facts, rules) {
                     return Order::Index {
                         rel,
                         index: index.name.clone(),
@@ -1727,7 +1735,7 @@ fn yields(
     parts: impl Iterator<Item = (ColumnRef, Direction)>,
     needed: &[(ColumnRef, Direction)],
     grouped: &Columns,
-    constants: &Columns,
+    skipped: &Columns,
     facts: &Facts,
     rules: &Rules,
 ) -> bool {
@@ -1751,7 +1759,7 @@ fn yields(
             }
             needed.next();
             started = true;
-        } else if constants.contains(&part) {
+        } else if skipped.contains(&part) {
             continue;
         } else if needed.peek().is_none()
             && !same.is_disjoint(&grouped)

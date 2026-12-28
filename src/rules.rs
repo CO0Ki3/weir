@@ -44,6 +44,8 @@ pub struct Rules {
     pub sort_knows_keys: bool,
     /// `a IS NULL` fixes `a` for sorting and grouping, as `a = 1` does.
     pub null_is_constant: bool,
+    /// `a IS NULL` leaves an index on (a, b) in the order of `b`.
+    pub null_skips_key: bool,
     /// A row whose key is all NULL is not in the index.
     pub null_keys_left_out: bool,
     /// GROUP BY without aggregates stops as DISTINCT does.
@@ -142,6 +144,7 @@ const MYSQL_RULES: Rules = Rules {
     implied_key: true,
     sort_knows_keys: false,
     null_is_constant: false,
+    null_skips_key: true,
     null_keys_left_out: false,
     group_stops_early: false,
     unique_null: false,
@@ -221,6 +224,7 @@ pub static POSTGRESQL: Rules = Rules {
     implied_key: false,
     sort_knows_keys: false,
     null_is_constant: false,
+    null_skips_key: false,
     null_keys_left_out: false,
     group_stops_early: false,
     unique_null: false,
@@ -294,6 +298,7 @@ pub static SQLSERVER: Rules = Rules {
     implied_key: true,
     sort_knows_keys: true,
     null_is_constant: true,
+    null_skips_key: true,
     null_keys_left_out: false,
     group_stops_early: true,
     unique_null: true,
@@ -369,6 +374,7 @@ pub static SQLITE: Rules = Rules {
     implied_key: true,
     sort_knows_keys: true,
     null_is_constant: true,
+    null_skips_key: true,
     null_keys_left_out: false,
     group_stops_early: false,
     unique_null: false,
@@ -415,6 +421,7 @@ pub static ORACLE: Rules = Rules {
     implied_key: false,
     sort_knows_keys: false,
     null_is_constant: false,
+    null_skips_key: false,
     null_keys_left_out: true,
     group_stops_early: false,
     unique_null: false,
