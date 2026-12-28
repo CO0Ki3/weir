@@ -107,5 +107,5 @@ jobs:
       - run: test "${{ steps.weir.outcome }}" = failure
       # Failing for another reason would look the same.
       - run: grep -q "1 got worse" "$RUNNER_TEMP/weir-report.txt"
-      - if: matrix.app == 'activerecord'
-        run: grep -q "from app.rb:" "$RUNNER_TEMP/weir-report.txt"
+      - if: contains(fromJSON('["activerecord", "hibernate-liquibase"]'), matrix.app)
+        run: grep -qE "from (app.rb|App.java):" "$RUNNER_TEMP/weir-report.txt"

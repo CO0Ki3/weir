@@ -38,6 +38,7 @@ public class App {
                 .setProperty("hibernate.connection.url", url)
                 .setProperty("hibernate.connection.username", login)
                 .setProperty("hibernate.connection.password", "");
+        config.setStatementInspector(new CallerComment("demo."));
         try (var factory = config.buildSessionFactory()) {
             factory.inTransaction(s -> {
                 var user = new User();

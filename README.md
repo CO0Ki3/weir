@@ -73,7 +73,8 @@ select ... /*source_location:app/models/order.rb:31*/
 The first is the [sqlcommenter](https://google.github.io/sqlcommenter/) format,
 which has libraries for several ORMs. In Rails, set `query_log_tags_enabled` and
 add `:source_location` to `query_log_tags`, for the test environment only, since
-looking up the place is slow.
+looking up the place is slow. For Hibernate,
+`examples/apps/hibernate-liquibase` has a small class, `CallerComment`, to copy.
 
 `examples/apps` has applications to try it with.
 
