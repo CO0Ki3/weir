@@ -1,0 +1,3 @@
+{ "name": "knex-example", "private": true, "type": "module",
+  "scripts": { "start": "node app.js" },
+  "dependencies": { "knex": "3.3.0", "mysql2": "3.27.0", "pg": "8.23.1" } }

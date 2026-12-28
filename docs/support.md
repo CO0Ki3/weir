@@ -40,7 +40,10 @@ SQL, such as MongoDB, are out of scope: the analysis depends on relational plans
 | TypeORM | Yes | | Yes | | |
 | SQLAlchemy with Alembic | Yes | Yes | Yes | | Yes |
 | Django | Yes | Yes | Yes | | |
-| EF Core | | | Yes | Yes | |
+| Kysely | Yes | | Yes | | |
+| Knex | Yes | | Yes | | |
+| Sequelize with Umzug | Yes | | Yes | | |
+| EF Core | Yes | | Yes | Yes | |
 | Active Record | Yes | | Yes | | |
 | Eloquent | Yes | Yes | Yes | | |
 | GORM with goose | Yes | | Yes | | |

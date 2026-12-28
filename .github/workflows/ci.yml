@@ -78,6 +78,13 @@ jobs:
           - { app: eloquent, database: postgresql }
           - { app: efcore, database: postgresql }
           - { app: efcore, database: sqlserver }
+          - { app: kysely, database: postgresql }
+          - { app: kysely, database: mysql }
+          - { app: knex, database: postgresql }
+          - { app: knex, database: mysql }
+          - { app: sequelize, database: postgresql }
+          - { app: sequelize, database: mysql }
+          - { app: efcore, database: mysql }
     steps:
       - uses: actions/checkout@v4
       - if: matrix.app == 'hibernate-liquibase'
@@ -90,7 +97,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.14"
-      - if: contains(fromJSON('["drizzle", "prisma", "typeorm"]'), matrix.app)
+      - if: contains(fromJSON('["drizzle", "prisma", "typeorm", "kysely", "knex", "sequelize"]'), matrix.app)
         uses: actions/setup-node@v4
         with:
           node-version: 24
