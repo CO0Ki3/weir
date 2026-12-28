@@ -173,6 +173,38 @@ pub struct Collector {
     /// `sp_prepexec` of SQL Server returns a number that later calls name.
     prepared: HashMap<(String, String), (String, String)>,
     unreadable: usize,
+    /// Changes to the schema, in the order of the log, if they are wanted.
+    changes: Option<Vec<String>>,
+}
+
+/// Starts of statements that `weir migration` reads.
+const CHANGES: &[&[&str]] = &[
+    &["ALTER", "TABLE"],
+    &["CREATE", "TABLE"],
+    &["CREATE", "UNLOGGED", "TABLE"],
+    &["CREATE", "INDEX"],
+    &["CREATE", "UNIQUE", "INDEX"],
+    &["CREATE", "FULLTEXT", "INDEX"],
+    &["CREATE", "SPATIAL", "INDEX"],
+    &["DROP", "TABLE"],
+    &["DROP", "INDEX"],
+    &["RENAME", "TABLE"],
+    &["OPTIMIZE"],
+    &["REINDEX"],
+    &["CLUSTER"],
+    &["VACUUM"],
+    &["SET", "FOREIGN_KEY_CHECKS"],
+];
+
+/// Whether a text may change the schema, from its first word.
+fn may_change(sql: &str) -> bool {
+    let mut rest = sql.trim_start();
+    while let Some(comment) = rest.strip_prefix("/*") {
+        rest = comment.split_once("*/").map_or("", |(_, r)| r).trim_start();
+    }
+    let word = rest.split(|c: char| !c.is_ascii_alphabetic()).next();
+    let word = word.unwrap_or_default();
+    rest.starts_with("--") || CHANGES.iter().any(|c| c[0].eq_ignore_ascii_case(word))
 }
 
 impl Collector {
@@ -186,6 +218,30 @@ impl Collector {
             sessions: HashMap::new(),
             prepared: HashMap::new(),
             unreadable: 0,
+            changes: None,
+        }
+    }
+
+    /// Keeps changes to the schema as well.
+    pub fn with_changes(mut self) -> Collector {
+        self.changes = Some(vec![]);
+        self
+    }
+
+    /// Changes to the schema, without those that migration tools make for themselves.
+    pub fn changes(&mut self) -> Vec<String> {
+        self.changes.take().unwrap_or_default()
+    }
+
+    fn note_changes(&mut self, sql: &str) {
+        let Some(changes) = &mut self.changes else {
+            return;
+        };
+        for chunk in split_statements(sql, self.rules).unwrap_or_default() {
+            let wanted = CHANGES.iter().any(|c| chunk.starts_with(c));
+            if wanted && !is_internal(&chunk.names(), self.rules) {
+                changes.push(chunk.untagged());
+            }
         }
     }
 
@@ -231,6 +287,9 @@ impl Collector {
         if !self.sessions.contains_key(&*logged.session) {
             let name = logged.session.clone().into_owned();
             self.sessions.insert(name, Session::default());
+        }
+        if self.changes.is_some() && may_change(&logged.sql) {
+            self.note_changes(&logged.sql);
         }
         let shape = shape(&logged.sql, self.rules);
         let Some(mut shape) = shape else {

@@ -1,0 +1,8 @@
+migration.sql:3
+  ALTER TABLE `products` MODIFY `name` varchar(100) NOT NULL
+warning[blocks-writes]: `products` cannot be written to while it is copied
+  - `name` changes from varchar(60) to varchar(100)
+  - a length of up to 63 would need no copy, since its values take at most 255 bytes
+  - gh-ost or pt-online-schema-change can do this while the table is written to
+
+1 statement gets in the way of others

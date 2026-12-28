@@ -1,0 +1,7 @@
+migration.sql:1
+  ALTER TABLE `orders` MODIFY `total` bigint NOT NULL
+warning[blocks-writes]: `orders` cannot be written to while it is copied
+  - `total` changes from int(11) to bigint
+  - gh-ost or pt-online-schema-change can do this while the table is written to
+
+1 statement gets in the way of others

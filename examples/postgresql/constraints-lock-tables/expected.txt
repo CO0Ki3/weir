@@ -1,0 +1,13 @@
+migration.sql:1
+  ALTER TABLE orders ADD CONSTRAINT orders_user_fkey FOREIGN KEY (user_id) REFERENCES users (id)
+warning[blocks-writes]: `orders` and `users` cannot be written to while all rows are checked
+  - every row is checked against the new foreign key
+  - add it as NOT VALID, and VALIDATE CONSTRAINT in a second transaction
+
+migration.sql:2
+  ALTER TABLE orders ALTER COLUMN total SET NOT NULL
+warning[blocks-table]: `orders` can be neither read nor written while all rows are checked
+  - `total` becomes NOT NULL, so all rows are searched for NULL
+  - add CHECK (total IS NOT NULL) NOT VALID, validate it in a second transaction, and SET NOT NULL then trusts it
+
+2 statements get in the way of others

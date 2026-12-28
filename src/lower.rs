@@ -359,6 +359,12 @@ impl Chunk {
                 }))
     }
 
+    /// The tokens without spaces and comments.
+    pub fn code(&self) -> Vec<Token> {
+        let tokens = self.significant().filter(|t| **t != Token::EOF);
+        tokens.cloned().collect()
+    }
+
     fn significant(&self) -> impl Iterator<Item = &Token> {
         let tokens = self.tokens.iter().map(|t| &t.token);
         tokens.filter(|t| !matches!(t, Token::Whitespace(_)))
@@ -1311,7 +1317,7 @@ impl Chunk {
     }
 
     /// The text without comments in front of it.
-    fn without_heading(&self) -> String {
+    pub fn without_heading(&self) -> String {
         let blank = |t: &&TokenWithSpan| matches!(t.token, Token::Whitespace(_));
         let tokens = self.tokens.iter().skip_while(blank);
         let text: String = tokens.map(|t| t.token.to_string()).collect();
@@ -1495,6 +1501,8 @@ pub fn stored_view(name: &str, catalog: &Catalog) -> Option<Table> {
             has_default: false,
             generated: false,
             identity: false,
+            auto_increment: false,
+            computed: false,
         }
     });
     Some(Table {

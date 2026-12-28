@@ -37,7 +37,7 @@ const SOLVABLE: &[&str] = &["correlated-subquery", "full-scan", "limit-not-bound
 const MAX_COLUMNS: usize = 4;
 
 /// Each column with whether it descends.
-type Columns = Vec<(String, bool)>;
+pub type Columns = Vec<(String, bool)>;
 
 pub struct Suggester {
     /// The schema, in which indexes are tried.
@@ -396,7 +396,7 @@ fn describe(table: &str, own: &Table, columns: &Columns, rules: &Rules) -> Sugge
     }
 }
 
-fn index(columns: &Columns, nulls_last: bool) -> Index {
+pub fn index(columns: &Columns, nulls_last: bool) -> Index {
     let part = |(name, desc): &(String, bool)| IndexPart {
         column: name.clone(),
         desc: *desc,

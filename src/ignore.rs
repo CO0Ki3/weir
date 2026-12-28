@@ -68,14 +68,18 @@ impl Ignores {
 
     /// Notes the reason on each problem that is to be ignored.
     pub fn mark(&self, statement: &Statement, found: &mut [Diagnostic]) {
+        self.mark_text(statement.name.as_deref(), &statement.fingerprint, found);
+    }
+
+    pub fn mark_text(&self, name: Option<&str>, fingerprint: &str, found: &mut [Diagnostic]) {
         for problem in found {
-            problem.ignored = self.reason(statement, problem);
+            problem.ignored = self.reason((name, fingerprint), problem);
         }
     }
 
     /// A problem between several tables is only ignored if that holds for each
     /// of them. They can be listed in different entries.
-    fn reason(&self, statement: &Statement, problem: &Diagnostic) -> Option<String> {
+    fn reason(&self, statement: (Option<&str>, &str), problem: &Diagnostic) -> Option<String> {
         let fits = |e: &&Entry| e.problems.iter().any(|p| p == problem.code) && e.is_for(statement);
         let entries: Vec<&Entry> = self.entries.iter().filter(fits).collect();
         if let Some(whole) = entries.iter().find(|e| e.tables.is_empty()) {
@@ -122,17 +126,13 @@ impl Entry {
         Ok(())
     }
 
-    fn is_for(&self, statement: &Statement) -> bool {
+    fn is_for(&self, (name, fingerprint): (Option<&str>, &str)) -> bool {
         let named = |query: &String| {
-            let name = statement.name.as_deref().unwrap_or_default();
+            let name = name.unwrap_or_default();
             // `shop.find` also means its branches, such as `shop.find[by == 'email']`.
             let rest = name.strip_prefix(query.as_str());
             rest.is_some_and(|r| r.is_empty() || r.starts_with('[') || r.starts_with(" ("))
         };
-        self.query.as_ref().is_none_or(named)
-            && self
-                .sql
-                .as_ref()
-                .is_none_or(|s| *s == statement.fingerprint)
+        self.query.as_ref().is_none_or(named) && self.sql.as_ref().is_none_or(|s| s == fingerprint)
     }
 }

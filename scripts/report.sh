@@ -27,12 +27,31 @@ if [ -n "${CONFIG:-}" ]; then args+=(--config "$CONFIG"); fi
 code=0
 "$WEIR" diff "${args[@]}" > "$work/text" || code=$?
 if [ "$code" -gt 1 ]; then exit "$code"; fi
+
+# The logs hold the migrations, too. Those of both sides have run already.
+case "$DATABASE $BEFORE_LOG $AFTER_LOG" in
+  *.sql | *".sql "*) ;;
+  mysql* | mariadb* | postgresql*)
+    "$WEIR" collect --database "$DATABASE" --migrations "$BEFORE_LOG" > "$work/before-migrations.sql"
+    "$WEIR" collect --database "$DATABASE" --migrations "$AFTER_LOG" > "$work/migrations.sql"
+    args=(--database "$DATABASE" --schema "$BEFORE_SCHEMA" --known "$work/before-migrations.sql")
+    if [ "$STRICT" = true ]; then args+=(--strict); fi
+    if [ -n "${CONFIG:-}" ]; then args+=(--config "$CONFIG"); fi
+    blocked=0
+    "$WEIR" migration "${args[@]}" "$work/migrations.sql" > "$work/locks" || blocked=$?
+    if [ "$blocked" -gt 1 ]; then exit "$blocked"; fi
+    if [ "$blocked" -gt "$code" ]; then code=$blocked; fi
+    if [ "$(wc -l < "$work/locks")" -gt 1 ]; then
+      { echo; echo "new migrations"; echo; sed "s|$work/||g" "$work/locks"; } >> "$work/text"
+    fi
+    ;;
+esac
 "$WEIR" diff "${args[@]}" --mermaid > "$work/diagram" 2> /dev/null || true
 
 marker="<!-- weir -->"
 {
   echo "$marker"
-  if [ "$code" -eq 0 ]; then echo "### Weir: no query got worse"; else echo "### Weir: queries got worse"; fi
+  if [ "$code" -eq 0 ]; then echo "### Weir: no query got worse"; else echo "### Weir: problems found"; fi
   echo
   # Four backticks, because SQL can contain three. Comments hold 65536 characters.
   echo '````'

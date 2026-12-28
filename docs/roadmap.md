@@ -34,6 +34,7 @@ the SQL that reached it.
 | Suggest an index that avoids a problem | Done, for full scans, sorts and correlated subqueries |
 | Find queries that run once per row (N+1) | Done, except for Oracle |
 | Find queries of the running version that a migration breaks | Done, except for values that do not fit a new type |
+| Find migrations that block a table | Done for MySQL, MariaDB and PostgreSQL |
 | Row counts from production | Not designed |
 
 ## Schema map

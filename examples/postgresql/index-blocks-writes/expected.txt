@@ -1,0 +1,7 @@
+migration.sql:1
+  CREATE INDEX orders_user_id ON orders (user_id)
+warning[blocks-writes]: `orders` cannot be written to while the index is built
+  - CREATE INDEX without CONCURRENTLY
+  - use CREATE INDEX CONCURRENTLY, outside of a transaction
+
+1 statement gets in the way of others

@@ -1,0 +1,1830 @@
+//! What a migration does to a database in use: which statements keep others from
+//! writing to a table or reading it, and for how long, as far as that depends on
+//! the number of rows. The rules are those of InnoDB and PostgreSQL, as seen in
+//! `scripts/fuzz_migration.py`, which compares them with real servers.
+
+use crate::analyze::{Diagnostic, Severity};
+use crate::catalog::{Catalog, Column, Index, Table, TypeClass, read_table};
+use crate::ignore::Ignores;
+use crate::lower::{Chunk, split_definitions};
+use crate::plan::Loc;
+use crate::rules::{Engine, Rules};
+use crate::suggest;
+use serde::Serialize;
+use sqlparser::ast::Statement;
+use sqlparser::tokenizer::Token;
+use std::collections::{BTreeSet, HashMap};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Finding {
+    pub loc: Loc,
+    pub sql: String,
+    pub problems: Vec<Diagnostic>,
+}
+
+/// What others can still do while a statement works through all rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Level {
+    /// Everything. The table is rebuilt, though.
+    Rebuild,
+    /// Only reading.
+    Read,
+    Nothing,
+}
+
+struct Effect {
+    level: Level,
+    /// Such as "while it is copied".
+    during: &'static str,
+    why: String,
+    advice: Option<String>,
+    /// Another table that is held as well.
+    also: Option<String>,
+}
+
+const COPIED: &str = "while it is copied";
+const REWRITTEN: &str = "while it is rewritten";
+const CHECKED: &str = "while all rows are checked";
+const INDEXED: &str = "while the index is built";
+
+fn effect(level: Level, during: &'static str, why: impl Into<String>) -> Effect {
+    Effect {
+        level,
+        during,
+        why: why.into(),
+        advice: None,
+        also: None,
+    }
+}
+
+impl Effect {
+    fn advice(self, advice: impl Into<String>) -> Effect {
+        Effect {
+            advice: Some(advice.into()),
+            ..self
+        }
+    }
+}
+
+/// The words and signs of a statement, one after another.
+#[derive(Clone)]
+struct Words<'a> {
+    left: &'a [Token],
+}
+
+fn is(token: &Token, word: &str) -> bool {
+    matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
+}
+
+impl<'a> Words<'a> {
+    /// Takes these words if they come next.
+    fn eat(&mut self, words: &str) -> bool {
+        let mut rest = self.left;
+        for word in words.split(' ') {
+            match rest.split_first() {
+                Some((first, after)) if is(first, word) => rest = after,
+                _ => return false,
+            }
+        }
+        self.left = rest;
+        true
+    }
+
+    fn eat_any(&mut self, options: &[&str]) -> bool {
+        options.iter().any(|o| self.eat(o))
+    }
+
+    fn eat_sign(&mut self, sign: &Token) -> bool {
+        let found = self.left.first() == Some(sign);
+        if found {
+            self.left = &self.left[1..];
+        }
+        found
+    }
+
+    /// The last part of the name that comes next.
+    fn name(&mut self) -> Option<String> {
+        let mut name = None;
+        while let Some((Token::Word(w), rest)) = self.left.split_first() {
+            name = Some(w.value.to_lowercase());
+            self.left = rest;
+            if !self.eat_sign(&Token::Period) {
+                break;
+            }
+        }
+        name
+    }
+
+    /// What is inside the parentheses that come next.
+    fn group(&mut self) -> Option<Words<'a>> {
+        if self.left.first() != Some(&Token::LParen) {
+            return None;
+        }
+        let mut depth = 0;
+        for (i, t) in self.left.iter().enumerate() {
+            match t {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                let inside = &self.left[1..i];
+                self.left = &self.left[i + 1..];
+                return Some(Words { left: inside });
+            }
+        }
+        None
+    }
+
+    /// The parts between commas that are in no parentheses.
+    fn parts(&self) -> Vec<Words<'a>> {
+        let mut depth = 0;
+        let split = self.left.split(|t| {
+            match t {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+            depth == 0 && *t == Token::Comma
+        });
+        split.map(|left| Words { left }).collect()
+    }
+
+    /// Where a word stands that is in no parentheses.
+    fn position(&self, words: &[&str]) -> Option<usize> {
+        let mut depth = 0;
+        self.left.iter().position(|t| {
+            match t {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+            depth == 0 && words.iter().any(|w| is(t, w))
+        })
+    }
+
+    fn has(&self, word: &str) -> bool {
+        self.position(&[word]).is_some()
+    }
+
+    fn has_all(&self, words: &str) -> bool {
+        (0..self.left.len()).any(|i| {
+            let mut rest = Words {
+                left: &self.left[i..],
+            };
+            rest.eat(words)
+        })
+    }
+
+    /// Column names in a list, or nothing for an expression.
+    fn columns(&self) -> Vec<String> {
+        let parts = self.parts().into_iter();
+        parts.filter_map(|mut p| p.name()).collect()
+    }
+
+    fn text(&self) -> String {
+        let words: Vec<String> = self.left.iter().map(|t| t.to_string()).collect();
+        words.join(" ")
+    }
+}
+
+/// Follows a schema through its migrations.
+pub struct Migrations<'a> {
+    schema: Catalog,
+    ignores: &'a Ignores,
+    /// Made by these migrations, so nobody uses them and they are empty.
+    fresh: BTreeSet<String>,
+    /// `foreign_key_checks` of MySQL.
+    checks_keys: bool,
+    /// Whether writes go on while a table is copied, as in MariaDB from 11.2 on.
+    copies_online: bool,
+    /// How often each statement has run before.
+    known: HashMap<String, usize>,
+}
+
+/// The text without names of databases, which differ between two test runs.
+fn plain_text(chunk: &Chunk) -> String {
+    let code = chunk.code();
+    let mut words: Vec<String> = vec![];
+    let mut tokens = code.iter().peekable();
+    while let Some(token) = tokens.next() {
+        if matches!(token, Token::Word(_)) && tokens.next_if(|t| **t == Token::Period).is_some() {
+            continue;
+        }
+        words.push(match token {
+            Token::Word(w) => w.value.to_lowercase(),
+            other => other.to_string(),
+        });
+    }
+    words.join(" ")
+}
+
+/// Whether the server that wrote this dump copies tables without blocking writes.
+fn copies_online(dump: &str, rules: &Rules) -> bool {
+    if rules.engine != Engine::MariaDb {
+        return false;
+    }
+    // `-- Server version	11.4.2-MariaDB-ubu2404`
+    let line = dump
+        .lines()
+        .take(50)
+        .find_map(|l| l.strip_prefix("-- Server version"));
+    let mut numbers = line.unwrap_or_default().trim().split('.');
+    let mut next = || numbers.next()?.parse::<u32>().ok();
+    match (next(), next()) {
+        (Some(major), Some(minor)) => (major, minor) >= (11, 2),
+        _ => true,
+    }
+}
+
+impl<'a> Migrations<'a> {
+    /// `dump` is the schema before the migrations.
+    pub fn new(
+        dump: &str,
+        rules: &'static Rules,
+        ignores: &'a Ignores,
+    ) -> Result<Migrations<'a>, String> {
+        if !rules.is_mysql() && !rules.is_postgres() {
+            return Err(format!(
+                "migrations of {} are not supported yet",
+                rules.name
+            ));
+        }
+        Ok(Migrations {
+            schema: Catalog::read(dump, rules)?,
+            ignores,
+            fresh: BTreeSet::new(),
+            checks_keys: true,
+            copies_online: copies_online(dump, rules),
+            known: HashMap::new(),
+        })
+    }
+
+    /// Notes statements that the schema has gone through already, as a log shows them.
+    pub fn know(&mut self, sql: &str) -> Result<(), String> {
+        for chunk in split_definitions(sql, self.schema.rules)? {
+            *self.known.entry(plain_text(&chunk)).or_default() += 1;
+        }
+        Ok(())
+    }
+
+    /// Reads the next migration and returns its statements that are a problem.
+    pub fn read(&mut self, sql: &str, file: &str) -> Result<Vec<Finding>, String> {
+        let mut found = vec![];
+        for chunk in split_definitions(&without_undo(sql), self.schema.rules)? {
+            if let Some(count) = self.known.get_mut(&plain_text(&chunk))
+                && *count > 0
+            {
+                *count -= 1;
+                continue;
+            }
+            let mut problems = self.statement(&chunk);
+            if problems.is_empty() {
+                continue;
+            }
+            self.ignores
+                .mark_text(None, &chunk.fingerprint(), &mut problems);
+            found.push(Finding {
+                loc: Loc {
+                    file: file.to_string(),
+                    line: chunk.line,
+                },
+                sql: chunk.without_heading(),
+                problems,
+            });
+        }
+        Ok(found)
+    }
+
+    fn rules(&self) -> &'static Rules {
+        self.schema.rules
+    }
+
+    /// Whether a table can hold rows and have users.
+    fn in_use(&self, table: &str) -> bool {
+        !self.fresh.contains(table)
+    }
+
+    fn statement(&mut self, chunk: &Chunk) -> Vec<Diagnostic> {
+        let tokens = chunk.code();
+        let mut words = Words { left: &tokens };
+        if words.eat("SET") {
+            let text = words.text().to_lowercase();
+            if let Some((_, value)) = text.split_once("foreign_key_checks =") {
+                self.checks_keys = !matches!(value.trim(), "0" | "off" | "false");
+            }
+            return vec![];
+        }
+        if words.eat("CREATE") {
+            words.eat("OR REPLACE");
+            let index = words.clone();
+            if words.eat_any(&["TEMPORARY TABLE", "TEMP TABLE", "UNLOGGED TABLE", "TABLE"]) {
+                let known = words.eat("IF NOT EXISTS");
+                if let Some(name) = words.name()
+                    && !(known && self.schema.table(&name).is_some())
+                {
+                    self.fresh.insert(name);
+                }
+                return vec![];
+            }
+            return self.create_index(index);
+        }
+        if words.eat("DROP TABLE") {
+            words.eat("IF EXISTS");
+            for mut part in words.parts() {
+                if let Some(name) = part.name() {
+                    self.schema.remove(&name);
+                    self.fresh.remove(&name);
+                }
+            }
+            return vec![];
+        }
+        if words.eat("DROP INDEX") {
+            words.eat("CONCURRENTLY");
+            words.eat("IF EXISTS");
+            if let Some(name) = words.name() {
+                self.drop_index(&name);
+            }
+            return vec![];
+        }
+        if words.eat("RENAME TABLE") {
+            for mut part in words.parts() {
+                let from = part.name();
+                part.eat("TO");
+                if let (Some(from), Some(to)) = (from, part.name()) {
+                    self.rename(&from, &to);
+                }
+            }
+            return vec![];
+        }
+        if words.eat_any(&["ALTER TABLE", "ALTER ONLINE TABLE", "ALTER IGNORE TABLE"]) {
+            words.eat("IF EXISTS");
+            words.eat("ONLY");
+            let Some(table) = words.name() else {
+                return vec![];
+            };
+            words.eat_sign(&Token::Mul);
+            return self.alter(&table, &words);
+        }
+        if words.eat_any(&["UPDATE", "DELETE FROM"]) {
+            return self.write(&tokens, words);
+        }
+        if self.rules().is_postgres() {
+            return self.maintain(words);
+        }
+        if words.eat("OPTIMIZE") {
+            words.eat_any(&["NO_WRITE_TO_BINLOG", "LOCAL"]);
+            words.eat("TABLE");
+            let tables = words.parts().into_iter().filter_map(|mut p| p.name());
+            let rebuilt = |t: String| {
+                let effects = vec![effect(Level::Rebuild, COPIED, "OPTIMIZE TABLE rebuilds it")];
+                self.report(&t, effects)
+            };
+            return tables.flat_map(rebuilt).collect();
+        }
+        vec![]
+    }
+
+    /// A write to every row, as when a new column is filled.
+    fn write(&self, tokens: &[Token], mut words: Words) -> Vec<Diagnostic> {
+        words.eat("ONLY");
+        let Some(table) = words.name() else {
+            return vec![];
+        };
+        let narrowed = ["WHERE", "LIMIT", "JOIN", "FROM", "USING"];
+        let known = self.schema.table(&table).is_some() && self.in_use(&table);
+        if !known
+            || words.position(&narrowed).is_some()
+            || words.parts()[0].left.first() == Some(&Token::Comma)
+        {
+            return vec![];
+        }
+        let what = match is(&tokens[0], "UPDATE") {
+            true => "updated",
+            false => "deleted",
+        };
+        vec![Diagnostic {
+            severity: Severity::Warning,
+            code: "writes-every-row",
+            message: format!("every row of `{table}` is {what} at once"),
+            notes: vec![
+                "each row stays locked until the last one is done".into(),
+                "go through the table in batches, each in a transaction of its own".into(),
+            ],
+            tables: BTreeSet::from([table]),
+            ignored: None,
+            suggestion: None,
+        }]
+    }
+
+    /// Commands of PostgreSQL that rebuild what is there.
+    fn maintain(&self, mut words: Words) -> Vec<Diagnostic> {
+        if words.eat("REINDEX") {
+            let options = words.group().is_some_and(|g| g.has("CONCURRENTLY"));
+            let index = words.eat("INDEX");
+            if !index && !words.eat("TABLE") || options || words.eat("CONCURRENTLY") {
+                return vec![];
+            }
+            let Some(name) = words.name() else {
+                return vec![];
+            };
+            let table = match index {
+                true => self.table_of_index(&name),
+                false => Some(name),
+            };
+            let why = "REINDEX without CONCURRENTLY";
+            let effect = effect(Level::Read, INDEXED, why).advice("use REINDEX CONCURRENTLY");
+            return table.map_or(vec![], |t| self.report(&t, vec![effect]));
+        }
+        let full = if words.eat("VACUUM") {
+            words.eat("FULL") || words.group().is_some_and(|g| g.has("FULL"))
+        } else if words.eat("CLUSTER") {
+            words.group();
+            true
+        } else {
+            false
+        };
+        if !full {
+            return vec![];
+        }
+        words.eat_any(&["FREEZE", "VERBOSE", "ANALYZE"]);
+        let effect = effect(Level::Nothing, REWRITTEN, "the whole table is written anew")
+            .advice("pg_repack does this while the table is in use");
+        words
+            .name()
+            .map_or(vec![], |t| self.report(&t, vec![effect]))
+    }
+
+    /// Problems of one statement, by the strongest effect on a table.
+    fn report(&self, table: &str, effects: Vec<Effect>) -> Vec<Diagnostic> {
+        let Some(level) = effects.iter().map(|e| e.level).max() else {
+            return vec![];
+        };
+        if !self.in_use(table) {
+            return vec![];
+        }
+        let mut effects: Vec<Effect> = effects.into_iter().filter(|e| e.level == level).collect();
+        let also: BTreeSet<String> = effects.iter_mut().filter_map(|e| e.also.take()).collect();
+        let also: BTreeSet<String> = also
+            .into_iter()
+            .filter(|t| t != table && self.in_use(t))
+            .collect();
+        let names: Vec<String> = [table.to_string()]
+            .iter()
+            .chain(&also)
+            .map(|t| format!("`{t}`"))
+            .collect();
+        let (names, during) = (names.join(" and "), effects[0].during);
+        let (severity, code, message) = match level {
+            Level::Nothing => (
+                Severity::Warning,
+                "blocks-table",
+                format!("{names} can be neither read nor written {during}"),
+            ),
+            Level::Read => (
+                Severity::Warning,
+                "blocks-writes",
+                format!("{names} cannot be written to {during}"),
+            ),
+            Level::Rebuild => (
+                Severity::Info,
+                "rebuilds-table",
+                format!("{names} is rebuilt, which takes time and disk space"),
+            ),
+        };
+        let mut notes: Vec<String> = vec![];
+        for e in &effects {
+            for note in [Some(&e.why), e.advice.as_ref()].into_iter().flatten() {
+                if !notes.contains(note) {
+                    notes.push(note.clone());
+                }
+            }
+        }
+        if level == Level::Rebuild {
+            notes.push("reads and writes go on, but replicas can fall behind".into());
+        }
+        // Advice comes after all reasons.
+        notes.sort_by_key(|n| effects.iter().any(|e| e.advice.as_ref() == Some(n)));
+        vec![Diagnostic {
+            severity,
+            code,
+            message,
+            notes,
+            tables: also.into_iter().chain([table.to_string()]).collect(),
+            ignored: None,
+            suggestion: None,
+        }]
+    }
+
+    fn table_of_index(&self, index: &str) -> Option<String> {
+        let has = |t: &Table| t.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(index));
+        let mut tables = self.schema.tables().filter(|(_, t)| has(t));
+        tables.next().map(|(name, _)| name.clone())
+    }
+
+    fn drop_index(&mut self, index: &str) {
+        if let Some(table) = self
+            .table_of_index(index)
+            .and_then(|t| self.schema.table_mut(&t))
+        {
+            table
+                .indexes
+                .retain(|i| !i.name.eq_ignore_ascii_case(index));
+        }
+    }
+
+    fn rename(&mut self, from: &str, to: &str) {
+        if let Some(table) = self.schema.remove(from) {
+            self.schema.insert(to.to_string(), table);
+        }
+        if self.fresh.remove(from) {
+            self.fresh.insert(to.to_string());
+        } else {
+            self.fresh.remove(to);
+        }
+    }
+
+    fn create_index(&mut self, mut words: Words) -> Vec<Diagnostic> {
+        let unique = words.eat("UNIQUE");
+        let special = words.eat_any(&["FULLTEXT", "SPATIAL"]);
+        if !words.eat("INDEX") {
+            return vec![];
+        }
+        let concurrent = words.eat("CONCURRENTLY");
+        words.eat("IF NOT EXISTS");
+        let name = match words.eat("ON") {
+            true => None,
+            false => {
+                let name = words.name();
+                // MySQL can have the kind of index in front of the table.
+                if words.eat("USING") {
+                    words.name();
+                }
+                words.eat("ON");
+                name
+            }
+        };
+        words.eat("ONLY");
+        let Some(table) = words.name() else {
+            return vec![];
+        };
+        if words.eat("USING") {
+            words.name();
+        }
+        let Some(columns) = words.group() else {
+            return vec![];
+        };
+        let effects = match self.rules().is_postgres() {
+            true if concurrent => vec![],
+            true => vec![
+                effect(Level::Read, INDEXED, "CREATE INDEX without CONCURRENTLY")
+                    .advice("use CREATE INDEX CONCURRENTLY, outside of a transaction"),
+            ],
+            false => index_effects(special, &columns),
+        };
+        self.add_index(&table, name, unique, &columns);
+        self.report(&table, effects)
+    }
+
+    fn add_index(&mut self, table: &str, name: Option<String>, unique: bool, columns: &Words) {
+        let nulls_last = self.rules().nulls_last;
+        if let Some(table) = self.schema.table_mut(table) {
+            let columns = columns.columns().into_iter().map(|c| (c, false)).collect();
+            let index = suggest::index(&columns, nulls_last);
+            table.indexes.push(Index {
+                name: name
+                    .unwrap_or_else(|| columns.first().map_or(String::new(), |c| c.0.clone())),
+                unique,
+                ..index
+            });
+        }
+    }
+
+    fn alter(&mut self, table: &str, words: &Words) -> Vec<Diagnostic> {
+        let mut effects = vec![];
+        let mut found = vec![];
+        let mut parts = words.parts();
+        // The first is about the columns from before, and the second holds for new ones.
+        let order = |p: &Words| {
+            let sets = [
+                "DEFAULT CHARACTER",
+                "DEFAULT CHARSET",
+                "DEFAULT COLLATE",
+                "CHARACTER",
+                "CHARSET",
+                "COLLATE",
+            ];
+            match p.clone().eat("CONVERT") {
+                true => 0,
+                false if p.clone().eat_any(&sets) => 1,
+                false => 2,
+            }
+        };
+        parts.sort_by_key(order);
+        effects.extend(self.mixed(table, &parts));
+        for part in &parts {
+            let result = match self.rules().is_postgres() {
+                true => self.alter_postgres(table, part.clone(), &mut found),
+                false => self.alter_mysql(table, part.clone(), &parts, &mut found),
+            };
+            match result {
+                Ok(new) => effects.extend(new),
+                Err(what) => found.push(Diagnostic {
+                    severity: Severity::Unknown,
+                    code: "not-understood",
+                    message: format!("what this does to `{table}` is not known: {what}"),
+                    notes: vec![],
+                    tables: BTreeSet::from([table.to_string()]),
+                    ignored: None,
+                    suggestion: None,
+                }),
+            }
+        }
+        if !self.in_use(table) {
+            found.clear();
+        }
+        // The table can have a new name by now.
+        let renamed = parts.iter().find_map(|p| {
+            let mut p = p.clone();
+            p.eat("RENAME").then_some(())?;
+            if p.clone().eat_any(&["COLUMN", "INDEX", "KEY", "CONSTRAINT"]) {
+                return None;
+            }
+            // `RENAME a TO b` is a column of PostgreSQL.
+            p.eat_any(&["TO", "AS"]);
+            (p.left.len() == 1 || p.left.contains(&Token::Period)).then(|| p.name())?
+        });
+        found.extend(self.report(table, effects));
+        if let Some(to) = renamed {
+            self.rename(table, &to);
+        }
+        found
+    }
+
+    /// Changes of MySQL that are quick alone, but not in one statement.
+    fn mixed(&self, table: &str, parts: &[Words]) -> Option<Effect> {
+        if self.rules().engine != Engine::MySql || parts.len() < 2 {
+            return None;
+        }
+        let known = self.schema.table(table)?;
+        // Columns that come or go, those that are computed when read, and the rest.
+        let (mut plain, mut computed, mut dropped) = (false, false, false);
+        let (mut indexes, mut others) = (false, false);
+        for part in parts {
+            let mut words = part.clone();
+            let add = words.eat("ADD");
+            if words.eat("ALTER") || words.eat_any(&["ALGORITHM", "LOCK"]) {
+                continue;
+            }
+            if !add && !words.eat("DROP") {
+                let same = words.eat("MODIFY") && {
+                    words.eat("COLUMN");
+                    let name = words.name()?;
+                    let old = known.column(&name)?;
+                    self.column(table, &name, &words).is_ok_and(|new| {
+                        let moved = self.moves(table, &name, &words);
+                        !moved
+                            && self.modified(table, old, &new, false, false).is_empty()
+                            && plain_type(&old.data_type) == plain_type(&new.data_type)
+                            && old.class == new.class
+                    })
+                };
+                others |= !same;
+                continue;
+            }
+            let start = words.clone();
+            if words.eat_any(&["INDEX", "KEY"]) {
+                indexes = true;
+            } else if [
+                "UNIQUE",
+                "PRIMARY",
+                "CONSTRAINT",
+                "FOREIGN",
+                "CHECK",
+                "FULLTEXT",
+                "SPATIAL",
+            ]
+            .iter()
+            .any(|w| start.clone().eat(w))
+            {
+                others = true;
+            } else if add {
+                match words.has("AS") && !words.has("STORED") {
+                    true => computed = true,
+                    false => plain = true,
+                }
+            } else {
+                words.eat("COLUMN");
+                let name = words.name()?;
+                match known.column(&name).is_some_and(|c| c.computed) {
+                    true => dropped = true,
+                    false => plain = true,
+                }
+            }
+        }
+        if (computed || dropped) && others || dropped && plain {
+            let why = "a computed column changes along with something else";
+            return Some(self.copy(why).advice("change it in a statement of its own"));
+        }
+        if plain && (indexes || others) {
+            let why = "columns change along with something else";
+            let advice = "two statements would do without the rebuild";
+            return Some(effect(Level::Rebuild, COPIED, why).advice(advice));
+        }
+        None
+    }
+
+    /// Reads the definition of a column as if it stood in a table of its own.
+    fn column(&self, table: &str, name: &str, definition: &Words) -> Result<Column, String> {
+        let rules = self.rules();
+        let quote = if rules.is_postgres() { '"' } else { '`' };
+        let collation = self.schema.table(table).map(|t| t.collation.as_str());
+        let options = match collation.filter(|c| rules.is_mysql() && !c.is_empty()) {
+            Some(collation) => format!(" collate={collation}"),
+            None => String::new(),
+        };
+        let mut definition = definition.clone();
+        // The parser does not know where a column goes, or that it is hidden.
+        if let Some(end) = definition.position(&["FIRST", "AFTER", "INVISIBLE", "USING"]) {
+            definition.left = &definition.left[..end];
+        }
+        let text = definition.text();
+        let sql = format!("create table t ({quote}{name}{quote} {text}){options}");
+        let mut chunks = split_definitions(&sql, rules)?;
+        let chunk = chunks.pop().ok_or("nothing is left")?;
+        let Statement::CreateTable(create) = chunk.parse()? else {
+            return Err("this is no column".into());
+        };
+        let found = read_table(&create, rules)?.columns.into_iter().next();
+        let mut column = found.ok_or("no column")?;
+        // Names for other types
+        match column.data_type.as_str() {
+            "bool" | "boolean" if rules.is_mysql() => {
+                column.data_type = "tinyint(1)".into();
+                column.class = TypeClass::Integer;
+            }
+            "json" if rules.engine == Engine::MariaDb => {
+                column.data_type = "longtext".into();
+                column.class = TypeClass::String("utf8mb4_bin".into());
+            }
+            _ => {}
+        }
+        Ok(column)
+    }
+
+    fn set_column(&mut self, table: &str, old: &str, new: Column) {
+        let Some(table) = self.schema.table_mut(table) else {
+            return;
+        };
+        if old != new.name {
+            rename_column(table, old, &new.name);
+        }
+        match table.columns.iter_mut().find(|c| c.name == new.name) {
+            Some(column) => *column = new,
+            None => table.columns.push(new),
+        }
+    }
+
+    /// The place that `FIRST` or `AFTER x` asks for, if it is another one.
+    fn new_place(&self, table: &str, column: &str, words: &Words) -> Option<(usize, usize)> {
+        let at = words.position(&["FIRST", "AFTER"])?;
+        let names = &self.schema.table(table)?.columns;
+        let find = |name: &str| names.iter().position(|c| c.name == name);
+        let from = find(column)?;
+        let to = match is(&words.left[at], "FIRST") {
+            true => 0,
+            false => {
+                let mut after = Words {
+                    left: &words.left[at + 1..],
+                };
+                let after = find(&after.name()?)?;
+                after + usize::from(after < from)
+            }
+        };
+        (from != to).then_some((from, to))
+    }
+
+    fn moves(&self, table: &str, column: &str, words: &Words) -> bool {
+        self.new_place(table, column, words).is_some()
+    }
+
+    fn place(&mut self, table: &str, column: &str, words: &Words) {
+        if let Some((from, to)) = self.new_place(table, column, words)
+            && let Some(t) = self.schema.table_mut(table)
+        {
+            let column = t.columns.remove(from);
+            t.columns.insert(to, column);
+        }
+    }
+
+    fn drop_column(&mut self, table: &str, name: &str) {
+        if let Some(table) = self.schema.table_mut(table) {
+            table.columns.retain(|c| c.name != name);
+            table
+                .indexes
+                .retain(|i| !i.seek.iter().any(|s| s.key == name));
+        }
+    }
+
+    fn is_indexed(&self, table: &str, column: &str) -> bool {
+        let indexes = self
+            .schema
+            .table(table)
+            .into_iter()
+            .flat_map(|t| &t.indexes);
+        let mut parts = indexes.flat_map(|i| &i.seek);
+        parts.any(|s| {
+            s.key
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|w| w == column)
+        })
+    }
+
+    /// Copies block writes, except in recent versions of MariaDB.
+    fn copy(&self, why: impl Into<String>) -> Effect {
+        if self.copies_online {
+            return effect(Level::Rebuild, COPIED, why);
+        }
+        effect(Level::Read, COPIED, why)
+            .advice("gh-ost or pt-online-schema-change can do this while the table is written to")
+    }
+
+    fn alter_mysql(
+        &mut self,
+        table: &str,
+        mut words: Words,
+        all: &[Words],
+        failing: &mut Vec<Diagnostic>,
+    ) -> Result<Vec<Effect>, String> {
+        let maria = self.rules().engine == Engine::MariaDb;
+        let rebuild = |why: &str| effect(Level::Rebuild, COPIED, why);
+        if words.eat("ADD") {
+            return self.add_mysql(table, words, all, failing);
+        }
+        if words.eat("DROP") {
+            if words.eat("PRIMARY KEY") {
+                if let Some(t) = self.schema.table_mut(table) {
+                    t.indexes.retain(|i| !i.primary);
+                }
+                let again = all.iter().any(|p| p.has_all("ADD PRIMARY KEY"));
+                return Ok(match again || maria {
+                    true => vec![rebuild(
+                        "the rows are stored in the order of the primary key",
+                    )],
+                    false => vec![self.copy("the primary key is dropped, and no new one is added")],
+                });
+            }
+            if words.eat_any(&["INDEX", "KEY", "CONSTRAINT"]) {
+                words.eat("IF EXISTS");
+                let name = words.name().unwrap_or_default();
+                if let Some(t) = self.schema.table_mut(table) {
+                    t.indexes.retain(|i| !i.name.eq_ignore_ascii_case(&name));
+                }
+                return Ok(vec![]);
+            }
+            if words.eat_any(&["FOREIGN KEY", "CHECK", "PARTITION"]) {
+                return Ok(vec![]);
+            }
+            words.eat("COLUMN");
+            words.eat("IF EXISTS");
+            let name = words.name().unwrap_or_default();
+            let indexed = self.is_indexed(table, &name);
+            self.drop_column(table, &name);
+            return Ok(match indexed && !maria {
+                true => vec![rebuild(
+                    "the column is part of an index, which is dropped as well",
+                )],
+                false => vec![],
+            });
+        }
+        let change = words.eat("CHANGE");
+        if change || words.eat("MODIFY") {
+            words.eat("COLUMN");
+            words.eat("IF EXISTS");
+            let old = words.name().ok_or("no column")?;
+            let new = match change {
+                true => words.name().ok_or("no new name")?,
+                false => old.clone(),
+            };
+            let column = self.column(table, &new, &words)?;
+            let known = self
+                .schema
+                .table(table)
+                .and_then(|t| t.column(&old))
+                .cloned();
+            let known = known.ok_or(format!("column `{old}` is not in the schema"))?;
+            let moved = self.moves(table, &old, &words);
+            let stored = words.has("STORED") || words.has("PERSISTENT");
+            let mut found = self.modified(table, &known, &column, moved, stored);
+            // JSON of MariaDB is a text with a condition, which comes and goes with it.
+            let json = words.left.first().is_some_and(|t| is(t, "JSON"));
+            let table_of = self.schema.table(table);
+            let had = table_of.is_some_and(|t| t.checked.contains(&old));
+            if maria && had != json && found.is_empty() {
+                found.push(self.copy(format!("the condition on `{old}` changes")));
+            }
+            self.set_column(table, &old, column);
+            self.place(table, &new, &words);
+            return Ok(found);
+        }
+        if words.eat("RENAME") {
+            if words.eat("COLUMN") {
+                let old = words.name();
+                words.eat("TO");
+                if let (Some(old), Some(new), Some(t)) =
+                    (old, words.name(), self.schema.table_mut(table))
+                {
+                    rename_column(t, &old, &new);
+                }
+            }
+            return Ok(vec![]);
+        }
+        if words.eat("CONVERT TO") {
+            return Ok(self.convert(table, words));
+        }
+        if words.eat("ALTER") {
+            return Ok(vec![]);
+        }
+        if words.eat("ALGORITHM") {
+            words.eat_sign(&Token::Eq);
+            return Ok(match words.eat("COPY") {
+                true => vec![self.copy("ALGORITHM=COPY asks for it")],
+                false => vec![],
+            });
+        }
+        if words.eat("LOCK") {
+            words.eat_sign(&Token::Eq);
+            return Ok(match (words.eat("SHARED"), words.eat("EXCLUSIVE")) {
+                (true, _) => vec![effect(
+                    Level::Read,
+                    "while it is changed",
+                    "LOCK=SHARED asks for it",
+                )],
+                (_, true) => vec![effect(
+                    Level::Nothing,
+                    "while it is changed",
+                    "LOCK=EXCLUSIVE asks for it",
+                )],
+                _ => vec![],
+            });
+        }
+        if words.eat("ORDER BY") {
+            return Ok(vec![self.copy("ORDER BY sorts the stored rows")]);
+        }
+        if words.eat("PARTITION BY") || words.eat("REMOVE PARTITIONING") {
+            let copied = effect(Level::Read, COPIED, "every row moves to its new partition");
+            return Ok(vec![copied]);
+        }
+        let moves = [
+            "REORGANIZE PARTITION",
+            "REBUILD PARTITION",
+            "COALESCE PARTITION",
+        ];
+        if words.eat_any(&moves) {
+            let why = "the rows of these partitions are copied";
+            return Ok(vec![effect(Level::Read, COPIED, why)]);
+        }
+        if words.eat("FORCE") {
+            return Ok(vec![rebuild("FORCE asks for it")]);
+        }
+        // Options of the table, with or without commas between them.
+        let mut found = vec![];
+        if let Some(at) = words.position(&["ENGINE"]) {
+            let same = words.left[at..].iter().any(|t| is(t, "InnoDB"));
+            found.push(match same {
+                true => rebuild("setting the engine rebuilds the table, even to the same one"),
+                false => self.copy("the table moves to another engine"),
+            });
+        }
+        if words.position(&["ROW_FORMAT", "KEY_BLOCK_SIZE"]).is_some() {
+            found.push(rebuild("the rows get another format"));
+        }
+        if let Some(collation) = self.collation(&words)
+            && let Some(t) = self.schema.table_mut(table)
+        {
+            t.collation = collation;
+        }
+        Ok(found)
+    }
+
+    /// The collation that `CHARACTER SET x COLLATE y` stands for.
+    fn collation(&self, words: &Words) -> Option<String> {
+        words.position(&["CHARACTER", "CHARSET", "COLLATE"])?;
+        let sql = format!("create table t (a int) {}", words.text());
+        let chunk = split_definitions(&sql, self.rules()).ok()?.pop()?;
+        match chunk.parse() {
+            Ok(Statement::CreateTable(create)) => {
+                Some(read_table(&create, self.rules()).ok()?.collation)
+            }
+            _ => None,
+        }
+    }
+
+    fn convert(&mut self, table: &str, words: Words) -> Vec<Effect> {
+        let Some(new) = self.collation(&words) else {
+            return vec![];
+        };
+        let Some(old) = self.schema.table(table).cloned() else {
+            return vec![];
+        };
+        let mut found = vec![];
+        for column in &old.columns {
+            let text = matches!(&column.class, TypeClass::String(c) if *c != new);
+            if text {
+                let mut other = column.clone();
+                other.class = TypeClass::String(new.clone());
+                let mut effects = self.modified(table, column, &other, false, false);
+                let kind = plain_type(&column.data_type);
+                let long = base(&kind) == "char" || kind.ends_with("text");
+                if effects.is_empty() && long && self.rules().engine == Engine::MySql {
+                    let why = format!("the values of `{}` are written anew", column.name);
+                    effects.push(effect(Level::Read, COPIED, why));
+                }
+                found.extend(effects);
+                self.set_column(table, &column.name, other);
+            } else if base(&column.data_type) == "set"
+                && old.collation != new
+                && self.rules().engine == Engine::MariaDb
+            {
+                found.push(self.copy(format!("`{}` is converted to {new}", column.name)));
+            }
+        }
+        if let Some(t) = self.schema.table_mut(table) {
+            t.collation = new;
+        }
+        found
+    }
+
+    fn add_mysql(
+        &mut self,
+        table: &str,
+        mut words: Words,
+        all: &[Words],
+        failing: &mut Vec<Diagnostic>,
+    ) -> Result<Vec<Effect>, String> {
+        let maria = self.rules().engine == Engine::MariaDb;
+        if words.eat("CONSTRAINT") {
+            let kinds = ["PRIMARY", "UNIQUE", "FOREIGN", "CHECK"];
+            if !kinds.iter().any(|k| words.clone().eat(k)) {
+                words.name();
+            }
+        }
+        if words.eat("PRIMARY KEY") {
+            words.position(&["USING"]);
+            let why = "the rows are stored in the order of the primary key";
+            return Ok(vec![effect(Level::Rebuild, COPIED, why)]);
+        }
+        if words.eat("FOREIGN KEY") {
+            return Ok(match self.checks_keys {
+                true => vec![self.copy("every row is checked against the new foreign key")],
+                false => vec![],
+            });
+        }
+        if words.eat("CHECK") {
+            return Ok(vec![
+                self.copy("every row is checked against the new condition"),
+            ]);
+        }
+        if words.eat("PARTITION") {
+            return Ok(vec![]);
+        }
+        let unique = words.eat("UNIQUE");
+        let special = words.eat_any(&["FULLTEXT", "SPATIAL"]);
+        if words.eat_any(&["INDEX", "KEY"]) || unique || special {
+            words.eat("IF NOT EXISTS");
+            let name = match words.left.first() {
+                Some(Token::LParen) => None,
+                _ => words.name(),
+            };
+            if words.eat("USING") {
+                words.name();
+            }
+            let Some(columns) = words.group() else {
+                return Err("an index without columns".into());
+            };
+            self.add_index(table, name, unique, &columns);
+            let mut found = index_effects(special, &columns);
+            // A computed column and its index in one go.
+            let computed = all
+                .iter()
+                .filter(|p| p.has("AS") && !p.has("STORED") && !p.has("RENAME"))
+                .filter_map(|p| {
+                    let mut p = p.clone();
+                    p.eat("ADD");
+                    p.eat("COLUMN");
+                    p.eat("IF NOT EXISTS");
+                    p.name()
+                })
+                .any(|c| columns.columns().contains(&c));
+            if computed && !maria && found.is_empty() {
+                let why = "a computed column and its index are added in one statement";
+                found.push(
+                    effect(Level::Read, INDEXED, why)
+                        .advice("add the column first and the index in a second statement"),
+                );
+            }
+            return Ok(found);
+        }
+        words.eat("COLUMN");
+        words.eat("IF NOT EXISTS");
+        let list = match words.group() {
+            Some(inside) => inside.parts(),
+            None => vec![words],
+        };
+        let mut found = vec![];
+        for mut column in list {
+            let name = column.name().ok_or("a column without a name")?;
+            if column.has("STORED") || column.has("PERSISTENT") {
+                found.push(self.copy(format!("`{name}` is computed for every row")));
+            } else if column.has("AUTO_INCREMENT") {
+                let why = format!("`{name}` numbers all rows");
+                found.push(effect(Level::Read, COPIED, why));
+            } else if column.has("CHECK") && !maria {
+                found.push(self.copy(format!(
+                    "every row is checked against the condition of `{name}`"
+                )));
+            } else if column.has("REFERENCES") && maria && self.checks_keys {
+                found.push(self.copy("every row is checked against the new foreign key"));
+            } else if column.has("UNIQUE") || column.has("PRIMARY") {
+                let why = format!("`{name}` comes with an index");
+                found.push(effect(Level::Rebuild, COPIED, why));
+            }
+            let definition = self.column(table, &name, &column)?;
+            let kind = plain_type(&definition.data_type);
+            let required = !definition.nullable && !definition.has_default;
+            let spatial = ["geometry", "point", "linestring", "polygon"].contains(&base(&kind));
+            if required && !maria && (["date", "datetime"].contains(&base(&kind)) || spatial) {
+                let why = "MySQL has no value to give it in the rows that are there, and rejects this \
+                           if there are any, unlike in the empty table of a test";
+                failing.push(fails_on_rows(table, &name, why));
+                let why = format!("`{name}` is looked at in every row");
+                found.push(effect(Level::Rebuild, COPIED, why));
+            }
+            self.set_column(table, &name, definition);
+            self.place(table, &name, &column);
+        }
+        Ok(found)
+    }
+
+    /// What a new definition of a column of MySQL means for the stored rows.
+    fn modified(
+        &self,
+        table: &str,
+        old: &Column,
+        new: &Column,
+        moved: bool,
+        stored: bool,
+    ) -> Vec<Effect> {
+        let maria = self.rules().engine == Engine::MariaDb;
+        let name = &old.name;
+        if stored {
+            return vec![self.copy(format!("`{name}` is computed for every row"))];
+        }
+        let (from, to) = (plain_type(&old.data_type), plain_type(&new.data_type));
+        let (sets, orders) = (charset(&old.class), charset(&new.class));
+        let recoded = sets != orders;
+        let changed = format!(
+            "`{name}` changes from {} to {}",
+            shown(old, new),
+            shown(new, old)
+        );
+        // Longer characters can be too much for these, which become the next larger type.
+        let short = ["tinytext", "text", "mediumtext"].contains(&from.as_str());
+        let widened = sets == "utf8mb3" && orders == "utf8mb4";
+        if let (Some((a, before)), Some((b, after))) = (length(&from), length(&to))
+            && a == b
+            && matches!(a, "varchar" | "varbinary")
+        {
+            let (w, v) = match a {
+                "varbinary" => (1, 1),
+                _ => (width(&sets), width(&orders)),
+            };
+            let wider = widened && (after >= before || !maria);
+            let long = |bytes: usize| bytes > 255;
+            let (before, bytes) = (before * w, after * v);
+            if recoded && !wider || bytes < before {
+                return vec![self.copy(changed)];
+            }
+            // MariaDB can tell one byte of length from two while that has a bit to spare.
+            if long(before) != long(bytes) && !(maria && before <= 127) {
+                let fits = 255 / v;
+                let note = match a {
+                    "varchar" => format!(
+                        "a length of up to {fits} would need no copy, since its values take at most 255 bytes"
+                    ),
+                    _ => "a length of up to 255 would need no copy".to_string(),
+                };
+                return vec![self.copy(changed), self.copy(note)];
+            }
+        } else if from != to {
+            let appended = members(&from, &to);
+            if !appended {
+                return vec![self.copy(changed)];
+            }
+        } else if ["enum", "set"].contains(&base(&from)) {
+            // MySQL stores numbers for these, whatever the character set.
+            if maria && old.class != new.class {
+                return vec![self.copy(changed)];
+            }
+        } else if recoded && !(maria && widened && !short) {
+            return vec![self.copy(changed)];
+        }
+        // Its order in an index is another one.
+        let number = ["enum", "set"].contains(&base(&from));
+        if old.class != new.class && self.is_indexed(table, name) && !maria && !number {
+            return vec![self.copy(format!("{changed}, and an index has to follow"))];
+        }
+        if old.auto_increment != new.auto_increment && !(maria && old.auto_increment) {
+            let why = format!("AUTO_INCREMENT of `{name}` changes");
+            return vec![Effect {
+                level: Level::Read,
+                ..self.copy(why)
+            }];
+        }
+        if old.nullable && !new.nullable {
+            let why = format!("`{name}` becomes NOT NULL, which fails if a row holds NULL");
+            return vec![effect(Level::Rebuild, COPIED, why)];
+        }
+        if !old.nullable && new.nullable {
+            let why = format!("`{name}` allows NULL now");
+            return vec![effect(Level::Rebuild, COPIED, why)];
+        }
+        if moved && (!maria || old.class != new.class && self.is_indexed(table, name)) {
+            let why = format!("`{name}` moves to another place");
+            return vec![effect(Level::Rebuild, COPIED, why)];
+        }
+        vec![]
+    }
+
+    fn alter_postgres(
+        &mut self,
+        table: &str,
+        mut words: Words,
+        found: &mut Vec<Diagnostic>,
+    ) -> Result<Vec<Effect>, String> {
+        if words.eat("ADD") {
+            let mut constraint = words.clone();
+            if constraint.eat("CONSTRAINT") {
+                let name = constraint.name();
+                return Ok(self.add_constraint(table, name, constraint));
+            }
+            let kinds = ["PRIMARY KEY", "UNIQUE", "FOREIGN KEY", "CHECK", "EXCLUDE"];
+            if kinds.iter().any(|k| constraint.clone().eat(k)) {
+                return Ok(self.add_constraint(table, None, constraint));
+            }
+            words.eat("COLUMN");
+            words.eat("IF NOT EXISTS");
+            return self.add_postgres(table, words, found);
+        }
+        if words.eat("DROP") {
+            if words.eat("CONSTRAINT") {
+                words.eat("IF EXISTS");
+                let name = words.name().unwrap_or_default();
+                if let Some(t) = self.schema.table_mut(table) {
+                    t.indexes.retain(|i| !i.name.eq_ignore_ascii_case(&name));
+                }
+                return Ok(vec![]);
+            }
+            words.eat("COLUMN");
+            words.eat("IF EXISTS");
+            let name = words.name().unwrap_or_default();
+            self.drop_column(table, &name);
+            return Ok(vec![]);
+        }
+        if words.eat("RENAME") {
+            if words.eat("CONSTRAINT") || words.clone().eat("TO") {
+                return Ok(vec![]);
+            }
+            words.eat("COLUMN");
+            let old = words.name();
+            words.eat("TO");
+            if let (Some(old), Some(new), Some(t)) =
+                (old, words.name(), self.schema.table_mut(table))
+            {
+                rename_column(t, &old, &new);
+            }
+            return Ok(vec![]);
+        }
+        if words.eat("SET UNLOGGED") || words.eat("SET LOGGED") {
+            let effect = effect(Level::Nothing, REWRITTEN, "the whole table is written anew");
+            return Ok(vec![effect]);
+        }
+        if words.eat("VALIDATE CONSTRAINT") {
+            let name = words.name().unwrap_or_default();
+            if let Some(t) = self.schema.table_mut(table)
+                && let Some(column) = t.unproven.remove(&name)
+            {
+                t.proven.insert(column);
+            }
+            return Ok(vec![]);
+        }
+        if !words.eat("ALTER") {
+            return Ok(vec![]);
+        }
+        words.eat("COLUMN");
+        let name = words.name().ok_or("no column")?;
+        let known = self
+            .schema
+            .table(table)
+            .and_then(|t| t.column(&name))
+            .cloned();
+        if words.eat("SET NOT NULL") {
+            let t = self.schema.table_mut(table);
+            let proven = t.as_ref().is_some_and(|t| t.proven.contains(&name));
+            let column = t.and_then(|t| t.columns.iter_mut().find(|c| c.name == name));
+            let nullable = column.as_ref().is_none_or(|c| c.nullable);
+            column.into_iter().for_each(|c| c.nullable = false);
+            if proven || !nullable {
+                return Ok(vec![]);
+            }
+            let why = format!("`{name}` becomes NOT NULL, so all rows are searched for NULL");
+            return Ok(vec![effect(Level::Nothing, CHECKED, why).advice(format!(
+                "add CHECK ({name} IS NOT NULL) NOT VALID, validate it in a second transaction, and SET NOT NULL then trusts it"
+            ))]);
+        }
+        if words.eat("DROP NOT NULL") {
+            let t = self.schema.table_mut(table);
+            let column = t.and_then(|t| t.columns.iter_mut().find(|c| c.name == name));
+            column.into_iter().for_each(|c| c.nullable = true);
+            return Ok(vec![]);
+        }
+        if !words.eat("TYPE") && !words.eat("SET DATA TYPE") {
+            return Ok(vec![]);
+        }
+        let old = known.ok_or(format!("column `{name}` is not in the schema"))?;
+        let using = words.position(&["USING"]).map(|at| Words {
+            left: &words.left[at + 1..],
+        });
+        let new = self.column(table, &name, &words)?;
+        let (from, to) = (plain_type(&old.data_type), plain_type(&new.data_type));
+        let casts = using.is_some_and(|u| !is_cast(&u, &name, &from, &to));
+        let mut found = vec![];
+        let change = format!("`{name}` changes from {from} to {to}");
+        let zones = |a: &str, b: &str| {
+            let kinds = (base(a), base(b));
+            matches!(
+                kinds,
+                ("timestamp", "timestamptz") | ("timestamptz", "timestamp")
+            )
+        };
+        let slowly = "add a new column, fill it in batches, and switch to it in a later release";
+        if casts || !stays(&from, &to) {
+            let change = match zones(&from, &to) {
+                true => format!("{change}, which is only quick if the session runs in UTC"),
+                false => change,
+            };
+            found.push(effect(Level::Nothing, REWRITTEN, change).advice(slowly));
+        } else if (old.collation() != new.collation() || from != to && base(&to) == "timestamptz")
+            && self.is_indexed(table, &name)
+        {
+            found.push(effect(
+                Level::Nothing,
+                INDEXED,
+                format!("an index on `{name}` is built anew"),
+            ));
+        } else if self
+            .schema
+            .table(table)
+            .is_some_and(|t| t.checked.contains(&name))
+        {
+            let why = format!("a condition on `{name}` is checked again for every row");
+            found.push(effect(Level::Nothing, CHECKED, why));
+        }
+        let column = Column {
+            nullable: old.nullable,
+            has_default: old.has_default,
+            generated: old.generated,
+            ..new
+        };
+        self.set_column(table, &name, column);
+        Ok(found)
+    }
+
+    fn add_constraint(
+        &mut self,
+        table: &str,
+        name: Option<String>,
+        mut words: Words,
+    ) -> Vec<Effect> {
+        let valid = !words.has_all("NOT VALID");
+        if words.eat("FOREIGN KEY") {
+            words.group();
+            words.eat("REFERENCES");
+            let parent = words.name();
+            if !valid {
+                return vec![];
+            }
+            return vec![Effect {
+                also: parent,
+                ..effect(
+                    Level::Read,
+                    CHECKED,
+                    "every row is checked against the new foreign key",
+                )
+                .advice("add it as NOT VALID, and VALIDATE CONSTRAINT in a second transaction")
+            }];
+        }
+        if words.eat("CHECK") {
+            let column = words.group().and_then(|g| not_null(&g));
+            if let (Some(column), Some(t)) = (column, self.schema.table_mut(table)) {
+                match name {
+                    Some(name) if !valid => drop(t.unproven.insert(name, column)),
+                    _ if valid => drop(t.proven.insert(column)),
+                    _ => {}
+                }
+            }
+            if !valid {
+                return vec![];
+            }
+            return vec![
+                effect(
+                    Level::Nothing,
+                    CHECKED,
+                    "every row is checked against the new condition",
+                )
+                .advice("add it as NOT VALID, and VALIDATE CONSTRAINT in a second transaction"),
+            ];
+        }
+        let primary = words.eat("PRIMARY KEY");
+        if primary || words.eat("UNIQUE") {
+            words.eat("NULLS DISTINCT");
+            words.eat("NULLS NOT DISTINCT");
+            if words.eat("USING INDEX") {
+                return vec![];
+            }
+            if let Some(columns) = words.group() {
+                self.add_index(table, name, true, &columns);
+            }
+            let kind = if primary { "PRIMARY KEY" } else { "UNIQUE" };
+            return vec![
+                effect(Level::Nothing, INDEXED, format!("{kind} builds an index")).advice(format!(
+                    "build it with CREATE UNIQUE INDEX CONCURRENTLY, then add {kind} USING INDEX"
+                )),
+            ];
+        }
+        if words.eat("EXCLUDE") {
+            return vec![effect(Level::Nothing, INDEXED, "EXCLUDE builds an index")];
+        }
+        vec![]
+    }
+
+    fn add_postgres(
+        &mut self,
+        table: &str,
+        mut words: Words,
+        found: &mut Vec<Diagnostic>,
+    ) -> Result<Vec<Effect>, String> {
+        let name = words.name().ok_or("a column without a name")?;
+        let mut effects = vec![];
+        let kind = words.left.first().map(|t| t.to_string().to_lowercase());
+        let serial = kind.is_some_and(|k| k.contains("serial"));
+        let default = words.position(&["DEFAULT"]).map(|at| {
+            let rest = Words {
+                left: &words.left[at + 1..],
+            };
+            let ends = [
+                "NOT",
+                "CHECK",
+                "UNIQUE",
+                "PRIMARY",
+                "REFERENCES",
+                "CONSTRAINT",
+                "GENERATED",
+            ];
+            let end = rest.position(&ends).unwrap_or(rest.left.len());
+            Words {
+                left: &rest.left[..end],
+            }
+        });
+        let default = default.filter(|d| !(d.left.len() == 1 && is(&d.left[0], "NULL")));
+        let numbered = words.has_all("AS IDENTITY");
+        let batches =
+            "add the column without it, fill it in batches, and set the default for new rows";
+        if serial || numbered {
+            let why = format!("`{name}` numbers all rows");
+            effects.push(effect(Level::Nothing, REWRITTEN, why));
+        } else if words.has("STORED") {
+            let why = format!("`{name}` is computed for every row");
+            effects.push(effect(Level::Nothing, REWRITTEN, why));
+        } else if let Some(call) = default.as_ref().and_then(volatile) {
+            let why = format!("{call}() gives every row its own value of `{name}`");
+            effects.push(effect(Level::Nothing, REWRITTEN, why).advice(batches));
+        }
+        if words.has("UNIQUE") || words.has("PRIMARY") {
+            let why = format!("`{name}` comes with an index");
+            effects.push(effect(Level::Nothing, INDEXED, why).advice(
+                "add the column first, then build its index with CREATE UNIQUE INDEX CONCURRENTLY",
+            ));
+        }
+        if words.has("CHECK") {
+            let why = format!("every row is checked against the condition of `{name}`");
+            effects.push(
+                effect(Level::Nothing, CHECKED, why)
+                    .advice("add the condition on its own, as NOT VALID, and validate it later"),
+            );
+        }
+        if words.has("REFERENCES") && default.is_some() {
+            let why = "every row is checked against the new foreign key";
+            effects.push(
+                effect(Level::Nothing, CHECKED, why)
+                    .advice("add the foreign key on its own, as NOT VALID, and validate it later"),
+            );
+        }
+        let filled = default.is_some() || serial || numbered || words.has("GENERATED");
+        let required = words.has_all("NOT NULL") || words.has("PRIMARY");
+        if required && !filled {
+            let why =
+                "PostgreSQL rejects this if the table has any row, unlike the empty one of a test";
+            found.push(fails_on_rows(table, &name, why));
+        }
+        let column = self.column(table, &name, &words)?;
+        self.set_column(table, &name, column);
+        Ok(effects)
+    }
+}
+
+fn fails_on_rows(table: &str, column: &str, why: &str) -> Diagnostic {
+    Diagnostic {
+        severity: Severity::Warning,
+        code: "fails-on-rows",
+        message: format!("`{table}.{column}` is NOT NULL without a default"),
+        notes: vec![why.into()],
+        tables: BTreeSet::from([table.to_string()]),
+        ignored: None,
+        suggestion: None,
+    }
+}
+
+fn index_effects(special: bool, columns: &Words) -> Vec<Effect> {
+    if special {
+        let why = "FULLTEXT and SPATIAL indexes are built without writes";
+        return vec![effect(Level::Read, INDEXED, why)];
+    }
+    // `((a + 1))`
+    let expression = columns
+        .parts()
+        .iter()
+        .any(|p| p.left.first() == Some(&Token::LParen));
+    match expression {
+        true => {
+            let why = "it is on an expression, which adds a hidden column as well";
+            vec![effect(Level::Read, INDEXED, why)]
+        }
+        false => vec![],
+    }
+}
+
+fn rename_column(table: &mut Table, old: &str, new: &str) {
+    for c in table.columns.iter_mut().filter(|c| c.name == old) {
+        c.name = new.to_string();
+    }
+    for index in &mut table.indexes {
+        for part in index.parts.iter_mut().filter(|p| p.column == old) {
+            part.column = new.to_string();
+        }
+        for part in index.seek.iter_mut().filter(|p| p.key == old) {
+            part.key = new.to_string();
+        }
+    }
+}
+
+/// The column of `a IS NOT NULL`.
+fn not_null(condition: &Words) -> Option<String> {
+    let mut words = condition.clone();
+    while let Some(inside) = words.group() {
+        if !words.left.is_empty() {
+            return None;
+        }
+        words = inside;
+    }
+    let name = words.name()?;
+    (words.eat("IS NOT NULL") && words.left.is_empty()).then_some(name)
+}
+
+/// A function in a default that gives another value for each row.
+fn volatile(default: &Words) -> Option<String> {
+    let known = [
+        "random",
+        "random_normal",
+        "gen_random_uuid",
+        "gen_random_bytes",
+        "uuidv4",
+        "uuidv7",
+        "clock_timestamp",
+        "timeofday",
+        "nextval",
+    ];
+    let calls = default.left.windows(2).filter(|w| w[1] == Token::LParen);
+    let mut names = calls.map(|w| w[0].to_string().to_lowercase());
+    names.find(|n| known.contains(&n.as_str()) || n.starts_with("uuid_generate_"))
+}
+
+/// Whether a USING clause only names the column or converts it to its new type,
+/// and the stored values stay as they are.
+fn is_cast(using: &Words, column: &str, from: &str, to: &str) -> bool {
+    let mut words = using.clone();
+    while words.left.first() == Some(&Token::LParen) {
+        let inside = words.group().filter(|_| words.left.is_empty());
+        let Some(inside) = inside else {
+            return false;
+        };
+        words = inside;
+    }
+    if words.eat("CAST") {
+        let Some(inside) = words.group() else {
+            return false;
+        };
+        words = inside;
+        return words.name().as_deref() == Some(column)
+            && words.eat("AS")
+            && plain_type(&words.text()) == to;
+    }
+    if words.name().as_deref() != Some(column) {
+        return false;
+    }
+    let mut now = from.to_string();
+    let casts = words.left.split(|t| *t == Token::DoubleColon).skip(1);
+    for left in casts {
+        let next = plain_type(&Words { left }.text());
+        if !stays(&now, &next) {
+            return false;
+        }
+        now = next;
+    }
+    now == to || words.left.is_empty()
+}
+
+/// One spelling for each type.
+fn plain_type(data_type: &str) -> String {
+    let text = data_type.to_lowercase().replace(['"', '`'], "");
+    // `int [ ]`, from single tokens
+    let text = text.replace(" [", "[").replace("[ ", "[");
+    let text = text.strip_prefix("pg_catalog.").unwrap_or(&text);
+    if let Some(one) = text.strip_suffix("[]") {
+        return plain_type(one.trim()) + "[]";
+    }
+    // `varchar ( 20 )` and `numeric(10, 2)`
+    let (head, rest) = match text.split_once('(') {
+        Some((head, rest)) => {
+            let (inside, after) = rest.rsplit_once(')').unwrap_or((rest, ""));
+            let inside: Vec<&str> = inside.split(',').map(str::trim).collect();
+            (
+                format!("{} {}", head.trim(), after.trim()),
+                inside.join(","),
+            )
+        }
+        None => (text.to_string(), String::new()),
+    };
+    let head: Vec<&str> = head.split_whitespace().collect();
+    let unsigned = head.contains(&"unsigned");
+    let head: Vec<&str> = head
+        .into_iter()
+        .filter(|w| !["unsigned", "zerofill", "signed"].contains(w))
+        .collect();
+    let head = head.join(" ");
+    let head = match head.as_str() {
+        "integer" | "int4" => "int",
+        "int8" => "bigint",
+        "int2" => "smallint",
+        "bool" => "boolean",
+        "character varying" => "varchar",
+        "character" | "bpchar" => "char",
+        "decimal" | "dec" | "fixed" => "numeric",
+        "double precision" | "float8" | "real" if head != "real" => "double",
+        "float4" => "real",
+        "timestamp without time zone" => "timestamp",
+        "timestamp with time zone" => "timestamptz",
+        "time without time zone" => "time",
+        "time with time zone" => "timetz",
+        "bit varying" => "varbit",
+        other => other,
+    };
+    // The width of an integer is only for display.
+    let whole = ["tinyint", "smallint", "mediumint", "int", "bigint", "year"].contains(&head);
+    let rest = match (head, rest.as_str()) {
+        _ if whole => "",
+        ("numeric", "") => "",
+        ("numeric", r) if !r.contains(',') => return format!("numeric({r},0)"),
+        ("char", "") => "1",
+        (_, r) => r,
+    };
+    let rest = match rest {
+        "" => String::new(),
+        rest => format!("({rest})"),
+    };
+    format!("{head}{rest}{}", if unsigned { " unsigned" } else { "" })
+}
+
+fn base(plain: &str) -> &str {
+    plain.split(['(', ' ']).next().unwrap_or_default()
+}
+
+/// A type with one length, such as `varchar(20)`.
+fn length(plain: &str) -> Option<(&str, usize)> {
+    let (kind, rest) = plain.split_once('(')?;
+    Some((kind, rest.strip_suffix(')')?.parse().ok()?))
+}
+
+/// Whether PostgreSQL can keep the stored values.
+fn stays(from: &str, to: &str) -> bool {
+    if from == to {
+        return true;
+    }
+    let numbers = |t: &str| -> Vec<u32> {
+        let inside = t.split_once('(').map_or("", |(_, r)| r);
+        let parts = inside.trim_end_matches(')').split(',');
+        parts.filter_map(|p| p.parse().ok()).collect()
+    };
+    let (a, b) = (numbers(from), numbers(to));
+    match (base(from), base(to)) {
+        ("varchar" | "text", "text") => true,
+        ("varchar", "varchar") | ("varbit", "varbit") => match (a.first(), b.first()) {
+            (_, None) => true,
+            (Some(a), Some(b)) => b >= a,
+            (None, Some(_)) => false,
+        },
+        ("text", "varchar") => b.is_empty(),
+        ("numeric", "numeric") => match (a.as_slice(), b.as_slice()) {
+            (_, []) => true,
+            ([p, s], [q, t]) => q >= p && s == t,
+            _ => false,
+        },
+        ("timestamp", "timestamp") | ("timestamptz", "timestamptz") | ("time", "time") => {
+            b.first().unwrap_or(&6) >= a.first().unwrap_or(&6)
+        }
+        ("cidr", "inet") => true,
+        _ => false,
+    }
+}
+
+/// Whether an ENUM or SET only gets new members at the end, and needs no more
+/// bytes for them.
+fn members(from: &str, to: &str) -> bool {
+    let list = |t: &str| -> Option<(String, Vec<String>)> {
+        let (kind, rest) = t.split_once('(')?;
+        let members = rest.strip_suffix(')')?.split(',').map(String::from);
+        Some((kind.to_string(), members.collect()))
+    };
+    let (Some((a, old)), Some((b, new))) = (list(from), list(to)) else {
+        return false;
+    };
+    let bytes = |n: usize| match a.as_str() {
+        "enum" => usize::from(n > 255),
+        _ => match n.div_ceil(8) {
+            5.. => 8,
+            n => n,
+        },
+    };
+    a == b
+        && ["enum", "set"].contains(&a.as_str())
+        && new.starts_with(&old)
+        && bytes(old.len()) == bytes(new.len())
+}
+
+/// The character set of a column of MySQL.
+fn charset(class: &TypeClass) -> String {
+    match class {
+        TypeClass::String(collation) => {
+            let set = collation.split('_').next().unwrap_or_default();
+            if set == "utf8" { "utf8mb3" } else { set }.to_string()
+        }
+        _ => String::new(),
+    }
+}
+
+/// The most bytes that a character takes.
+fn width(charset: &str) -> usize {
+    match charset {
+        "utf8mb4" | "utf16" | "utf16le" | "utf32" | "gb18030" => 4,
+        "utf8mb3" | "ujis" | "eucjpms" => 3,
+        "ucs2" | "big5" | "gbk" | "sjis" | "cp932" | "euckr" | "gb2312" => 2,
+        _ => 1,
+    }
+}
+
+/// A type, with its collation if that is what tells it from the other.
+fn shown(column: &Column, other: &Column) -> String {
+    match column.collation() {
+        Some(collation) if column.class != other.class && other.collation().is_some() => {
+            format!("{} {collation}", column.data_type)
+        }
+        _ => column.data_type.clone(),
+    }
+}
+
+/// Leaves out what takes a migration back, which some tools keep in the same file.
+fn without_undo(sql: &str) -> String {
+    let marks = [
+        "-- +goose down",
+        "-- +migrate down",
+        "-- migrate:down",
+        "--//@undo",
+        "-- //@undo",
+    ];
+    let undo = |l: &&str| {
+        let line = l.trim().to_lowercase();
+        marks.iter().any(|m| line.starts_with(m))
+    };
+    let lines: Vec<&str> = sql.lines().take_while(|l| !undo(l)).collect();
+    lines.join("\n")
+}

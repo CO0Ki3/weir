@@ -55,7 +55,10 @@ jobs:
         run: timeout 240 bash -c 'until ${{ matrix.ready }}; do sleep 1; done'
       - run: python3 scripts/${{ matrix.script }} --count 1500
       - if: matrix.breaks
-        run: python3 scripts/fuzz_breaks.py --database ${{ matrix.breaks }}
+        run: |
+          python3 scripts/fuzz_breaks.py --database ${{ matrix.breaks }}
+          # Always the same changes, since servers have rare exceptions to every rule.
+          python3 scripts/fuzz_migration.py --database ${{ matrix.breaks }} --count 2000 --seed 18
 
   # The whole path with real applications. The branch side shortens an index,
   # so the action has to fail.
@@ -160,6 +163,10 @@ jobs:
           "$RUNNER_TEMP/weir/release/weir" check --database sqlserver --schema base.sql queries.sql | grep -q converted-column
       - if: contains(fromJSON('["activerecord", "hibernate-liquibase"]'), matrix.app)
         run: grep -qE "from (app.rb|App.java):" "$RUNNER_TEMP/weir-report.txt"
+      # The branch builds its index while nobody can write.
+      - if: matrix.database == 'postgresql'
+        run: |
+          grep -qF "warning[blocks-writes]: \`orders\` cannot be written to while the index is built" "$RUNNER_TEMP/weir-report.txt"
       # The branch also loads the orders of each user one by one.
       - if: matrix.app == 'sqlalchemy' && matrix.database != 'oracle'
         run: |

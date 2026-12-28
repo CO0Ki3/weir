@@ -5,9 +5,16 @@ Finds slow SQL queries before they are deployed.
 A weir is a low dam that measures how much water flows over it. This one reads
 the queries an application sends to its database.
 
+It answers three questions about a pull request, without row counts and without
+access to a database in production:
+
+- Which queries get slower, and which index would help? See [`diff`](#comparing-two-schemas).
+- Which queries of the version that is still running will [fail](#queries-of-the-version-that-is-still-running)?
+- Which migrations [keep others from a table](#checking-migrations)?
+
 It reads the schema of a MySQL, MariaDB, PostgreSQL, SQL Server, SQLite or
 Oracle database and the statements sent to it and reports problems that follow
-from the shape of the query. It uses no row counts and needs no database.
+from the shape of the query.
 
 ## Comparing two schemas
 
@@ -71,6 +78,41 @@ SQLite, which an application brings along.
 
 `--mermaid` draws the changed tables and the tables related to them, which GitHub
 renders in comments.
+
+## Checking migrations
+
+```
+weir migration --schema main.sql db/migration
+```
+
+```
+db/migration/V12__longer_names.sql:3
+  ALTER TABLE `products` MODIFY `name` varchar(100) NOT NULL
+warning[blocks-writes]: `products` cannot be written to while it is copied
+  - `name` changes from varchar(60) to varchar(100)
+  - a length of up to 63 would need no copy, since its values take at most 255 bytes
+  - gh-ost or pt-online-schema-change can do this while the table is written to
+```
+
+A migration that takes no time on the empty tables of a test can stop an application
+for minutes on full ones. This tells which statements read, copy or check every row
+while others wait, and how to avoid that. `--schema` is the schema before the
+migrations, which are files or a folder of them. Files that take a migration back, such
+as `U12__x.sql` and `x.down.sql`, are left out, and tables that the migrations create
+themselves are not reported.
+
+For MySQL and MariaDB with InnoDB, and for PostgreSQL. MariaDB copies tables without
+blocking writes from 11.2 on, so the version in the dump counts. The lengths of locks
+are not known without the number of rows, so the check fails only with `--strict`.
+
+The [action](#running-on-pull-requests) does this by itself: the logs of the tests hold
+the migrations as well, and those that only the branch ran are new. By hand, that is
+`weir collect --migrations branch.log > new.sql`, and the same for the other side in a
+file for `--known`.
+
+Not found: a statement that waits for a long transaction and makes all others wait
+behind it, which `lock_timeout` and `lock_wait_timeout` keep short; what a transaction
+with several statements holds until its end; and changes inside of procedures.
 
 ## Collecting queries
 
@@ -184,6 +226,8 @@ For PostgreSQL, `scripts/example-app.sh` shows the same steps.
 In place of a log, `before-log` and `after-log` also take a `.sql` file, such as the
 output of `weir mybatis`. An empty log fails the check, since nothing would look worse.
 
+New migrations are checked as well, from the same logs.
+
 The report goes to the job summary and to one comment that later pushes update.
 The comment needs `pull-requests: write` and is skipped for forks. It contains
 the SQL of your tests, including the values that the log shows in it. Set `comment: "false"` to
@@ -293,6 +337,11 @@ Ignored problems do not fail the check, and stay in the report with their reason
 | `correlated-subquery` | Scalar subquery that runs once per outer row |
 | `unindexable-pattern` | `REGEXP`, or `LIKE` with a leading wildcard |
 | `wrapped-column` | Indexed column hidden inside a function |
+| `blocks-writes` | Only from `migration`: nobody can write to a table while all its rows are worked through |
+| `blocks-table` | The same, and nobody can read it either |
+| `rebuilds-table` | A migration writes the whole table anew, while others go on |
+| `fails-on-rows` | A migration that only works on an empty table |
+| `writes-every-row` | A migration that updates or deletes all rows in one transaction |
 | `not-understood` | Input the tool could not represent |
 | `not-modelled` | Locks and hints, which were read but not analyzed |
 
@@ -316,16 +365,16 @@ enough matches.
 
 ## Not supported yet
 
-Recursive common table expressions, window functions, views, and schemas given as
-migrations. Run the migrations against an empty MySQL and dump the result instead. Two databases that share a table name cannot be
-loaded together. A partitioned table loads, but the extra cost of a lookup that
-has to try every partition is not considered.
+- Schemas given as migrations. Run them against an empty database and dump the result.
+- Two databases that share a table name.
+- The extra cost of a lookup that has to try every partition.
+- Migrations of SQL Server, SQLite and Oracle.
 
 ## Tests
 
-`cargo test` needs nothing else. `scripts/fuzz.py` and `scripts/fuzz_postgres.py`
-compare the analyzer's claims with a real server on random queries; see their
-headers for setup.
+`cargo test` needs nothing else. The fuzzers in `scripts` compare what Weir says with
+what a real server does, on random queries, schema changes and migrations. See their
+headers for setup. CI runs them for every database.
 
 ## License
 

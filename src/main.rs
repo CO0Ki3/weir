@@ -6,7 +6,7 @@ use weir::rules::{MYSQL, Rules};
 use weir::suggest::Suggester;
 use weir::{
     analyze, breaks, catalog::Catalog, collect::Collector, diff, ignore::Ignores, lower, map,
-    map::Map, mybatis, print,
+    map::Map, migration::Migrations, mybatis, print,
 };
 
 const USAGE: &str = "\
@@ -14,7 +14,8 @@ usage: weir check --schema <schema.sql> [--config <weir.toml>] [--json] <query.s
        weir diff --before <schema.sql> --after <schema.sql> [--json|--mermaid] [query.sql]...
        weir diff --before <schema.sql> --after <schema.sql>
                  --before-queries <query.sql> --after-queries <query.sql> [--strict] [--config <weir.toml>] [--json|--mermaid]
-       weir collect <log>...
+       weir migration --schema <schema.sql> [--known <sql>] [--strict] [--config <weir.toml>] [--json] <migration.sql or folder>...
+       weir collect [--migrations] <log>...
        weir mybatis [--bare] <mapper.xml or folder>...
        weir map --schema <schema.sql> [--mermaid] [query.sql]...
 
@@ -25,8 +26,12 @@ A schema file holds CREATE TABLE statements or the output of mysqldump --no-data
 or pg_dump --schema-only, of scripts/mssql-schema.sql, or of .schema in sqlite3.
 Queries given to map add the relations that their joins suggest.
 
+migration tells which statements block a table, given the schema before them. It
+exits with 1 for those only with --strict. A folder is read in the order of its
+file names. Statements in the file given with --known have run before.
+
 collect prints the distinct statements in a general log of MySQL or a JSON log of
-PostgreSQL.
+PostgreSQL. With --migrations it prints the changes to the schema instead.
 
 mybatis prints the statements in XML mappers, for --before-queries, --after-queries
 or check. Optional parts are in place, and with --bare each statement comes without
@@ -68,6 +73,8 @@ struct Args {
     after_queries: Option<String>,
     strict: bool,
     bare: bool,
+    known: Option<String>,
+    migrations: bool,
     json: bool,
     mermaid: bool,
     files: Vec<String>,
@@ -84,15 +91,17 @@ fn run() -> Result<ExitCode, String> {
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a file\n{USAGE}"));
         match (command.as_str(), arg.as_str()) {
-            ("check" | "map", "--schema") => parsed.schema = Some(value()?),
-            ("check" | "diff", "--config") => parsed.config = Some(value()?),
+            ("check" | "map" | "migration", "--schema") => parsed.schema = Some(value()?),
+            ("check" | "diff" | "migration", "--config") => parsed.config = Some(value()?),
             ("diff", "--before") => parsed.before = Some(value()?),
             ("diff", "--after") => parsed.after = Some(value()?),
             ("diff", "--before-queries") => parsed.before_queries = Some(value()?),
             ("diff", "--after-queries") => parsed.after_queries = Some(value()?),
-            ("diff", "--strict") => parsed.strict = true,
+            ("diff" | "migration", "--strict") => parsed.strict = true,
+            ("migration", "--known") => parsed.known = Some(value()?),
+            ("collect", "--migrations") => parsed.migrations = true,
             ("mybatis", "--bare") => parsed.bare = true,
-            ("check" | "diff", "--json") => parsed.json = true,
+            ("check" | "diff" | "migration", "--json") => parsed.json = true,
             ("diff" | "map", "--mermaid") => parsed.mermaid = true,
             (_, "--database") => {
                 let name = value()?;
@@ -109,7 +118,12 @@ fn run() -> Result<ExitCode, String> {
             _ => parsed.files.push(arg),
         }
     }
-    if parsed.files.is_empty() && matches!(command.as_str(), "check" | "collect" | "mybatis") {
+    if parsed.files.is_empty()
+        && matches!(
+            command.as_str(),
+            "check" | "collect" | "migration" | "mybatis"
+        )
+    {
         return Err(format!("no query files\n{USAGE}"));
     }
     match command.as_str() {
@@ -117,6 +131,7 @@ fn run() -> Result<ExitCode, String> {
         "diff" => compare(parsed),
         "map" => draw(parsed),
         "collect" => collect(parsed),
+        "migration" => migrate(parsed),
         "mybatis" => extract(parsed),
         other => Err(format!("unknown command {other}\n{USAGE}")),
     }
@@ -280,6 +295,99 @@ fn check(args: Args) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Numbers in names count as such, so that `V10__b.sql` comes after `V9__a.sql`.
+fn in_order(name: &str) -> Vec<(u64, String)> {
+    let mut parts = vec![(0, String::new())];
+    let mut digits = String::new();
+    for c in name.chars().chain(['.']) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        if !digits.is_empty() {
+            // Too long for a number, so as text.
+            match digits.parse() {
+                Ok(number) => parts.push((number, String::new())),
+                Err(_) => parts.push((u64::MAX, digits.clone())),
+            }
+            digits.clear();
+        }
+        parts.last_mut().expect("never empty").1.push(c);
+    }
+    parts
+}
+
+/// The migrations in a folder, without those that take one back.
+fn migration_files(path: &Path, found: &mut Vec<PathBuf>) -> Result<(), String> {
+    if !path.is_dir() {
+        found.push(path.to_path_buf());
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut inside: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
+    inside.sort_by_key(|p| in_order(&p.file_name().unwrap_or_default().to_string_lossy()));
+    for path in inside {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = name.to_lowercase();
+        let undo = name.ends_with("down.sql")
+            || name.starts_with('u')
+                && name.contains("__")
+                && name[1..].starts_with(|c: char| c.is_ascii_digit());
+        if path.is_dir() || name.ends_with(".sql") && !undo {
+            migration_files(&path, found)?;
+        }
+    }
+    Ok(())
+}
+
+fn migrate(args: Args) -> Result<ExitCode, String> {
+    let rules = args.database.unwrap_or(&MYSQL);
+    let path = args
+        .schema
+        .clone()
+        .ok_or(format!("--schema is required\n{USAGE}"))?;
+    let schema = load(args.schema.clone(), "--schema", rules)?;
+    let ignores = ignores(&args, &schema)?;
+    let mut migrations = Migrations::new(&read(&path)?, rules, &ignores)?;
+    if let Some(path) = &args.known {
+        migrations
+            .know(&read(path)?)
+            .map_err(|e| format!("{path}: {e}"))?;
+    }
+    let mut files = vec![];
+    for file in &args.files {
+        migration_files(Path::new(file), &mut files)?;
+    }
+    let mut found = vec![];
+    for file in &files {
+        let name = file.display().to_string();
+        let new = migrations.read(&read(&name)?, &name);
+        found.extend(new.map_err(|e| format!("{name}: {e}"))?);
+    }
+    let blocks =
+        |d: &analyze::Diagnostic| d.severity == analyze::Severity::Warning && d.ignored.is_none();
+    let count = found
+        .iter()
+        .filter(|f| f.problems.iter().any(blocks))
+        .count();
+    let code = ExitCode::from(u8::from(args.strict && count > 0));
+    if args.json {
+        print_json(&found)?;
+        return Ok(code);
+    }
+    for f in &found {
+        println!("{}:{}", f.loc.file, f.loc.line);
+        println!("  {}", one_line(&f.sql));
+        f.problems.iter().for_each(|d| print!("{d}"));
+        println!();
+    }
+    match count {
+        1 => println!("1 statement gets in the way of others"),
+        n => println!("{n} statements get in the way of others"),
+    }
+    Ok(code)
+}
+
 fn lower_all(files: &[String], catalog: &Catalog) -> Result<Vec<Statement>, String> {
     let files = files.iter().map(|f| lower(f, catalog));
     Ok(files.collect::<Result<Vec<_>, _>>()?.concat())
@@ -300,11 +408,20 @@ fn draw(args: Args) -> Result<ExitCode, String> {
 fn collect(args: Args) -> Result<ExitCode, String> {
     let rules = args.database.unwrap_or(&MYSQL);
     let mut collector = Collector::new(rules);
+    if args.migrations {
+        collector = collector.with_changes();
+    }
     for path in &args.files {
         let error = |e: std::io::Error| format!("{path}: {e}");
         let log = std::fs::File::open(path).map_err(error)?;
         let log = std::io::BufReader::with_capacity(1 << 16, log);
         collector.read(log).map_err(error)?;
+    }
+    if args.migrations {
+        let changes = collector.changes();
+        changes.iter().for_each(|c| println!("{c};\n"));
+        eprintln!("{} changes to the schema", changes.len());
+        return Ok(ExitCode::SUCCESS);
     }
     let found = collector.finish();
     for query in &found.queries {

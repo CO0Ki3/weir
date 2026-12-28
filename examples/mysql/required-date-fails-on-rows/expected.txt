@@ -1,0 +1,9 @@
+migration.sql:1
+  ALTER TABLE `orders` ADD COLUMN `paid_at` datetime NOT NULL
+warning[fails-on-rows]: `orders.paid_at` is NOT NULL without a default
+  - MySQL has no value to give it in the rows that are there, and rejects this if there are any, unlike in the empty table of a test
+info[rebuilds-table]: `orders` is rebuilt, which takes time and disk space
+  - `paid_at` is looked at in every row
+  - reads and writes go on, but replicas can fall behind
+
+1 statement gets in the way of others

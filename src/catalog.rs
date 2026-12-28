@@ -35,6 +35,9 @@ pub struct Column {
     /// An IDENTITY of SQL Server. Setting it takes SET IDENTITY_INSERT, and an
     /// INSERT that names no columns skips it.
     pub identity: bool,
+    pub auto_increment: bool,
+    /// Generated, and computed whenever it is read.
+    pub computed: bool,
 }
 
 impl Column {
@@ -142,6 +145,14 @@ pub struct Table {
     pub inherited: bool,
     /// A trigger runs before an INSERT and may fill in columns.
     pub filled_by_trigger: bool,
+    /// What a new text column gets, in MySQL.
+    pub collation: String,
+    /// Columns that a CHECK reads.
+    pub checked: BTreeSet<String>,
+    /// Columns that a CHECK keeps from being NULL.
+    pub proven: BTreeSet<String>,
+    /// The same by the name of the CHECK, if old rows have not been checked.
+    pub unproven: BTreeMap<String, String>,
 }
 
 impl Index {
@@ -339,6 +350,10 @@ impl Catalog {
         self.tables.insert(name, table)
     }
 
+    pub fn remove(&mut self, name: &str) -> Option<Table> {
+        self.tables.remove(name)
+    }
+
     pub fn tables(&self) -> impl Iterator<Item = (&String, &Table)> {
         self.tables.iter()
     }
@@ -441,6 +456,7 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
     let mut table = Table {
         myisam: options.contains("engine=myisam") || options.contains("engine=aria"),
         schema: schema_of(&create.name),
+        collation: default_collation.clone(),
         ..Table::default()
     };
     let mut primary = None;
@@ -452,6 +468,8 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
         let mut has_default = false;
         let mut generated = false;
         let mut identity = false;
+        let mut auto_increment = false;
+        let mut computed = false;
         let mut collation = None;
         let mut charset = None;
         for option in &def.options {
@@ -483,8 +501,11 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
                 ColumnOption::Generated {
                     generation_expr,
                     generated_as,
+                    generation_expr_mode,
                     ..
                 } => {
+                    let stored = Some(ast::GeneratedExpressionMode::Stored);
+                    computed = generation_expr.is_some() && *generation_expr_mode != stored;
                     has_default = true;
                     identity =
                         generation_expr.is_none() && (rules.is_sqlserver() || rules.is_oracle());
@@ -496,7 +517,8 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
                         let text = t.to_string().to_lowercase();
                         text == "auto_increment" || text == "autoincrement"
                     };
-                    has_default |= tokens.iter().any(auto);
+                    auto_increment |= tokens.iter().any(auto);
+                    has_default |= auto_increment;
                 }
                 ColumnOption::PrimaryKey(_) => {
                     primary = Some(Index {
@@ -505,6 +527,9 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
                     })
                 }
                 ColumnOption::Unique(_) => others.push(own_index(&name, true)),
+                ColumnOption::Check(_) => {
+                    table.checked.insert(name.clone());
+                }
                 ColumnOption::Collation(c) => collation = Some(c.to_string().to_lowercase()),
                 ColumnOption::CharacterSet(c) => {
                     charset = Some(format!("charset:{}", c.to_string().to_lowercase()))
@@ -539,6 +564,8 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
             has_default: has_default || is_enum,
             generated,
             identity,
+            auto_increment,
+            computed,
         });
     }
 
@@ -575,6 +602,23 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
                     .push(columns.into_iter().map(|p| p.column).collect())
             }
             TableConstraint::ForeignKey(k) => table.foreign_keys.push(read_foreign_key(k)),
+            TableConstraint::Check(k) => {
+                let words = k.expr.to_string().to_lowercase();
+                let words = words.split(|c: char| !c.is_alphanumeric() && c != '_');
+                let words: BTreeSet<&str> = words.collect();
+                let read = table.columns.iter().map(|c| c.name.clone());
+                let read: Vec<String> = read.filter(|c| words.contains(c.as_str())).collect();
+                table.checked.extend(read);
+                let mut condition = &*k.expr;
+                while let ast::Expr::Nested(inside) = condition {
+                    condition = inside;
+                }
+                if let ast::Expr::IsNotNull(column) = condition
+                    && let ast::Expr::Identifier(column) = &**column
+                {
+                    table.proven.insert(column.value.to_lowercase());
+                }
+            }
             _ => {}
         }
     }

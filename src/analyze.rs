@@ -43,9 +43,12 @@ pub const REPEATED: usize = 3;
 /// Every kind of problem.
 pub const CODES: &[&str] = &[
     "arbitrary-value",
+    "blocks-table",
+    "blocks-writes",
     "breaks-running-version",
     "converted-column",
     "correlated-subquery",
+    "fails-on-rows",
     "full-scan",
     "generated-column",
     "index-lost",
@@ -57,11 +60,13 @@ pub const CODES: &[&str] = &[
     "or-across-columns",
     "outer-join-nullified",
     "read-only-view",
+    "rebuilds-table",
     "redundant-aggregate",
     "repeated-query",
     "type-mismatch",
     "unindexable-pattern",
     "wrapped-column",
+    "writes-every-row",
 ];
 
 impl fmt::Display for Diagnostic {
