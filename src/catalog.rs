@@ -162,6 +162,11 @@ impl Index {
         self.seek.iter().any(|s| s.key.starts_with(constant))
     }
 
+    /// The condition of a partial index.
+    pub fn describe_filter(&self) -> Option<String> {
+        self.predicate.as_ref().map(print::key)
+    }
+
     /// What sets this index apart, apart from its name.
     pub fn describe(&self) -> String {
         let parts: Vec<&str> = self.seek.iter().map(|p| p.label.as_str()).collect();

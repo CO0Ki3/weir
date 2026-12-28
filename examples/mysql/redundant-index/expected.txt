@@ -1,0 +1,10 @@
+schema changes
+  index orders.orders_user_created (user_id, created_at) was added
+  note: index orders.orders_user (user_id) does nothing that orders_user_created (user_id, created_at) does not
+
+query.sql:1 got better
+  select id from orders where user_id = 7 order by created_at desc limit 20
+  index orders.orders_user_created (user_id, created_at) was added
+- fixed[limit-not-bounding]: LIMIT 20 does not bound the rows read
+
+1 queries compared, 0 got worse

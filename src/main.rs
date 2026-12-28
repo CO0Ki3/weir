@@ -6,7 +6,7 @@ use weir::rules::{MYSQL, Rules};
 use weir::suggest::Suggester;
 use weir::{
     analyze, breaks, catalog::Catalog, collect::Collector, diff, ignore::Ignores, lower, map,
-    map::Map, migration::Migrations, mybatis, print,
+    map::Map, migration::Migrations, mybatis, print, redundant,
 };
 
 const USAGE: &str = "\
@@ -15,6 +15,7 @@ usage: weir check --schema <schema.sql> [--config <weir.toml>] [--json] <query.s
        weir diff --before <schema.sql> --after <schema.sql>
                  --before-queries <query.sql> --after-queries <query.sql> [--strict] [--config <weir.toml>] [--json|--mermaid]
        weir migration --schema <schema.sql> [--known <sql>] [--strict] [--config <weir.toml>] [--json] <migration.sql or folder>...
+       weir indexes --schema <schema.sql> [--json] [query.sql]...
        weir collect [--migrations] <log>...
        weir mybatis [--bare] <mapper.xml or folder>...
        weir map --schema <schema.sql> [--mermaid] [query.sql]...
@@ -29,6 +30,9 @@ Queries given to map add the relations that their joins suggest.
 migration tells which statements block a table, given the schema before them. It
 exits with 1 for those only with --strict. A folder is read in the order of its
 file names. Statements in the file given with --known have run before.
+
+indexes lists those that another index makes unnecessary, unless one of the queries
+would get slower without it.
 
 collect prints the distinct statements in a general log of MySQL or a JSON log of
 PostgreSQL. With --migrations it prints the changes to the schema instead.
@@ -91,7 +95,9 @@ fn run() -> Result<ExitCode, String> {
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a file\n{USAGE}"));
         match (command.as_str(), arg.as_str()) {
-            ("check" | "map" | "migration", "--schema") => parsed.schema = Some(value()?),
+            ("check" | "indexes" | "map" | "migration", "--schema") => {
+                parsed.schema = Some(value()?)
+            }
             ("check" | "diff" | "migration", "--config") => parsed.config = Some(value()?),
             ("diff", "--before") => parsed.before = Some(value()?),
             ("diff", "--after") => parsed.after = Some(value()?),
@@ -101,7 +107,7 @@ fn run() -> Result<ExitCode, String> {
             ("migration", "--known") => parsed.known = Some(value()?),
             ("collect", "--migrations") => parsed.migrations = true,
             ("mybatis", "--bare") => parsed.bare = true,
-            ("check" | "diff" | "migration", "--json") => parsed.json = true,
+            ("check" | "diff" | "indexes" | "migration", "--json") => parsed.json = true,
             ("diff" | "map", "--mermaid") => parsed.mermaid = true,
             (_, "--database") => {
                 let name = value()?;
@@ -129,6 +135,7 @@ fn run() -> Result<ExitCode, String> {
     match command.as_str() {
         "check" => check(parsed),
         "diff" => compare(parsed),
+        "indexes" => indexes(parsed),
         "map" => draw(parsed),
         "collect" => collect(parsed),
         "migration" => migrate(parsed),
@@ -393,6 +400,22 @@ fn lower_all(files: &[String], catalog: &Catalog) -> Result<Vec<Statement>, Stri
     Ok(files.collect::<Result<Vec<_>, _>>()?.concat())
 }
 
+fn indexes(args: Args) -> Result<ExitCode, String> {
+    let rules = args.database.unwrap_or(&MYSQL);
+    let catalog = load(args.schema, "--schema", rules)?;
+    let found = redundant::find(&catalog, None, &lower_all(&args.files, &catalog)?);
+    if args.json {
+        print_json(&found)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    found.iter().for_each(|r| println!("{r}"));
+    match found.len() {
+        1 => println!("1 index could go"),
+        n => println!("{n} indexes could go"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn draw(args: Args) -> Result<ExitCode, String> {
     let rules = args.database.unwrap_or(&MYSQL);
     let catalog = load(args.schema, "--schema", rules)?;
@@ -596,6 +619,7 @@ fn compare(args: Args) -> Result<ExitCode, String> {
         worse > 0 || !broken.is_empty() || (args.strict && (more > 0 || !added.is_empty()));
     let code = ExitCode::from(u8::from(failed));
 
+    let extra = redundant::find(&after, Some(&before), &new);
     if args.mermaid {
         let maps = (Map::new(&before, &old), Map::new(&after, &new));
         print!("{}", map::mermaid_changes(&maps.0, &maps.1, &schema));
@@ -608,6 +632,7 @@ fn compare(args: Args) -> Result<ExitCode, String> {
             .collect();
         print_json(&serde_json::json!({
             "schema": schema,
+            "redundant": extra,
             "queries": queries,
             "added": added
                 .iter()
@@ -630,6 +655,7 @@ fn compare(args: Args) -> Result<ExitCode, String> {
             .iter()
             .flat_map(|t| &t.changes)
             .for_each(|c| println!("  {c}"));
+        extra.iter().for_each(|r| println!("  note: {r}"));
         println!();
     }
     for (statement, change) in &queries {

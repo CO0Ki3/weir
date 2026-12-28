@@ -274,7 +274,7 @@ fn ordering(block: &Block, rel: RelId, sorts: &[Vec<(ColumnRef, bool)>]) -> Vec<
 }
 
 /// The sorts and groupings of every query in a statement, by plain columns.
-fn sorts(root: &Op) -> Vec<Vec<(ColumnRef, bool)>> {
+pub fn sorts(root: &Op) -> Vec<Vec<(ColumnRef, bool)>> {
     let mut found = vec![];
     root.walk_deep(&mut |op| {
         let keys: Option<Vec<_>> = match op {

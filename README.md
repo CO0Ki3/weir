@@ -285,6 +285,21 @@ the problem is gone and no other one appears. It does not know your data, so wei
 Nothing is suggested where a condition would be checked row by row in the order of the
 index, since that can take longer than a sort.
 
+### Indexes that nothing needs
+
+```
+weir indexes --schema schema.sql queries.sql
+```
+
+```
+index orders.orders_user (user_id) does nothing that orders_user_created (user_id, created_at) does not
+```
+
+An index whose columns start another index helps no read, but every write maintains it. With
+queries, only those are listed that none of the queries would miss. `diff` notes such a
+pair if the branch makes it, for example when a longer index is added and the shorter
+one stays. It does not fail the check.
+
 ## Ignoring a problem
 
 Weir does not know how large a table is, and one that is small today can grow, so it
