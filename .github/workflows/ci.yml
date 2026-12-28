@@ -51,6 +51,8 @@ jobs:
           - { app: drizzle, database: postgresql }
           - { app: prisma, database: postgresql }
           - { app: typeorm, database: postgresql }
+          - { app: sqlalchemy, database: postgresql }
+          - { app: django, database: postgresql }
     steps:
       - uses: actions/checkout@v4
       - if: matrix.app == 'hibernate-liquibase'
@@ -59,7 +61,11 @@ jobs:
           distribution: temurin
           java-version: 21
           cache: maven
-      - if: matrix.app != 'hibernate-liquibase'
+      - if: contains(fromJSON('["sqlalchemy", "django"]'), matrix.app)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - if: contains(fromJSON('["drizzle", "prisma", "typeorm"]'), matrix.app)
         uses: actions/setup-node@v4
         with:
           node-version: 24

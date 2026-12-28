@@ -272,6 +272,11 @@ fn statements_that_drivers_send() {
         codes(USERS, "select exists (select 1 from users where s = $1)"),
         ["full-scan"]
     );
+    // How Django inserts many rows.
+    let bulk = "insert into posts (id, author_id) select * from unnest(($1)::int[], ($2)::int[]) returning id";
+    assert!(codes(USERS, bulk).is_empty());
+    let short = "insert into posts (id, author_id) select * from unnest($1::int[])";
+    assert_eq!(codes(USERS, short), ["missing-value"]);
 }
 
 #[test]

@@ -99,7 +99,8 @@ the SQL of your tests, including the values that the log shows in it. Set `comme
 leave it out.
 
 `.github/workflows/ci.yml` runs the applications in `examples/apps` this way.
-They use Hibernate with Liquibase, Drizzle, Prisma, and TypeORM.
+They use Hibernate with Liquibase, Drizzle, Prisma, TypeORM, SQLAlchemy with
+Alembic, and Django.
 
 ## Mapping a database
 

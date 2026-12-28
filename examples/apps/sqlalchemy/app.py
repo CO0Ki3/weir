@@ -1,0 +1,54 @@
+"""Stands in for the test suite of an application. Usage: python app.py url base|branch"""
+import sys
+from datetime import datetime, timezone
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import DateTime, ForeignKey, String, create_engine, func, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, joinedload, mapped_column, relationship, selectinload
+
+url, side = sys.argv[1].replace("postgresql://", "postgresql+psycopg://"), sys.argv[2]
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(100), unique=True)
+    orders: Mapped[list["Order"]] = relationship(back_populates="user")
+
+
+class Order(Base):
+    __tablename__ = "orders"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    status: Mapped[str] = mapped_column(String(20))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    user: Mapped[User] = relationship(back_populates="orders")
+
+
+config = Config()
+config.set_main_option("script_location", ".")
+config.set_main_option("sqlalchemy.url", url)
+command.upgrade(config, {"base": "tables", "branch": "shorten_index"}[side])
+
+now, email = datetime.now(timezone.utc), "a@example.com"
+with Session(create_engine(url)) as db:
+    user = User(email=email, orders=[Order(status="PAID", created_at=now) for _ in range(2)])
+    db.add(user)
+    db.commit()
+    db.execute(insert(User).values(email=email).on_conflict_do_update(index_elements=[User.email], set_={"email": email}))
+    db.scalars(select(User).where(User.email == email)).all()
+    db.scalars(select(Order).where(Order.user_id == user.id).order_by(Order.created_at.desc()).limit(20)).all()
+    db.scalars(select(User).where(User.id == user.id).options(selectinload(User.orders))).all()
+    db.scalars(select(Order).join(Order.user).where(User.email == email).options(joinedload(Order.user))).all()
+    db.scalars(select(Order).where(Order.id.in_([1, 2, 3]))).all()
+    db.get(Order, 1).status = "SHIPPED"
+    db.delete(db.get(Order, 2))
+    db.commit()
+    if side == "branch":
+        db.scalar(select(func.count()).select_from(Order).where(Order.status.contains("AI")))

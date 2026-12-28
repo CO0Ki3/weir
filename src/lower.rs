@@ -1287,13 +1287,14 @@ impl Lower<'_> {
             .collect();
         // These return one column, which goes by the alias.
         let single = [
-            "unnest",
             "generate_series",
             "string_to_table",
             "regexp_split_to_table",
         ];
         self.relations[rel.0].columns = match named.is_empty() {
             false => Some(named),
+            // `unnest(a, b)` has a column for each array.
+            true if name == "unnest" => Some(vec![label; args.len()]),
             true if single.contains(&name) => Some(vec![label]),
             true => None,
         };

@@ -12,6 +12,11 @@ database=$2
 if [ -f "$app/pom.xml" ]; then
   mvn -q -B -f "$app" compile
   run() { mvn -q -B -f "$app" exec:java "-Dexec.args=jdbc:$database://$1/$3 $2 $3"; }
+elif [ -f "$app/requirements.txt" ]; then
+  env=$(mktemp -d)
+  python3 -m venv "$env"
+  "$env/bin/pip" install -q -r "$app/requirements.txt"
+  run() { (cd "$app" && "$env/bin/python" app.py "$database://$2@$1/$3" "$3"); }
 else
   npm ci --prefix "$app" --no-audit --no-fund
   run() { npm start --silent --prefix "$app" -- "$database://$2@$1/$3" "$3"; }
