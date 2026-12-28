@@ -205,6 +205,12 @@ impl Reporter<'_> {
             self.expr(column, false);
         }
         let kind = write.kind.name();
+        if let Some(view) = &write.refused {
+            let message = format!("{kind} cannot write through view `{view}`");
+            let notes = vec![format!("{} rejects this statement", self.database())];
+            self.add(Severity::Warning, "read-only-view", message, notes);
+            return;
+        }
         let every: Vec<&str> = match (write.kind, write.tables.as_slice()) {
             (WriteKind::Insert | WriteKind::Replace, [table]) if write.columns.is_empty() => {
                 let table = self.cx.catalog.table(table);
@@ -276,7 +282,7 @@ impl Reporter<'_> {
             return;
         }
         for c in table.columns.iter().filter(|c| c.is_required()) {
-            if !given.contains(&Some(c.name.as_str())) {
+            if !given.contains(&Some(c.name.as_str())) && !write.supplied.contains(&c.name) {
                 let message = format!("{kind} gives no value for `{name}.{}`", c.name);
                 let notes = vec![self.cx.catalog.rules.required_column.into()];
                 self.add(Severity::Warning, "missing-value", message, notes);

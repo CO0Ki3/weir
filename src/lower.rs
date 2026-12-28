@@ -178,7 +178,19 @@ impl Chunk {
 
     /// The name and the query of a `CREATE VIEW`.
     pub fn view(&self) -> Option<(String, View)> {
-        let name = self.name_after("VIEW")?;
+        let (mut schema, mut name) = self.path_after("VIEW")?;
+        // The text that SQL Server keeps can have an old name, so the export
+        // puts the real one in front.
+        let named = self
+            .comments()
+            .find_map(|c| c.trim().strip_prefix("view: "));
+        if let Some((outer, inner)) = named.and_then(|n| n.split_once("].[")) {
+            schema = Some(outer.trim_start_matches('[').to_lowercase());
+            name = inner
+                .trim_end_matches(']')
+                .replace("]]", "]")
+                .to_lowercase();
+        }
         let depths = self.depths();
         let words: Vec<(usize, String)> = self.words().filter(|(i, _)| depths[*i] == 0).collect();
         let at = words.iter().position(|(_, w)| w == "VIEW")?;
@@ -217,6 +229,9 @@ impl Chunk {
         if self.rules.is_sqlite() {
             body.simplify_sqlite();
         }
+        if self.rules.is_mysql() {
+            body.spell_out_not();
+        }
         let text = body.text();
         let query = match body.parse() {
             Ok(ast::Statement::Query(query)) => Some(query),
@@ -229,6 +244,9 @@ impl Chunk {
             columns: columns.collect(),
             stored: before("MATERIALIZED"),
             separate: before("TEMPTABLE"),
+            schema,
+            defaults: BTreeSet::new(),
+            redirected: BTreeSet::new(),
         };
         Some((name, view))
     }
@@ -269,23 +287,37 @@ impl Chunk {
 
     /// The last part of the name that follows a word, as in `VIEW shop.v`.
     pub fn name_after(&self, word: &str) -> Option<String> {
+        self.path_after(word).map(|(_, name)| name)
+    }
+
+    /// The schema, if one is given, and the name.
+    pub fn path_after(&self, word: &str) -> Option<(Option<String>, String)> {
         let at = self.words().find(|(_, w)| w == word)?.0;
-        let mut name = None;
+        let mut parts: Vec<String> = vec![];
         for t in &self.tokens[at + 1..] {
             match &t.token {
-                Token::Whitespace(_) if name.is_none() => {}
+                Token::Whitespace(_) if parts.is_empty() => {}
                 Token::Word(w)
                     if w.quote_style.is_none()
                         && ["ONLY", "IF", "NOT", "EXISTS"]
                             .contains(&w.value.to_uppercase().as_str()) => {}
-                Token::Word(w) => name = Some(w.value.to_lowercase()),
+                Token::Word(w) => parts.push(w.value.to_lowercase()),
                 // SQLite writes the tables behind a virtual one like this.
-                Token::SingleQuotedString(s) if name.is_none() => name = Some(s.to_lowercase()),
+                Token::SingleQuotedString(s) if parts.is_empty() => parts.push(s.to_lowercase()),
                 Token::Period => {}
                 _ => break,
             }
         }
-        name
+        let name = parts.pop()?;
+        Some((parts.pop(), name))
+    }
+
+    /// Unquoted words up to the first `word`, in upper case.
+    pub fn words_before(&self, word: &str) -> Vec<String> {
+        self.words()
+            .map(|(_, w)| w)
+            .take_while(|w| w != word)
+            .collect()
     }
 
     /// `ALTER COLUMN a SET STATISTICS 100` and the like.
@@ -431,6 +463,21 @@ impl Chunk {
         }
         for range in cut.into_iter().rev() {
             self.tokens.drain(range);
+        }
+    }
+
+    /// MariaDB dumps `NOT EXISTS (...)` as `!exists(...)`.
+    fn spell_out_not(&mut self) {
+        for i in 0..self.tokens.len() {
+            let next = self.tokens.get(i + 1).map(|t| &t.token);
+            let whole = match next {
+                Some(Token::LParen) => true,
+                Some(Token::Word(w)) => w.value.eq_ignore_ascii_case("exists"),
+                _ => false,
+            };
+            if self.tokens[i].token == Token::ExclamationMark && whole {
+                self.tokens[i].token = Token::make_word("NOT", None);
+            }
         }
     }
 
@@ -801,6 +848,12 @@ pub fn last_name(name: &ast::ObjectName) -> String {
         .unwrap_or_else(|| name.to_string().to_lowercase())
 }
 
+/// The part of a name in front of the last.
+pub fn schema_of(name: &ast::ObjectName) -> Option<String> {
+    let at = name.0.len().checked_sub(2)?;
+    Some(name.0[at].as_ident()?.value.to_lowercase())
+}
+
 /// Lowers every statement in `sql`. Statements that cannot be represented
 /// become `Op::Unknown`; only text that cannot be tokenized is an error.
 pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Statement>, String> {
@@ -1008,7 +1061,26 @@ const MAX_RELATIONS: usize = 5000;
 /// copies them to every use, which can double at each level of nesting.
 const MAX_MERGED: usize = 500;
 
+impl Behind {
+    fn refused(&self) -> Option<String> {
+        match self {
+            Behind::Nothing(name) => Some(name.clone()),
+            _ => None,
+        }
+    }
+}
+
 impl Lower<'_> {
+    /// What stands behind the first table of an UPDATE or DELETE.
+    fn target_of(&self, factor: Option<&TableFactor>, kind: WriteKind) -> Behind {
+        match factor {
+            Some(TableFactor::Table {
+                name, args: None, ..
+            }) => self.behind(name, kind),
+            _ => Behind::Itself,
+        }
+    }
+
     fn update(&mut self, update: &ast::Update, write: &mut Option<Write>) -> Op {
         self.scopes.push(vec![]);
         let mut from = vec![update.table.clone()];
@@ -1039,10 +1111,14 @@ impl Lower<'_> {
         };
         self.scopes.pop();
         let changed = columns.iter().filter_map(|c| c.as_column()).map(|c| c.rel);
+        let behind = self.target_of(Some(&update.table.relation), WriteKind::Update);
+        let known = !matches!(behind, Behind::Unknown);
         *write = Some(Write {
             kind: WriteKind::Update,
             tables: self.tables(changed),
-            columns,
+            supplied: vec![],
+            refused: behind.refused(),
+            columns: if known { columns } else { vec![] },
             width: None,
             conflict: None,
             overriding: false,
@@ -1081,7 +1157,8 @@ impl Lower<'_> {
                 let table = named
                     .next()
                     .and_then(|(_, r)| self.relations[r.0].table.clone());
-                self.output_of(output, &table.unwrap_or_default())
+                let columns = table.and_then(|t| self.columns_of(&t));
+                self.output_of(output, columns)
             }
             None => self.items(delete.returning.as_deref().unwrap_or_default()),
         };
@@ -1107,6 +1184,10 @@ impl Lower<'_> {
             .map(|(_, rel)| *rel);
         *write = Some(Write {
             kind: WriteKind::Delete,
+            supplied: vec![],
+            refused: self
+                .target_of(from.first().map(|t| &t.relation), WriteKind::Delete)
+                .refused(),
             tables: self.tables(changed),
             columns: vec![],
             width: None,
@@ -1122,20 +1203,18 @@ impl Lower<'_> {
         let ast::TableObject::TableName(name) = &insert.table else {
             return unknown_op("INSERT target is not supported", insert);
         };
-        let mut table = last_name(name);
+        let named_table = last_name(name);
+        let kind = if insert.replace_into {
+            WriteKind::Replace
+        } else {
+            WriteKind::Insert
+        };
+        let behind = self.behind(name, WriteKind::Insert);
+        let table = match &behind {
+            Behind::Table { table, .. } => table.clone(),
+            _ => named_table.clone(),
+        };
         let mut names: Vec<String> = insert.columns.iter().map(last_name).collect();
-        if let Some((behind, columns)) = self.behind(&table) {
-            if names.is_empty() {
-                names = columns.iter().map(|(name, _)| name.clone()).collect();
-            }
-            for name in &mut names {
-                let mut same = columns.iter().filter(|(outer, _)| outer == name);
-                if let Some((_, inner)) = same.next() {
-                    name.clone_from(inner);
-                }
-            }
-            table = behind;
-        }
         let mut width = None;
         let mut defaulted = vec![];
         let source = match insert.source.as_deref() {
@@ -1171,7 +1250,50 @@ impl Lower<'_> {
             None => Op::Values { values: vec![] },
         };
         self.scopes.push(vec![]);
-        self.relation(table.clone(), Some(table.clone()));
+        let rel = self.relation(table.clone(), Some(table.clone()));
+        // Columns that the statement can name.
+        let mut visible = self.columns_of(&table);
+        let mut supplied = vec![];
+        if let Behind::Table {
+            columns, defaults, ..
+        } = &behind
+        {
+            self.scopes.last_mut().expect("just pushed").clear();
+            let view = self.relation(named_table.clone(), None);
+            let shown: Vec<String> = columns.iter().map(|(name, _)| name.clone()).collect();
+            self.relations[view.0].columns = Some(shown.clone());
+            let inner = columns.iter().map(|(name, column)| {
+                let expr = match column {
+                    Some(name) => Expr::Column(ColumnRef {
+                        rel,
+                        name: name.clone(),
+                    }),
+                    None => Expr::Call {
+                        name: "computed".into(),
+                        args: vec![],
+                    },
+                };
+                (name.clone(), expr)
+            });
+            self.merged.insert(view, inner.collect());
+            let given = columns.iter().filter(|(name, _)| defaults.contains(name));
+            supplied.extend(given.filter_map(|(_, column)| column.clone()));
+            if names.is_empty() && insert.assignments.is_empty() && width != Some(0) {
+                // What a list would have to name to mean the same.
+                let rules = self.catalog.rules;
+                let own = self.catalog.table(&table);
+                let listed = |column: &Option<String>| {
+                    let column = column.as_ref().and_then(|c| own?.column(c));
+                    !rules.skips_generated || !column.is_some_and(|c| c.generated || c.identity)
+                };
+                let listed = columns.iter().filter(|(_, column)| listed(column));
+                names = listed.map(|(name, _)| name.clone()).collect();
+                if let (true, Some(width)) = (rules.short_insert, width) {
+                    names.truncate(width);
+                }
+            }
+            visible = Some(shown);
+        }
         let mut columns: Vec<Expr> = names.iter().map(|c| self.column(None, c, c)).collect();
         let (set, mut items) = self.assignments(&insert.assignments);
         let named = columns.len();
@@ -1185,7 +1307,19 @@ impl Lower<'_> {
         if let Some(ast::OnInsert::OnConflict(on)) = &insert.on {
             conflict = match &on.conflict_target {
                 Some(ast::ConflictTarget::Columns { columns, predicate }) => {
-                    let names = columns.iter().map(|c| c.value.to_lowercase()).collect();
+                    let inner = |name: String| match &behind {
+                        Behind::Table { columns, .. } => {
+                            let mut same = columns.iter().filter(|(outer, _)| *outer == name);
+                            same.next()
+                                .and_then(|(_, inner)| inner.clone())
+                                .unwrap_or(name)
+                        }
+                        _ => name,
+                    };
+                    let names = columns
+                        .iter()
+                        .map(|c| inner(c.value.to_lowercase()))
+                        .collect();
                     let predicate = predicate.as_ref().map(|p| self.expr(p));
                     Some(Conflict::Columns(names, predicate))
                 }
@@ -1204,9 +1338,7 @@ impl Lower<'_> {
                 // EXCLUDED is the row that was meant to be inserted.
                 self.scopes.push(vec![]);
                 let rel = self.relation("excluded".into(), None);
-                let columns = self.catalog.table(&table);
-                self.relations[rel.0].columns =
-                    columns.map(|t| t.columns.iter().map(|c| c.name.clone()).collect());
+                self.relations[rel.0].columns = visible.clone();
                 let excluded = self.scopes.pop().unwrap_or_default();
                 let at = self.scopes.len() - 1;
                 self.scopes.insert(at, excluded);
@@ -1221,7 +1353,7 @@ impl Lower<'_> {
             }
         }
         let returning = match &insert.output {
-            Some(output) => self.output_of(output, &table),
+            Some(output) => self.output_of(output, visible.clone()),
             None => self.items(insert.returning.as_deref().unwrap_or_default()),
         };
         if let Some(ast::OnInsert::DuplicateKeyUpdate(update)) = &insert.on {
@@ -1234,10 +1366,7 @@ impl Lower<'_> {
                 let aliases = row.col_aliases.as_ref().filter(|a| !a.is_empty());
                 let names = match aliases {
                     Some(names) => Some(names.iter().map(|n| n.value.to_lowercase()).collect()),
-                    None if insert.columns.is_empty() => {
-                        let table = self.catalog.table(&table);
-                        table.map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
-                    }
+                    None if insert.columns.is_empty() => visible.clone(),
                     None => Some(insert.columns.iter().map(last_name).collect()),
                 };
                 self.relations[rel.0].columns = names;
@@ -1253,13 +1382,14 @@ impl Lower<'_> {
         }
         self.scopes.pop();
         *write = Some(Write {
-            kind: if insert.replace_into {
-                WriteKind::Replace
-            } else {
-                WriteKind::Insert
+            kind,
+            supplied,
+            refused: behind.refused(),
+            columns: match behind {
+                Behind::Nothing(_) => vec![],
+                _ => columns,
             },
             tables: vec![table],
-            columns,
             width,
             conflict,
             overriding: insert.overriding.is_some(),
@@ -1308,7 +1438,7 @@ impl Lower<'_> {
             }
         }
         let output = match &merge.output {
-            Some(output) => self.output_of(output, &table),
+            Some(output) => self.output_of(output, self.columns_of(&table)),
             None => vec![],
         };
         self.scopes.pop();
@@ -1319,6 +1449,8 @@ impl Lower<'_> {
             } else {
                 WriteKind::Update
             },
+            supplied: vec![],
+            refused: None,
             tables: vec![table],
             columns,
             width,
@@ -1348,18 +1480,22 @@ impl Lower<'_> {
     /// `OUTPUT INSERTED.id`, over the rows before and after a write.
     fn output(&mut self, output: &ast::OutputClause, changed: Option<&ColumnRef>) -> Vec<Item> {
         let table = changed.and_then(|c| self.relations[c.rel.0].table.clone());
-        self.output_of(output, &table.unwrap_or_default())
+        let columns = table.and_then(|t| self.columns_of(&t));
+        self.output_of(output, columns)
     }
 
-    fn output_of(&mut self, output: &ast::OutputClause, table: &str) -> Vec<Item> {
+    fn columns_of(&self, table: &str) -> Option<Vec<String>> {
+        let table = self.catalog.table(table)?;
+        Some(table.columns.iter().map(|c| c.name.clone()).collect())
+    }
+
+    fn output_of(&mut self, output: &ast::OutputClause, columns: Option<Vec<String>>) -> Vec<Item> {
         let (ast::OutputClause::Output { select_items, .. }
         | ast::OutputClause::Returning { select_items, .. }) = output;
         self.scopes.push(vec![]);
         for name in ["inserted", "deleted"] {
             let rel = self.relation(name.into(), None);
-            let table = self.catalog.table(table);
-            self.relations[rel.0].columns =
-                table.map(|t| t.columns.iter().map(|c| c.name.clone()).collect());
+            self.relations[rel.0].columns = columns.clone();
         }
         let items = self.items(select_items);
         self.scopes.pop();
@@ -1596,7 +1732,16 @@ impl Lower<'_> {
             };
         }
         op = self.limited(op, query);
-        if let Some(quantity) = select.top.as_ref().and_then(|t| t.quantity.as_ref()) {
+        // TOP (100) PERCENT only makes ORDER BY acceptable in a view.
+        let everything = |t: &ast::Top| {
+            t.percent
+                && t.quantity.as_ref().is_some_and(|q| match q {
+                    ast::TopQuantity::Expr(e) => e.to_string() == "100",
+                    ast::TopQuantity::Constant(n) => *n == 100,
+                })
+        };
+        let top = select.top.as_ref().filter(|t| !everything(t));
+        if let Some(quantity) = top.and_then(|t| t.quantity.as_ref()) {
             let count = match quantity {
                 ast::TopQuantity::Expr(e) => self.expr(e),
                 ast::TopQuantity::Constant(n) => Expr::Literal {
@@ -1847,7 +1992,7 @@ impl Lower<'_> {
     ) -> Op {
         let mut label = alias.cloned().unwrap_or(ast::TableAlias {
             explicit: false,
-            name: ast::Ident::new(name),
+            name: ast::Ident::new(name.rsplit('.').next().unwrap_or(name)),
             columns: vec![],
             at: None,
         });
@@ -1874,28 +2019,50 @@ impl Lower<'_> {
         op
     }
 
-    /// The table that an INSERT into a view reaches, and which of its columns
-    /// each column of the view is.
-    fn behind(&self, name: &str) -> Option<(String, Vec<(String, String)>)> {
-        let view = self.catalog.views.get(name)?;
-        if self.catalog.table(name).is_some() || self.catalog.redirected.contains(name) {
-            return None;
+    fn view_key(&self, name: &ast::ObjectName) -> Option<String> {
+        self.catalog
+            .view_key(schema_of(name).as_deref(), &last_name(name))
+    }
+
+    /// What a write to this view does.
+    fn behind(&self, name: &ast::ObjectName, kind: WriteKind) -> Behind {
+        let Some(key) = self.view_key(name) else {
+            return Behind::Itself;
+        };
+        let view = &self.catalog.views[&key];
+        if view.redirected.contains(kind.name()) {
+            return Behind::Unknown;
         }
         let mut lower = new_lower(self.catalog);
         lower.scopes.push(vec![]);
-        lower.view(name, view, None, false);
-        let (_, columns) = lower.merged.last_key_value()?;
-        let columns: Vec<(String, &ColumnRef)> = columns
-            .iter()
-            .map(|(name, e)| Some((name.clone(), e.as_column()?)))
-            .collect::<Option<_>>()?;
-        let rel = columns.first()?.1.rel;
-        if columns.iter().any(|(_, c)| c.rel != rel) {
-            return None;
+        let op = lower.view(&key, view, None, false);
+        if op.has_unknown() {
+            return Behind::Unknown;
         }
-        let table = lower.relations[rel.0].table.clone()?;
-        let columns = columns.into_iter().map(|(name, c)| (name, c.name.clone()));
-        Some((table, columns.collect()))
+        let rules = self.catalog.rules;
+        if rules.is_sqlite() || view.separate || is_read_only(&op, kind, rules) {
+            return Behind::Nothing(key);
+        }
+        let table = || {
+            let (_, columns) = lower.merged.last_key_value()?;
+            let columns = columns.iter().map(|(name, e)| {
+                let column = e.as_column().cloned();
+                (name.clone(), column)
+            });
+            let columns: Vec<(String, Option<ColumnRef>)> = columns.collect();
+            let rel = columns.iter().find_map(|(_, c)| c.as_ref())?.rel;
+            let single = columns.iter().flat_map(|(_, c)| c).all(|c| c.rel == rel);
+            let table = lower.relations[rel.0].table.clone().filter(|_| single)?;
+            Some(Behind::Table {
+                table,
+                columns: columns
+                    .into_iter()
+                    .map(|(n, c)| (n, c.map(|c| c.name)))
+                    .collect(),
+                defaults: view.defaults.clone(),
+            })
+        };
+        table().unwrap_or(Behind::Unknown)
     }
 
     fn find_cte(&self, name: &str) -> Option<usize> {
@@ -2137,11 +2304,9 @@ impl Lower<'_> {
                     })
                     .filter(|n| n.parse::<u32>().is_err())
                     .collect();
-                let known = last_name(name);
-                if self.catalog.table(&known).is_none()
-                    && let Some(view) = self.catalog.views.get(&known)
-                {
-                    return self.view(&known, view, alias.as_ref(), joined);
+                if let Some(key) = self.view_key(name) {
+                    let view = &self.catalog.views[&key];
+                    return self.view(&key, view, alias.as_ref(), joined);
                 }
                 if !partitions.is_empty() {
                     let names: Vec<_> = partitions.iter().map(|p| p.to_string()).collect();
@@ -2996,6 +3161,47 @@ impl Lower<'_> {
     }
 }
 
+/// What stands behind the target of a write.
+enum Behind {
+    /// It is no view.
+    Itself,
+    /// Each column of the view, with the column of the table that it shows.
+    Table {
+        table: String,
+        columns: Vec<(String, Option<String>)>,
+        defaults: BTreeSet<String>,
+    },
+    /// The database rejects writes to the view.
+    Nothing(String),
+    Unknown,
+}
+
+/// Whether writes to a view with this query are rejected. Checked on each server
+/// for a dozen kinds of views; what is left out here can be rejected too.
+fn is_read_only(op: &Op, kind: WriteKind, rules: &Rules) -> bool {
+    // Left as a query of its own, unless a plain SELECT was merged.
+    let body = match op {
+        Op::Derived { queries, .. } if queries.len() == 1 => &queries[0],
+        other => other,
+    };
+    let mut found = false;
+    body.walk(&mut |op| {
+        found |= match op {
+            Op::Aggregate { .. } => true,
+            Op::Join { .. } => rules.is_postgres() || kind == WriteKind::Delete,
+            Op::Limit { .. } => !rules.is_sqlserver(),
+            Op::Derived { queries, .. } => {
+                rules.is_postgres() || (queries.len() > 1 && rules.is_mysql())
+            }
+            Op::Project { items, .. } => {
+                !rules.is_sqlserver() && items.iter().any(|i| !i.expr.windows().is_empty())
+            }
+            _ => false,
+        }
+    });
+    found
+}
+
 /// Puts a projection on top, unless there is nothing to project.
 fn projected(input: Op, items: Vec<Item>) -> Op {
     if items.is_empty() {
@@ -3170,6 +3376,12 @@ fn push_into(query: &mut Op, predicate: &Expr, names: &[String], used: &[usize],
         let at = names.iter().position(|n| *n == c.name)?;
         Some(items[at].expr.clone())
     });
+    // With each level of nesting the condition can grow several times over.
+    let mut size = 0;
+    inner.walk(&mut |_| size += 1);
+    if size > MAX_MERGED {
+        return;
+    }
     let source = input.source_mut();
     push_down(source, &inner, rules);
     let old = std::mem::replace(source, Op::Values { values: vec![] });

@@ -95,16 +95,15 @@ fn note(chunk: &Chunk, catalog: &mut Catalog) {
             return;
         };
         let stored = view.stored;
-        catalog.views.insert(name.clone(), view);
+        catalog.add_view(name.clone(), view);
         if stored {
             store(&name, catalog);
         }
     } else if chunk.has_words(&["INSTEAD", "OF"]) && chunk.has_word("TRIGGER") {
-        if let Some(name) = after("ON") {
-            if let Some(table) = catalog.table_mut(&name) {
-                table.filled_by_trigger = true;
-            }
-            catalog.redirected.insert(name);
+        redirect(chunk, "ON", catalog);
+    } else if chunk.starts_with(&["CREATE", "RULE"]) {
+        if chunk.has_words(&["DO", "INSTEAD"]) {
+            redirect(chunk, "TO", catalog);
         }
     } else if chunk.starts_with(&["CREATE", "AGGREGATE"]) {
         catalog.aggregates.extend(after("AGGREGATE"));
@@ -123,6 +122,25 @@ fn note(chunk: &Chunk, catalog: &mut Catalog) {
         && let Some(table) = after("ON").and_then(|t| catalog.table_mut(&t))
     {
         table.filled_by_trigger = true;
+    }
+}
+
+/// Notes that something else happens in place of a write. The kinds of writes
+/// stand before `word`, and the table or view after it.
+fn redirect(chunk: &Chunk, word: &str, catalog: &mut Catalog) {
+    let Some((schema, name)) = chunk.path_after(word) else {
+        return;
+    };
+    let kinds = chunk.words_before(word).into_iter();
+    let kinds: Vec<String> = kinds
+        .filter(|w| ["INSERT", "UPDATE", "DELETE"].contains(&w.as_str()))
+        .collect();
+    if let Some(key) = catalog.view_key(schema.as_deref(), &name) {
+        let view = catalog.views.get_mut(&key);
+        view.into_iter()
+            .for_each(|v| v.redirected.extend(kinds.clone()));
+    } else if let Some(table) = catalog.table_mut(&name) {
+        table.filled_by_trigger |= kinds.iter().any(|k| k == "INSERT");
     }
 }
 
@@ -182,10 +200,12 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
             return Ok(());
         }
         // Views can have column defaults.
-        if chunk
-            .name_after("TABLE")
-            .is_some_and(|t| catalog.views.contains_key(&t))
-        {
+        let path = chunk.path_after("TABLE");
+        let key = path.and_then(|(schema, name)| catalog.view_key(schema.as_deref(), &name));
+        if let Some(view) = key.and_then(|k| catalog.views.get_mut(&k)) {
+            if chunk.has_words(&["SET", "DEFAULT"]) {
+                view.defaults.extend(chunk.name_after("COLUMN"));
+            }
             return Ok(());
         }
         if chunk.alters(&["INHERIT"]) {

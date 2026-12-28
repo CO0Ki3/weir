@@ -1,7 +1,7 @@
 //! Schema information, read from `CREATE TABLE` statements such as those
 //! printed by `SHOW CREATE TABLE`.
 
-use crate::lower::{last_name, lower_expression, split_statements};
+use crate::lower::{last_name, lower_expression, schema_of, split_statements};
 use crate::plan::Expr;
 use crate::print;
 use crate::rules::{self, Engine, Rules, WIDE};
@@ -122,6 +122,8 @@ pub struct SeekPart {
 
 #[derive(Debug, Clone, Default)]
 pub struct Table {
+    /// The schema it is in, where the dump says so.
+    pub schema: Option<String>,
     pub columns: Vec<Column>,
     /// The primary key, if any, comes first.
     pub indexes: Vec<Index>,
@@ -188,6 +190,12 @@ pub struct View {
     pub stored: bool,
     /// `ALGORITHM=TEMPTABLE`: computed before the query around it.
     pub separate: bool,
+    /// The schema it is in, where the dump says so.
+    pub schema: Option<String>,
+    /// Columns that the view itself gives a default.
+    pub defaults: BTreeSet<String>,
+    /// Kinds of writes that a trigger or a rule carries out, in upper case.
+    pub redirected: BTreeSet<String>,
     pub text: String,
 }
 
@@ -201,8 +209,6 @@ pub struct Catalog {
     /// Domains that bring a default.
     pub defaulting: BTreeSet<String>,
     pub views: BTreeMap<String, View>,
-    /// Views whose writes a trigger carries out.
-    pub redirected: BTreeSet<String>,
     /// Virtual tables of SQLite.
     pub virtual_tables: BTreeSet<String>,
 }
@@ -248,7 +254,6 @@ impl Catalog {
             set_returning: BTreeSet::new(),
             defaulting: BTreeSet::new(),
             views: BTreeMap::new(),
-            redirected: BTreeSet::new(),
             virtual_tables: BTreeSet::new(),
         }
     }
@@ -256,6 +261,38 @@ impl Catalog {
     /// Names are matched without case and without the database qualifier.
     pub fn table(&self, name: &str) -> Option<&Table> {
         self.tables.get(name)
+    }
+
+    /// Tables and views go by their last name. Only a view that shares it with
+    /// one of another schema goes by both parts.
+    pub fn add_view(&mut self, name: String, view: View) {
+        let taken = self
+            .views
+            .get(&name)
+            .is_some_and(|v| v.schema != view.schema);
+        let key = match &view.schema {
+            Some(schema) if taken => format!("{schema}.{name}"),
+            _ => name,
+        };
+        self.views.insert(key, view);
+    }
+
+    /// The key of the view that `schema.name` means, unless that is a table.
+    pub fn view_key(&self, schema: Option<&str>, name: &str) -> Option<String> {
+        if let Some(schema) = schema {
+            let full = format!("{schema}.{name}");
+            if self.views.contains_key(&full) {
+                return Some(full);
+            }
+        }
+        let view = self.views.get(name)?;
+        if let Some(table) = self.table(name) {
+            let named = schema.is_some() && view.schema.as_deref() == schema;
+            if view.stored || !named || table.schema.as_deref() == schema {
+                return None;
+            }
+        }
+        Some(name.to_string())
     }
 
     /// Whether an expression can turn one row into several.
@@ -310,7 +347,9 @@ impl Catalog {
             let at = chunk.line;
             // mysqldump writes a placeholder for each view first. The last one counts.
             if chunk.is_create_view() {
-                catalog.views.extend(chunk.view());
+                if let Some((name, view)) = chunk.view() {
+                    catalog.add_view(name, view);
+                }
                 continue;
             }
             // Session settings do not change any table.
@@ -371,7 +410,10 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
         Engine::PostgreSql | Engine::SqlServer | Engine::Sqlite => rules.default_collation.into(),
     };
     let name = last_name(&create.name);
-    let mut table = Table::default();
+    let mut table = Table {
+        schema: schema_of(&create.name),
+        ..Table::default()
+    };
     let mut primary = None;
     let mut others = vec![];
 

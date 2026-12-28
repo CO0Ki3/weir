@@ -65,8 +65,10 @@ join sys.columns rc on rc.object_id = kc.referenced_object_id and rc.column_id =
 group by s.name, t.name, k.name, rs.name, r.name
 order by s.name, t.name, k.name;
 
-select concat(m.definition, char(10), ';')
+-- The definition keeps the name that the view had at first.
+select concat('-- view: ', quotename(s.name), '.', quotename(v.name), char(10), m.definition, char(10), ';')
 from sys.views v
+join sys.schemas s on s.schema_id = v.schema_id
 join sys.sql_modules m on m.object_id = v.object_id
 where v.is_ms_shipped = 0 and m.definition is not null
 order by v.name;
@@ -86,9 +88,9 @@ group by s.name, v.name, i.name, i.is_unique, i.type
 order by i.type, s.name, v.name, i.name;
 
 -- Such a trigger decides what a write does.
-select concat('CREATE TRIGGER ', quotename(g.name), ' INSTEAD OF INSERT ON ', quotename(s.name), '.', quotename(o.name), ';')
+select concat('CREATE TRIGGER ', quotename(g.name), ' INSTEAD OF ', case e.type when 1 then 'INSERT' when 2 then 'UPDATE' else 'DELETE' end, ' ON ', quotename(s.name), '.', quotename(o.name), ';')
 from sys.triggers g
-join sys.trigger_events e on e.object_id = g.object_id and e.type_desc = 'INSERT'
+join sys.trigger_events e on e.object_id = g.object_id
 join sys.objects o on o.object_id = g.parent_id
 join sys.schemas s on s.schema_id = o.schema_id
 where g.is_instead_of_trigger = 1 and g.is_disabled = 0;

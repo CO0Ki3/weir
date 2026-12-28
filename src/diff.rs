@@ -1,12 +1,12 @@
 //! Compares what two versions of a schema mean for the same queries.
 
-use crate::access::{self, Block, Path};
+use crate::access::{self, Access, Block, Path, Scan};
 use crate::analyze::{Diagnostic, Severity, analyze, full_scan};
 use crate::catalog::{Catalog, Index, Table, View};
 use crate::facts::Context;
 use crate::plan::{RelId, Statement};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Change {
@@ -83,25 +83,21 @@ pub fn compare(before: Side, after: Side) -> Change {
         .collect();
     // Another definition brings other relations.
     let tables = |s: &Statement| {
-        s.relations
-            .iter()
-            .map(|r| r.table.clone())
-            .collect::<Vec<_>>()
+        let tables = s.relations.iter().map(|r| r.table.clone());
+        tables.collect::<Vec<_>>()
     };
-    if tables(before.0) != tables(after.0) {
-        return Change {
-            schema: views,
-            ..compare_rewritten(before, after)
-        };
+    if !views.is_empty() || tables(before.0) != tables(after.0) {
+        return compare_by_table(before, after, views);
     }
     let old = analyze(before.0, before.1);
     let new = analyze(after.0, after.1);
     let (old_blocks, new_blocks) = (blocks(before), blocks(after));
     let mut worse = new_scans(&new_blocks, &old_blocks, after);
     let mut better = new_scans(&old_blocks, &new_blocks, before);
-    worse.extend(missing_from(&new, &old));
-    better.extend(missing_from(&old, &new));
-    worse.extend(lost_paths(&old_blocks, &new_blocks, before.0));
+    let plain = |d: &Diagnostic| d.message.clone();
+    worse.extend(missing_from(&new, &old, &plain, &plain));
+    better.extend(missing_from(&old, &new, &plain, &plain));
+    worse.extend(lost_paths(&old_blocks, &new_blocks, before.0, &Some));
 
     let read = before.0.relations.iter().filter_map(|r| r.table.as_ref());
     let written = before.0.write.iter().flat_map(|w| &w.tables);
@@ -116,6 +112,90 @@ pub fn compare(before: Side, after: Side) -> Change {
         better,
         schema,
     }
+}
+
+/// Compares a query whose relations differ, because a view it reads changed.
+/// They are told apart by their tables, as aliases and order say nothing.
+fn compare_by_table(before: Side, after: Side, views: Vec<String>) -> Change {
+    let table = |s: &Statement, rel: RelId| {
+        let r = &s.relations[rel.0];
+        r.table.clone().unwrap_or_else(|| r.name.clone())
+    };
+    let (old, new) = (analyze(before.0, before.1), analyze(after.0, after.1));
+    let (old_blocks, new_blocks) = (blocks(before), blocks(after));
+    let old_text = |d: &Diagnostic| with_tables(&d.message, before.0);
+    let new_text = |d: &Diagnostic| with_tables(&d.message, after.0);
+
+    let scans = |a: &[Block], b: &[Block], x: Side, y: Side| -> Vec<Diagnostic> {
+        let names = |scan: &Scan, s: &Statement| -> BTreeSet<String> {
+            scan.rels.iter().map(|r| table(s, *r)).collect()
+        };
+        let known = b.iter().flat_map(|b| &b.scans).filter(|s| s.avoidable);
+        let mut known: Vec<_> = known.map(|s| names(s, y.0)).collect();
+        let scans = a.iter().flat_map(|b| &b.scans).filter(|s| s.avoidable);
+        let fresh = scans.filter(|scan| {
+            let own = names(scan, x.0);
+            let same = known.iter().position(|k| !k.is_disjoint(&own));
+            same.map(|i| known.remove(i)).is_none()
+        });
+        fresh.map(|s| full_scan(s, x.0, x.1.rules)).collect()
+    };
+    let mut worse = scans(&new_blocks, &old_blocks, after, before);
+    let mut better = scans(&old_blocks, &new_blocks, before, after);
+    worse.extend(missing_from(&new, &old, &new_text, &old_text));
+    better.extend(missing_from(&old, &new, &old_text, &new_text));
+
+    // Each old relation goes with the new one that keeps most of its paths.
+    let mut left: Vec<&Access> = new_blocks.iter().flat_map(|b| &b.tables).collect();
+    let mut pairs = BTreeMap::new();
+    for old in old_blocks.iter().flat_map(|b| &b.tables) {
+        let lost = |now: &Access| {
+            let missing = |a: &Access, b: &Access| {
+                let covered = |p: &&Path| b.paths.iter().any(|n| n.covers(p));
+                a.paths.iter().filter(|p| !covered(p)).count()
+            };
+            // Something gained tells two relations apart as well.
+            (missing(old, now), missing(now, old))
+        };
+        let same = left.iter().enumerate();
+        let same = same.filter(|(_, now)| table(after.0, now.rel) == table(before.0, old.rel));
+        if let Some((i, _)) = same.min_by_key(|(_, now)| lost(now)) {
+            pairs.insert(old.rel, left.remove(i).rel);
+        }
+    }
+    let pair = |rel: RelId| pairs.get(&rel).copied();
+    worse.extend(lost_paths(&old_blocks, &new_blocks, before.0, &pair));
+
+    let names = before.0.relations.iter().chain(&after.0.relations);
+    let names: BTreeSet<&String> = names.filter_map(|r| r.table.as_ref()).collect();
+    let tables = names.into_iter();
+    let schema = tables.flat_map(|t| table_changes(t, before.1, after.1));
+    Change {
+        worse,
+        better,
+        schema: schema.chain(views).collect(),
+    }
+}
+
+/// A message with the tables in place of their aliases.
+fn with_tables(message: &str, statement: &Statement) -> String {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#');
+    let named = |word: &str| {
+        let mut same = statement.relations.iter().filter(|r| r.name == word);
+        same.next().and_then(|r| r.table.clone())
+    };
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in message.chars().chain(['\n']) {
+        if part(c) {
+            word.push(c);
+            continue;
+        }
+        out.push_str(&named(&word).unwrap_or_else(|| word.clone()));
+        word.clear();
+        out.push(c);
+    }
+    out
 }
 
 /// Which old query each new query is compared with.
@@ -172,17 +252,23 @@ fn blocks((statement, catalog): Side) -> Vec<Block> {
 
 /// Problems that occur more often in `a` than in `b`. Notes are left out of the
 /// comparison: they explain a problem, so different notes do not make a new one.
-fn missing_from(a: &[Diagnostic], b: &[Diagnostic]) -> Vec<Diagnostic> {
-    let same = |x: &Diagnostic, y: &Diagnostic| {
-        x.code == y.code && x.severity == y.severity && x.message == y.message
-    };
+///
+/// `text_a` and `text_b` give the messages in a form that can be compared.
+fn missing_from(
+    a: &[Diagnostic],
+    b: &[Diagnostic],
+    text_a: &dyn Fn(&Diagnostic) -> String,
+    text_b: &dyn Fn(&Diagnostic) -> String,
+) -> Vec<Diagnostic> {
+    let key = |d: &Diagnostic, text: &dyn Fn(&Diagnostic) -> String| (d.code, d.severity, text(d));
     a.iter()
         .enumerate()
         .filter(|(_, d)| d.severity != Severity::Info && d.code != "full-scan")
         .filter(|(_, d)| !ADVICE.contains(&d.code))
         .filter(|(i, d)| {
-            let earlier = a[..*i].iter().filter(|o| same(o, d)).count();
-            earlier >= b.iter().filter(|o| same(o, d)).count()
+            let own = key(d, text_a);
+            let earlier = a[..*i].iter().filter(|o| key(o, text_a) == own).count();
+            earlier >= b.iter().filter(|o| key(o, text_b) == own).count()
         })
         .map(|(_, d)| d.clone())
         .collect()
@@ -203,7 +289,14 @@ fn new_scans(a: &[Block], b: &[Block], (statement, catalog): Side) -> Vec<Diagno
 
 /// Index seeks the old schema allowed and the new one does not. Row counts
 /// would tell whether MySQL used them; without any, losing one is a risk.
-fn lost_paths(before: &[Block], after: &[Block], statement: &Statement) -> Vec<Diagnostic> {
+///
+/// `pair` gives the new relation that an old one became.
+fn lost_paths(
+    before: &[Block],
+    after: &[Block],
+    statement: &Statement,
+    pair: &dyn Fn(RelId) -> Option<RelId>,
+) -> Vec<Diagnostic> {
     let scanned = |blocks: &[Block], rel: RelId| {
         let mut scans = blocks.iter().flat_map(|b| &b.scans);
         scans.any(|s| s.rels == BTreeSet::from([rel]))
@@ -213,10 +306,10 @@ fn lost_paths(before: &[Block], after: &[Block], statement: &Statement) -> Vec<D
         // Without a counterpart the new query was not understood, and that is
         // reported. A new full scan is reported as well.
         let mut tables = after.iter().flat_map(|b| &b.tables);
-        let Some(now) = tables.find(|a| a.rel == old.rel) else {
+        let Some(now) = tables.find(|a| Some(a.rel) == pair(old.rel)) else {
             continue;
         };
-        if scanned(after, old.rel) && !scanned(before, old.rel) {
+        if scanned(after, now.rel) && !scanned(before, old.rel) {
             continue;
         }
         let lost: Vec<&Path> = old

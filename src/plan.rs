@@ -114,6 +114,10 @@ pub struct Write {
     pub defaulted: Vec<usize>,
     /// `INSERT IGNORE` fills in missing values.
     pub ignore: bool,
+    /// Columns that a view gives a default.
+    pub supplied: Vec<String>,
+    /// The target, if it is a view that the database does not write to.
+    pub refused: Option<String>,
     /// OVERRIDING lets an INSERT set an identity column.
     pub overriding: bool,
 }

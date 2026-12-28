@@ -167,3 +167,258 @@ fn views_keep_to_themselves() {
         format!("{TABLE} create view a as select id from b; create view b as select id from a;");
     assert!(unclear(&load("postgresql", &odd), "select id from a"));
 }
+
+// The rest are cases that a review found, each confirmed on a real server.
+
+const PLAIN: &str = "create table t (id int not null primary key, g int not null, s varchar(9), u int generated always as (g + 1) stored);
+    create index ig on t (g);
+    create table c (id int not null primary key, n int);";
+
+fn with(view: &str) -> Catalog {
+    load("postgresql", &format!("{PLAIN} {view}"))
+}
+
+#[test]
+fn a_view_can_share_its_name_with_a_table() {
+    let dump = "CREATE TABLE public.orders (id integer NOT NULL, total integer);
+        CREATE VIEW api.orders AS SELECT id FROM public.orders WHERE total > 0;
+        CREATE VIEW rpt.orders AS SELECT DISTINCT total FROM public.orders;
+        ALTER TABLE ONLY api.orders ALTER COLUMN id SET DEFAULT 1;
+        ALTER TABLE ONLY public.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id);";
+    let catalog = load("postgresql", dump);
+    assert_eq!(catalog.views.len(), 2);
+    for sql in [
+        "select total from public.orders where id = 1",
+        "select total from orders where id = 1",
+        "select id from api.orders where id = 1",
+        "insert into public.orders (id) values (1) on conflict (id) do nothing",
+    ] {
+        assert!(
+            codes(&catalog, sql).is_empty(),
+            "{sql}: {:?}",
+            codes(&catalog, sql)
+        );
+    }
+    assert_eq!(
+        codes(&catalog, "update rpt.orders set total = 1"),
+        ["read-only-view"]
+    );
+    assert!(
+        codes(&catalog, "insert into public.orders (total) values (1)").contains(&"missing-value")
+    );
+}
+
+#[test]
+fn inserts_name_the_columns_of_the_view() {
+    let catalog = with(
+        "create view v as select id as key, s as val, g from t; create view w as select id, n from c;",
+    );
+    for sql in [
+        "insert into v (key, val, g) values (1, 'a', 2) on conflict (key) do update set val = excluded.val returning key",
+        "insert into v values (1, 'a', 2)",
+        "insert into w values (5)",
+    ] {
+        assert!(
+            codes(&catalog, sql).is_empty(),
+            "{sql}: {:?}",
+            codes(&catalog, sql)
+        );
+    }
+    assert_eq!(
+        codes(
+            &catalog,
+            "insert into v (key, g) values (1, 2) on conflict (g) do nothing"
+        ),
+        ["missing-index"]
+    );
+    assert_eq!(
+        codes(&catalog, "insert into v values (1, 'a')"),
+        ["missing-value"]
+    );
+    // The table has the column, but the view does not show it.
+    assert!(unclear(
+        &catalog,
+        "insert into v (key, g, s) values (1, 2, 'a')"
+    ));
+    let catalog = load("sqlserver", "create table t (id int not null generated always as identity, g int not null, s varchar(9));
+        create view v as select id, g as a, s from t;");
+    assert!(codes(&catalog, "insert into v values (1, 'a')").is_empty());
+    assert!(codes(&catalog, "insert into v (a) output inserted.a values (1)").is_empty());
+    let catalog = load(
+        "mysql",
+        "create table t (id int not null primary key, s varchar(9)); create view v as select id, s as val from t;",
+    );
+    assert!(
+        codes(
+            &catalog,
+            "insert into v (id, val) values (1, 'a') on duplicate key update val = values(val)"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn defaults_rules_and_triggers_of_views() {
+    let view = "create view v as select id, g, u from t;";
+    let filled = with(&format!(
+        "{view} ALTER TABLE ONLY public.v ALTER COLUMN g SET DEFAULT 7;"
+    ));
+    assert!(codes(&filled, "insert into v (id) values (1)").is_empty());
+    let update = "update v set u = 8 where id = 1";
+    assert_eq!(codes(&with(view), update), ["generated-column"]);
+    for instead in [
+        "CREATE RULE r AS ON UPDATE TO public.v DO INSTEAD NOTHING;",
+        "CREATE TRIGGER tr INSTEAD OF INSERT OR UPDATE ON public.v FOR EACH ROW EXECUTE FUNCTION f();",
+    ] {
+        assert!(
+            codes(&with(&format!("{view} {instead}")), update).is_empty(),
+            "{instead}"
+        );
+    }
+    let rule = format!(
+        "{view} CREATE RULE r AS ON INSERT TO public.v DO INSTEAD INSERT INTO t (id, g) VALUES (new.id, 1);"
+    );
+    assert!(unclear(&with(&rule), "insert into v (id) values (1)"));
+}
+
+#[test]
+fn views_that_reject_writes() {
+    for (body, all) in [
+        ("select distinct id, g from t", true),
+        ("select g, count(*) as id from t group by g", true),
+        ("select t.id, t.g from t join c on c.id = t.id", false),
+    ] {
+        let catalog = with(&format!("create view v as {body};"));
+        for sql in [
+            "update v set g = 1",
+            "delete from v",
+            "insert into v (id, g) values (1, 2)",
+        ] {
+            assert_eq!(codes(&catalog, sql), ["read-only-view"], "{body}: {sql}");
+        }
+        let schema = format!(
+            "create table t (id int not null primary key, g int); create table c (id int not null primary key); create view v as {body};"
+        );
+        for database in ["mysql", "mariadb", "sqlserver", "sqlite"] {
+            let catalog = load(database, &schema);
+            assert_eq!(
+                codes(&catalog, "delete from v where id = 1"),
+                ["read-only-view"],
+                "{database}: {body}"
+            );
+            let updates =
+                codes(&catalog, "update v set g = 1 where id = 1").contains(&"read-only-view");
+            assert_eq!(updates, all || database == "sqlite", "{database}: {body}");
+        }
+    }
+}
+
+#[test]
+fn top_100_percent_is_no_limit() {
+    let catalog = load(
+        "sqlserver",
+        "create table t (id int not null primary key, g int); create index ig on t (g);
+        create view v as select top (100) percent id, g from t order by id;
+        create view w as select top 100 percent id, g from t order by g;",
+    );
+    for sql in [
+        "select id from v where g = 5",
+        "select id from v where id = 5",
+        "select id from w where id = 5",
+    ] {
+        assert!(
+            codes(&catalog, sql).is_empty(),
+            "{sql}: {:?}",
+            codes(&catalog, sql)
+        );
+    }
+}
+
+#[test]
+fn another_wording_is_no_change() {
+    let quiet = |before: &str, after: &str, sql: &str| {
+        let view = |body: &str| format!("{PLAIN} create view v as {body};");
+        let (_, codes) = worse(&view(before), &view(after), sql);
+        assert!(codes.is_empty(), "{after}: {codes:?}");
+    };
+    quiet(
+        "select a.id, a.g from t a join t b on b.id = a.g",
+        "select a.id, a.g from t b join t a on b.id = a.g",
+        "select id from v where g = 1",
+    );
+    quiet(
+        "select id, g from t where lower(t.s) = 'a'",
+        "select id, g from t x where lower(x.s) = 'a'",
+        "select id from v",
+    );
+    quiet(
+        "select id from t where g = 1 union all select id from t where id = 1",
+        "select id from t where id = 1 union all select id from t where g = 1",
+        "select id from v",
+    );
+}
+
+#[test]
+fn a_changed_view_hides_no_lost_index() {
+    let before = format!("{PLAIN} create view v as select t.id, t.g from t join c on c.id = t.id;");
+    let after = before
+        .replace("create index ig on t (g);", "")
+        .replace("from t join c", "from c join t");
+    for sql in [
+        "select id from v where g = 1 and id in (select id from c where n = 1)",
+        "select id from v where g = 1 and id > 5",
+    ] {
+        let (_, codes) = worse(&before, &after, sql);
+        assert!(
+            codes.contains(&"full-scan") || codes.contains(&"index-lost"),
+            "{sql}: {codes:?}"
+        );
+    }
+    let shown = |body: &str| format!("{PLAIN} create view v as select {body} from t;");
+    let (_, codes) = worse(
+        &shown("id, g"),
+        &shown("id"),
+        "insert into v (id, g) values (1, 2)",
+    );
+    assert!(codes.contains(&"not-understood"), "{codes:?}");
+    let (_, codes) = worse(
+        &shown("id, g"),
+        &shown("distinct id, g"),
+        "delete from v where id = 1",
+    );
+    assert!(codes.contains(&"read-only-view"), "{codes:?}");
+}
+
+#[test]
+fn text_that_dumps_contain() {
+    let catalog = load("mariadb", "CREATE TABLE `t` (`id` int NOT NULL, `g` int, PRIMARY KEY (`id`));
+        CREATE VIEW `v` AS select `t`.`id` AS `id` from `t` where !exists(select 1 from `t` `z` where `z`.`id` = `t`.`g` limit 1) and !(`t`.`id` in (1,2)) and !(`t`.`g` <=> 3);");
+    assert!(catalog.views["v"].query.is_some());
+    let catalog = load(
+        "sqlserver",
+        "create table t (id int not null primary key);
+        -- view: [dbo].[new name]\ncreate view oldname as select id from t\n;",
+    );
+    assert!(codes(&catalog, "select id from [new name] where id = 1").is_empty());
+}
+
+#[test]
+fn nested_views_stay_small() {
+    let mut schema = PLAIN.to_string();
+    for i in 1..30 {
+        let from = if i == 1 {
+            "t".to_string()
+        } else {
+            format!("v{}", i - 1)
+        };
+        schema += &format!(
+            "create view v{i} as select id, case when g = 1 then g + 1 when g = 2 then g + 3 else g end as g from {from};"
+        );
+    }
+    let start = std::time::Instant::now();
+    codes(
+        &load("postgresql", &schema),
+        "select id from v29 where id = 1 and g = 3",
+    );
+    assert!(start.elapsed().as_secs() < 5);
+}
