@@ -282,41 +282,47 @@ fn constraint_index(
     nulls_distinct: Option<bool>,
     rules: &Rules,
 ) -> Index {
-    let keys: Vec<String> = columns
+    let desc = |c: &ast::IndexColumn| matches!(c.column.options.sort, Some(ast::OrderBySort::Desc));
+    let keys: Vec<(String, bool)> = columns
         .iter()
         .map(|c| {
-            c.column
-                .expr
-                .to_string()
-                .replace(['"', '[', ']'], "")
-                .to_lowercase()
+            let name = c.column.expr.to_string().replace(['"', '[', ']'], "");
+            (name.to_lowercase(), desc(c))
         })
         .collect();
     Index {
-        name: name.unwrap_or_else(|| keys.join("_")),
+        name: name.unwrap_or_else(|| {
+            let names: Vec<&str> = keys.iter().map(|k| k.0.as_str()).collect();
+            names.join("_")
+        }),
         primary,
         clustered: false,
         unique: true,
         parts: keys
             .iter()
-            .map(|k| IndexPart {
+            .map(|(k, desc)| IndexPart {
                 column: k.clone(),
-                desc: false,
-                nulls_first: !rules.nulls_last,
+                desc: *desc,
+                nulls_first: *desc == rules.nulls_last,
             })
             .collect(),
         complete: true,
         seek: keys
             .iter()
-            .map(|k| SeekPart {
+            .map(|(k, desc)| SeekPart {
                 key: k.clone(),
-                label: k.clone(),
+                label: if *desc {
+                    format!("{k} desc")
+                } else {
+                    k.clone()
+                },
                 pattern: false,
             })
             .collect(),
         method: Method::Ordered,
         predicate: None,
         nulls_distinct: nulls_distinct.unwrap_or(true) && !rules.unique_null,
+        include: vec![],
     }
 }
 
@@ -379,6 +385,11 @@ fn read_index(create: &ast::CreateIndex, table: &str, catalog: &Catalog) -> Inde
             .as_ref()
             .map(|p| lower_expression(p, table, catalog)),
         nulls_distinct: create.nulls_distinct.unwrap_or(!catalog.rules.unique_null),
+        include: create
+            .include
+            .iter()
+            .map(|c| c.value.to_lowercase())
+            .collect(),
     }
 }
 

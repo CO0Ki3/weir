@@ -2,12 +2,12 @@
 //! everything reported here follows from the shape of the query.
 
 use crate::access;
-use crate::catalog::{Catalog, Index, Method, Table, TypeClass};
+use crate::catalog::{Catalog, Column, Index, Method, Table, TypeClass};
 use crate::facts::{Columns, Context, Facts, simplify_joins};
 use crate::lower::ROW;
 use crate::plan::*;
 use crate::print;
-use crate::rules::{Other, Rules, WIDE, postgres_compares};
+use crate::rules::{Other, Rules, WIDE};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -194,7 +194,12 @@ impl Reporter<'_> {
             (WriteKind::Insert | WriteKind::Replace, [table]) if write.columns.is_empty() => {
                 let table = self.cx.catalog.table(table);
                 let columns = table.into_iter().flat_map(|t| &t.columns);
-                columns.map(|c| c.name.as_str()).collect()
+                let skips = self.cx.catalog.rules.skips_generated;
+                // A rowversion is counted, unlike other generated columns.
+                let listed = |c: &&Column| {
+                    !skips || c.data_type == "timestamp" || !(c.generated || c.identity)
+                };
+                columns.filter(listed).map(|c| c.name.as_str()).collect()
             }
             _ => vec![],
         };
@@ -231,7 +236,7 @@ impl Reporter<'_> {
             return;
         };
         let expected = match write.columns.len() {
-            0 => table.columns.len(),
+            0 => every.len(),
             named => named,
         };
         // Without a column list the rest gets its default.
@@ -325,14 +330,14 @@ impl Reporter<'_> {
         );
         let fits = match (l, r) {
             (Some(Other::Column(own)), Some(other)) | (Some(other), Some(Other::Column(own))) => {
-                postgres_compares(own, other)
+                (self.cx.catalog.rules.compares)(own, other)
             }
             _ => true,
         };
         if !fits {
             let (l, r) = (self.show(left), self.show(right));
             let message = format!("`{l}` and `{r}` have types that do not compare");
-            let notes = vec!["PostgreSQL rejects this query".into()];
+            let notes = vec![format!("{} rejects this query", self.database())];
             self.add(Severity::Warning, "type-mismatch", message, notes);
         }
     }
@@ -344,7 +349,8 @@ impl Reporter<'_> {
         let (Some(own), Some(with)) = (self.cx.class(c), access::type_of(other, &self.cx)) else {
             return;
         };
-        if (self.cx.catalog.rules.index_serves)(own, with) {
+        let rules = self.cx.catalog.rules;
+        if (rules.index_serves)(own, with) || !(rules.compares)(own, with) {
             return;
         }
         let what = match with {
@@ -377,7 +383,7 @@ impl Reporter<'_> {
                 _ => {}
             }
         }
-        if self.cx.catalog.rules.is_postgres() {
+        if !self.cx.catalog.rules.is_mysql() {
             match expr {
                 Expr::Compare { left, right, .. } => self.types(left, right),
                 Expr::InList { arg, list } => list.iter().for_each(|e| self.types(arg, e)),

@@ -76,7 +76,9 @@ pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
             continue;
         };
         for chunk in chunks {
-            let kinds = ["SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE"];
+            let kinds = [
+                "SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE",
+            ];
             let wanted = kinds.iter().any(|k| chunk.starts_with(&[k]));
             // `SELECT @@version` and the like read no table.
             let connection = chunk.starts_with(&["SELECT"]) && !chunk.has_word("FROM");

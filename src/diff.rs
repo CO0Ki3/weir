@@ -80,7 +80,10 @@ pub enum Match<'a> {
 }
 
 pub fn find<'a>(new: &Statement, old: &'a [Statement]) -> Match<'a> {
-    if let Some(same) = old.iter().find(|o| o.fingerprint == new.fingerprint) {
+    let same = || old.iter().filter(|o| o.fingerprint == new.fingerprint);
+    // The same text can come with several types of parameters.
+    let exact = same().find(|o| o.params == new.params);
+    if let Some(same) = exact.or_else(|| same().next()) {
         return Match::Same(same);
     }
     let named = new

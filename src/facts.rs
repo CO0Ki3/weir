@@ -355,11 +355,12 @@ impl Facts {
                 matches!(class, TypeClass::Integer | TypeClass::Decimal)
             }
             // MySQL would match many strings with a number bound here.
-            Expr::Param { .. } => {
-                !matches!(class, TypeClass::String(_))
-                    || cx.catalog.rules.is_postgres()
-                    || cx.catalog.rules.is_sqlserver()
-            }
+            Expr::Param { class: given, .. } => match (given, class) {
+                (Some(TypeClass::String(_)), TypeClass::String(_)) => true,
+                (Some(given), _) => given == class,
+                (None, TypeClass::String(_)) => cx.catalog.rules.is_postgres(),
+                (None, _) => true,
+            },
             Expr::Scalar { query } => is_pure(source) && scalar_class(query, cx) == Some(class),
             _ => false,
         };
@@ -390,8 +391,11 @@ impl Facts {
                     name: p.column.clone(),
                 })
                 .collect();
+            // The missing side of an outer join is NULL as well, so there one
+            // NULL per index does not help.
+            let single_null = !index.nulls_distinct && !self.optional.contains(&rel);
             let solid = key.iter().all(|c| {
-                !index.nulls_distinct
+                single_null
                     || table.column(&c.name).is_some_and(|c| !c.nullable)
                     || self.not_null.contains(c)
             });

@@ -85,7 +85,7 @@ fn indexes_keep_what_limits_their_use() {
     );
     assert_eq!(
         describe("orders", "recent"),
-        "(user_id, created_at desc nulls last)"
+        "(user_id, created_at desc nulls last) include (status)"
     );
     assert_eq!(describe("users", "low"), "(lower(email))");
     assert_eq!(

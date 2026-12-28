@@ -6,7 +6,8 @@ set nocount on;
 
 select concat('CREATE TABLE ', quotename(s.name), '.', quotename(t.name), ' (', string_agg(cast(concat(
     quotename(c.name), ' ',
-    type_name(c.system_type_id),
+    -- Types such as geography have no system type of their own.
+    coalesce(type_name(c.system_type_id), type_name(c.user_type_id)),
     case
         when type_name(c.system_type_id) in ('varchar', 'char', 'varbinary', 'binary') and c.max_length > 0 then concat('(', c.max_length, ')')
         when type_name(c.system_type_id) in ('nvarchar', 'nchar') and c.max_length > 0 then concat('(', c.max_length / 2, ')')
@@ -17,7 +18,7 @@ select concat('CREATE TABLE ', quotename(s.name), '.', quotename(t.name), ' (', 
     -- Weir only needs to know that the server fills these in.
     case when c.is_identity = 1 then ' GENERATED ALWAYS AS IDENTITY'
          when c.is_computed = 1 or type_name(c.system_type_id) = 'timestamp' then ' GENERATED ALWAYS AS (0) STORED'
-         when c.default_object_id <> 0 then ' DEFAULT 0' end) as nvarchar(max)), ', ') within group (order by c.column_id), ');')
+         when c.default_object_id <> 0 or c.generated_always_type <> 0 then ' DEFAULT 0' end) as nvarchar(max)), ', ') within group (order by c.column_id), ');')
 from sys.tables t
 join sys.schemas s on s.schema_id = t.schema_id
 join sys.columns c on c.object_id = t.object_id
@@ -34,16 +35,19 @@ select concat(
                     case when i.type = 1 then 'CLUSTERED ' end, 'INDEX ', quotename(i.name),
                     ' ON ', quotename(s.name), '.', quotename(t.name), ' (') end,
     string_agg(cast(concat(quotename(c.name),
-        case when ic.is_descending_key = 1 and i.is_primary_key = 0 and i.is_unique_constraint = 0 then ' DESC' end) as nvarchar(max)), ', ')
+        case when ic.is_descending_key = 1 then ' DESC' end) as nvarchar(max)), ', ')
         within group (order by ic.key_ordinal), ')',
+    (select concat(' INCLUDE (', string_agg(cast(quotename(c2.name) as nvarchar(max)), ', ') within group (order by c2.name), ')')
+     from sys.index_columns x join sys.columns c2 on c2.object_id = x.object_id and c2.column_id = x.column_id
+     where x.object_id = i.object_id and x.index_id = i.index_id and x.is_included_column = 1 having count(*) > 0),
     case when i.has_filter = 1 then concat(' WHERE ', i.filter_definition) end, ';')
 from sys.indexes i
 join sys.tables t on t.object_id = i.object_id
 join sys.schemas s on s.schema_id = t.schema_id
-join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id and ic.is_included_column = 0
+join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id and ic.key_ordinal > 0
 join sys.columns c on c.object_id = i.object_id and c.column_id = ic.column_id
-where t.is_ms_shipped = 0 and i.type in (1, 2) and i.is_disabled = 0 and i.is_hypothetical = 0
-group by s.name, t.name, i.name, i.is_primary_key, i.is_unique_constraint, i.is_unique, i.type, i.has_filter, i.filter_definition
+where t.is_ms_shipped = 0 and i.type in (1, 2, 7) and i.is_disabled = 0 and i.is_hypothetical = 0
+group by s.name, t.name, i.object_id, i.index_id, i.name, i.is_primary_key, i.is_unique_constraint, i.is_unique, i.type, i.has_filter, i.filter_definition
 order by i.is_primary_key desc, s.name, t.name, i.name;
 
 select concat('ALTER TABLE ', quotename(s.name), '.', quotename(t.name), ' ADD CONSTRAINT ', quotename(k.name), ' FOREIGN KEY (',

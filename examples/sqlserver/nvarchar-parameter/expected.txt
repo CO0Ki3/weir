@@ -1,4 +1,4 @@
-query loc("query.sql:4") {
+query loc("query.sql:5") {
   %0 = scan @orders as orders
   %1 = filter %0, orders.code = @p0
   %2 = project %1, [orders.id]

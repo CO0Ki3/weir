@@ -45,6 +45,9 @@ pub struct Statement {
     pub name: Option<String>,
     /// Equal for queries that differ only in values and formatting.
     pub fingerprint: String,
+    /// Declared types of its parameters, as text.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub params: String,
     pub sql: String,
     /// Places in the code that send this query, where a comment says so.
     #[serde(skip_serializing_if = "Vec::is_empty")]

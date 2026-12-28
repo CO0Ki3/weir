@@ -32,6 +32,9 @@ pub struct Column {
     pub has_default: bool,
     /// Computed by MySQL, which rejects any other value.
     pub generated: bool,
+    /// An IDENTITY of SQL Server. Setting it takes SET IDENTITY_INSERT, and an
+    /// INSERT that names no columns skips it.
+    pub identity: bool,
 }
 
 impl Column {
@@ -98,6 +101,8 @@ pub struct Index {
     pub predicate: Option<Expr>,
     /// False if a unique index allows only one NULL.
     pub nulls_distinct: bool,
+    /// Columns that are only stored along.
+    pub include: Vec<String>,
     /// All declared parts. A prefix or an expression gives no order, but a
     /// condition can still seek on it.
     pub seek: Vec<SeekPart>,
@@ -143,6 +148,9 @@ impl Index {
             Method::Hash => text.push_str(" using hash"),
             Method::Search => text.push_str(" using a search method"),
             Method::Block => text.push_str(" using brin"),
+        }
+        if !self.include.is_empty() {
+            text.push_str(&format!(" include ({})", self.include.join(", ")));
         }
         if let Some(predicate) = &self.predicate {
             text.push_str(&format!(" where {}", print::key(predicate)));
@@ -345,6 +353,7 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
         let mut nullable = true;
         let mut has_default = false;
         let mut generated = false;
+        let mut identity = false;
         let mut collation = None;
         let mut charset = None;
         for option in &def.options {
@@ -362,6 +371,7 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
                 method: Method::Ordered,
                 predicate: None,
                 nulls_distinct: true,
+                include: vec![],
                 seek: vec![SeekPart {
                     key: name.clone(),
                     label: name.clone(),
@@ -371,7 +381,13 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
             match &option.option {
                 ColumnOption::NotNull => nullable = false,
                 ColumnOption::Default(_) => has_default = true,
-                ColumnOption::Generated { .. } => (generated, has_default) = (true, true),
+                ColumnOption::Generated {
+                    generation_expr, ..
+                } => {
+                    has_default = true;
+                    identity = generation_expr.is_none() && rules.is_sqlserver();
+                    generated = !identity;
+                }
                 ColumnOption::DialectSpecific(tokens) => {
                     let auto = |t: &Token| t.to_string().eq_ignore_ascii_case("auto_increment");
                     has_default |= tokens.iter().any(auto);
@@ -416,6 +432,7 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
             // An ENUM falls back to its first member even if it is NOT NULL.
             has_default: has_default || is_enum,
             generated,
+            identity,
         });
     }
 
@@ -510,6 +527,7 @@ fn read_index(
         method: Method::Ordered,
         predicate: None,
         nulls_distinct: true,
+        include: vec![],
         seek,
     }
 }

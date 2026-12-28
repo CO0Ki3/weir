@@ -76,7 +76,7 @@ def generate(rng):
         on = [f"{pick(rels[i:i+1], INT)} = {pick(rels[:i], INT)}" for _ in range(rng.choice([1, 1, 2]))]
         if rng.random() < 0.3:
             on.append(condition(rels[: i + 1]))
-        source += f" {rng.choice(['join', 'left join'])} {table(i)} on {' and '.join(on)}"
+        source += f" {rng.choice(['join', 'join', 'left join', 'left join', 'full join'])} {table(i)} on {' and '.join(on)}"
     where = [condition(rels) for _ in range(rng.choice([0, 1, 1, 2]))]
     if rng.random() < 0.15:
         where.append(f"{rng.choice(['', '', 'not '])}exists (select 1 from t2 e where e.t1_id = {pick(rels, INT)} and e.id = {rng.randrange(6)})")

@@ -68,6 +68,10 @@ pub struct Rules {
     pub scan_locks: Option<&'static str>,
     /// Why an INSERT without a required column fails.
     pub required_column: &'static str,
+    /// An INSERT without a column list skips identity and computed columns.
+    pub skips_generated: bool,
+    /// Whether two types compare at all.
+    pub compares: fn(own: &TypeClass, other: Other) -> bool,
     /// Whether an index on a column serves a comparison with something of
     /// another type.
     pub index_serves: fn(own: &TypeClass, other: Other) -> bool,
@@ -87,6 +91,10 @@ impl Rules {
 
     pub fn is_sqlserver(&self) -> bool {
         self.engine == Engine::SqlServer
+    }
+
+    pub fn is_mysql(&self) -> bool {
+        matches!(self.engine, Engine::MySql | Engine::MariaDb)
     }
 
     pub fn is_postgres(&self) -> bool {
@@ -119,6 +127,8 @@ const MYSQL_RULES: Rules = Rules {
     ),
     required_column: "the column is NOT NULL without a default, so MySQL rejects this in strict \
                       mode, the default",
+    skips_generated: false,
+    compares: |_, _| true,
     index_serves: mysql_index_serves,
 };
 
@@ -184,6 +194,8 @@ pub static POSTGRESQL: Rules = Rules {
     // Only the rows that match.
     scan_locks: None,
     required_column: "the column is NOT NULL without a default, so PostgreSQL rejects this",
+    skips_generated: false,
+    compares: postgres_compares,
     index_serves: postgres_index_serves,
 };
 
@@ -247,26 +259,47 @@ pub static SQLSERVER: Rules = Rules {
     // READ COMMITTED, the default, lets go of rows that do not match.
     scan_locks: None,
     required_column: "the column is NOT NULL without a default, so SQL Server rejects this",
+    skips_generated: true,
+    compares: sqlserver_compares,
     index_serves: sqlserver_index_serves,
 };
 
+/// Types that SQL Server does not convert to and from numbers.
+fn sqlserver_compares(own: &TypeClass, other: Other) -> bool {
+    let apart = |c: &TypeClass| {
+        let names = ["uniqueidentifier", "date", "time", "datetimeoffset"];
+        matches!(c, TypeClass::Named(n) if names.contains(&n.as_str()))
+    };
+    let number = |c: &TypeClass| matches!(c, TypeClass::Integer | TypeClass::Decimal);
+    match other {
+        Other::Column(other) => !(apart(own) && number(other) || number(own) && apart(other)),
+        Other::Number(_) => !apart(own),
+        _ => true,
+    }
+}
+
 /// SQL Server converts the side whose type ranks lower: `varchar` gives way to
 /// `nvarchar` and to numbers. An index on a converted column is not used to
-/// look anything up.
+/// look anything up, except that `nvarchar` sorts like `varchar` in the Windows
+/// collations. The older ones, whose names start with SQL_, differ.
 fn sqlserver_index_serves(own: &TypeClass, other: Other) -> bool {
+    if !sqlserver_compares(own, other) {
+        return false;
+    }
     let TypeClass::String(own) = own else {
         return true;
     };
+    let wide = own.starts_with(WIDE);
+    let legacy = own.starts_with("sql_");
     match other {
         Other::Column(TypeClass::String(other)) => {
-            match (own.strip_prefix(WIDE), other.strip_prefix(WIDE)) {
-                (None, Some(_)) => false,
-                (Some(own), None) => own == other,
-                _ => own == other || other.ends_with("default"),
-            }
+            let plain = |c: &str| c.strip_prefix(WIDE).unwrap_or(c).to_string();
+            // Parameters take the collation of the column.
+            let same = plain(own) == plain(other) || plain(other) == "default";
+            same && (wide || !legacy || !other.starts_with(WIDE))
         }
         Other::Column(TypeClass::Other) | Other::Text => true,
-        Other::WideText => own.starts_with(WIDE),
+        Other::WideText => wide || !legacy,
         _ => false,
     }
 }

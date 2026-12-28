@@ -68,6 +68,16 @@ const AGGREGATES: &[&str] = &[
     "jsonb_object_agg_unique_strict",
     "corr",
     "range_agg",
+    // SQL Server
+    "count_big",
+    "stdev",
+    "stdevp",
+    "var",
+    "varp",
+    "checksum_agg",
+    "approx_count_distinct",
+    "grouping",
+    "grouping_id",
 ];
 
 /// One statement of a script, not yet parsed, so that a statement the parser
@@ -93,6 +103,8 @@ impl Chunk {
     pub fn parse(mut self) -> Result<ast::Statement, String> {
         if self.rules.is_postgres() {
             self.simplify();
+        } else if self.rules.is_sqlserver() {
+            self.simplify_t_sql();
         }
         let mut parser = Parser::new(self.rules.dialect).with_tokens_with_locations(self.tokens);
         let statement = parser.parse_statement().map_err(|e| e.to_string())?;
@@ -311,6 +323,57 @@ impl Chunk {
         }
     }
 
+    /// Rewrites clauses of T-SQL that the parser does not know.
+    fn simplify_t_sql(&mut self) {
+        // The driver of Java asks for the new key without a semicolon in between.
+        let words: Vec<(usize, String)> = self.words().collect();
+        let key = words
+            .windows(2)
+            .skip(1)
+            .find(|w| w[0].1 == "SELECT" && w[1].1 == "SCOPE_IDENTITY");
+        if let Some(at) = key.map(|w| w[0].0) {
+            self.tokens.truncate(at);
+        }
+        let depths = self.depths();
+        let words: Vec<(usize, String)> = self.words().collect();
+        for (n, (i, word)) in words.iter().enumerate().rev() {
+            // FETCH NEXT @p1 ROWS ONLY takes only a value that looks like one.
+            let paging = n
+                .checked_sub(1)
+                .is_some_and(|m| ["NEXT", "FIRST"].contains(&words[m].1.as_str()));
+            if word.starts_with('@') && paging {
+                self.tokens[*i].token = Token::Placeholder(word.to_lowercase());
+            }
+            // OPTION (RECOMPILE) and other hints for the planner.
+            if word == "OPTION"
+                && depths[*i] == 0
+                && let Some(open) = self.group_at(i + 1)
+            {
+                self.cut_group(open);
+                self.tokens.remove(*i);
+            }
+        }
+        // DELETE FROM p FROM orders p JOIN ... names the target twice.
+        let words: Vec<(usize, String)> = self.words().collect();
+        let froms: Vec<usize> = words
+            .iter()
+            .filter(|(i, w)| w == "FROM" && depths[*i] == 0)
+            .map(|w| w.0)
+            .collect();
+        if let ([first, second, ..], true) = (froms.as_slice(), self.starts_with(&["DELETE"])) {
+            let between = &self.tokens[first + 1..*second];
+            let name = |t: &TokenWithSpan| {
+                matches!(
+                    t.token,
+                    Token::Word(_) | Token::Period | Token::Whitespace(_)
+                )
+            };
+            if between.iter().all(name) {
+                self.tokens.remove(*first);
+            }
+        }
+    }
+
     /// Removes the sequence options after `ADD GENERATED ... AS IDENTITY`.
     pub fn cut_identity(&mut self) {
         let words: Vec<(usize, String)> = self.words().collect();
@@ -420,15 +483,20 @@ impl Chunk {
         self.comments().filter_map(read).collect()
     }
 
-    /// Types from the `-- params: @p0 nvarchar(4000), @p1 int` line that
-    /// `weir collect` writes for SQL Server.
-    fn params(&self) -> BTreeMap<String, TypeClass> {
+    fn declared(&self) -> &str {
         let list = self
             .comments()
             .find_map(|c| c.trim().strip_prefix("params:"));
+        list.unwrap_or_default()
+    }
+
+    /// Types from the `-- params: @p0 nvarchar(4000), @p1 int` line that
+    /// `weir collect` writes for SQL Server.
+    fn params(&self) -> BTreeMap<String, TypeClass> {
+        let list = self.declared();
         // Commas also stand inside `decimal(10,2)`.
         let mut depth = 0;
-        let parts = list.unwrap_or_default().split(|c| {
+        let parts = list.split(|c| {
             depth += i32::from(c == '(') - i32::from(c == ')');
             c == ',' && depth == 0
         });
@@ -598,6 +666,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
             let (name, fingerprint) = (chunk.name(), chunk.fingerprint());
             let sql = chunk.without_heading();
             let origins = chunk.origins();
+            let params = chunk.declared().to_lowercase().replace(' ', "");
             let mut lower = Lower {
                 catalog,
                 relations: vec![],
@@ -617,6 +686,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 Ok(ast::Statement::Update(update)) => lower.update(&update, &mut write),
                 Ok(ast::Statement::Delete(delete)) => lower.delete(&delete, &mut write),
                 Ok(ast::Statement::Insert(insert)) => lower.insert(&insert, &mut write),
+                Ok(ast::Statement::Merge(merge)) => lower.merge(&merge, &mut write),
                 Ok(_) => unknown_op("this kind of statement is not supported", text),
                 Err(e) => unknown_op(&format!("parse error: {e}"), text),
             };
@@ -633,6 +703,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 fingerprint,
                 sql,
                 origins,
+                params,
                 relations: lower.relations,
                 root,
                 write,
@@ -800,7 +871,19 @@ impl Lower<'_> {
         }
         self.scopes.push(vec![]);
         let mut op = self.read(&source, &delete.selection, &delete.order_by, &delete.limit);
-        let items = self.items(delete.returning.as_deref().unwrap_or_default());
+        let items = match &delete.output {
+            Some(output) => {
+                // Of the target, which is the only table or the one named.
+                let target = delete.tables.first().map(last_name);
+                let scope = self.scopes.last().into_iter().flatten();
+                let mut named = scope.filter(|(n, _)| target.as_ref().is_none_or(|t| t == n));
+                let table = named
+                    .next()
+                    .and_then(|(_, r)| self.relations[r.0].table.clone());
+                self.output_of(output, &table.unwrap_or_default())
+            }
+            None => self.items(delete.returning.as_deref().unwrap_or_default()),
+        };
         if !items.is_empty() {
             op = Op::Project {
                 input: Box::new(op),
@@ -976,6 +1059,82 @@ impl Lower<'_> {
         projected(projected(source, items), returning)
     }
 
+    /// MERGE, which EF Core uses to insert many rows at once.
+    fn merge(&mut self, merge: &ast::Merge, write: &mut Option<Write>) -> Op {
+        self.scopes.push(vec![]);
+        let target = self.source(&merge.table, true);
+        let source = self.source(&merge.source, true);
+        let on = self.expr(&merge.on);
+        let table = target
+            .relations()
+            .first()
+            .and_then(|r| self.relations[r.0].table.clone());
+        let table = table.unwrap_or_default();
+        let mut columns = vec![];
+        let mut width = None;
+        let mut items = vec![];
+        for clause in &merge.clauses {
+            match &clause.action {
+                ast::MergeAction::Insert(insert) => {
+                    let name = |c: &ast::ObjectName| {
+                        self.column(Some(&self.target_name(&merge.table)), &last_name(c), c)
+                    };
+                    columns = insert.columns.iter().map(name).collect();
+                    if let ast::MergeInsertKind::Values(values) = &insert.kind {
+                        let row = values.rows.first();
+                        width = row.map(|r| r.len());
+                        let exprs = self.exprs(row.into_iter().flat_map(|r| r.iter()));
+                        items.extend(exprs.into_iter().map(|expr| Item { expr, name: None }));
+                    }
+                }
+                ast::MergeAction::Update(update) => {
+                    if let ast::MergeUpdateKind::Set(list) = &update.kind {
+                        let (updated, values) = self.assignments(list);
+                        items.extend(values);
+                        items.extend(updated.into_iter().map(|expr| Item { expr, name: None }));
+                    }
+                }
+                ast::MergeAction::Delete { .. } | ast::MergeAction::DoNothing { .. } => {}
+            }
+        }
+        let output = match &merge.output {
+            Some(output) => self.output_of(output, &table),
+            None => vec![],
+        };
+        self.scopes.pop();
+        let inserts = width.is_some();
+        *write = Some(Write {
+            kind: if inserts {
+                WriteKind::Insert
+            } else {
+                WriteKind::Update
+            },
+            tables: vec![table],
+            columns,
+            width,
+            conflict: None,
+            overriding: false,
+            defaulted: vec![],
+            ignore: false,
+        });
+        let op = Op::Join {
+            kind: JoinKind::Left,
+            left: Box::new(source),
+            right: Box::new(target),
+            on: Some(on),
+        };
+        projected(projected(op, items), output)
+    }
+
+    fn target_name(&self, factor: &TableFactor) -> String {
+        match factor {
+            TableFactor::Table { name, alias, .. } => alias
+                .as_ref()
+                .map_or_else(|| last_name(name), |a| a.name.value.to_lowercase()),
+            other => other.to_string(),
+        }
+    }
+
     /// `OUTPUT INSERTED.id`, over the rows before and after a write.
     fn output(&mut self, output: &ast::OutputClause, changed: Option<&ColumnRef>) -> Vec<Item> {
         let table = changed.and_then(|c| self.relations[c.rel.0].table.clone());
@@ -1148,7 +1307,11 @@ impl Lower<'_> {
                 if modifiers.is_empty()
                     && !keys.iter().any(|k| {
                         use ast::Expr as E;
+                        let call = |f: &ast::Function| {
+                            ["rollup", "cube"].contains(&last_name(&f.name).as_str())
+                        };
                         matches!(k, E::Rollup(_) | E::Cube(_) | E::GroupingSets(_))
+                            || matches!(k, E::Function(f) if call(f))
                     }) =>
             {
                 keys
@@ -1730,6 +1893,20 @@ impl Lower<'_> {
                 let args = self.exprs(args);
                 self.table_function(&last_name(name), args, alias.as_ref())
             }
+            TableFactor::OpenJsonTable {
+                json_expr,
+                columns,
+                alias,
+                ..
+            } => {
+                let args = self.exprs([json_expr]);
+                let op = self.table_function("openjson", args, alias.as_ref());
+                if let (Op::Derived { rel, .. }, false) = (&op, columns.is_empty()) {
+                    let names = columns.iter().map(|c| c.name.value.to_lowercase());
+                    self.relations[rel.0].columns = Some(names.collect());
+                }
+                op
+            }
             TableFactor::UNNEST {
                 array_exprs, alias, ..
             } => {
@@ -2207,6 +2384,18 @@ impl Lower<'_> {
                     args: vec![arg],
                 }
             }
+            // CONVERT(date, c) is CAST(c AS date).
+            E::Convert {
+                expr: arg,
+                data_type,
+                ..
+            } => Expr::Call {
+                name: match data_type {
+                    Some(t) => format!("cast_{}", t.to_string().to_lowercase()),
+                    None => "convert".into(),
+                },
+                args: vec![self.expr(arg)],
+            },
             E::Case {
                 operand,
                 conditions,

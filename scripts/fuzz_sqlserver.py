@@ -15,7 +15,7 @@ import argparse, collections, json, pathlib, random, re, subprocess, sys, tempfi
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCHEMA = """
-create table t1 (id int not null primary key, a int not null, b int, s varchar(10));
+create table t1 (id int not null primary key, a int not null, b int, s varchar(10) collate Latin1_General_CI_AS);
 create unique index ub on t1 (b); create index ka on t1 (a); create index live on t1 (s) where b is not null;
 create table t2 (id int not null primary key nonclustered, t1_id int not null, a int, s nvarchar(10) not null);
 create unique clustered index uta on t2 (t1_id, a, id); create index ks on t2 (s);
@@ -68,7 +68,7 @@ def generate(rng):
         on = [f"{pick(rels[i:i+1], INT)} = {pick(rels[:i], INT)}" for _ in range(rng.choice([1, 1, 2]))]
         if rng.random() < 0.3:
             on.append(condition(rels[: i + 1]))
-        source += f" {rng.choice(['join', 'left join'])} {table(i)} on {' and '.join(on)}"
+        source += f" {rng.choice(['join', 'join', 'left join', 'left join', 'full join'])} {table(i)} on {' and '.join(on)}"
     where = [condition(rels) for _ in range(rng.choice([0, 1, 1, 2]))]
     if where:
         source += " where " + " and ".join(where)
