@@ -27,9 +27,6 @@ jobs:
   # so the action has to fail.
   hibernate-liquibase:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -57,5 +54,5 @@ jobs:
           after-schema: branch.sql
           before-log: base.log
           after-log: branch.log
-          comment: "true"
+          comment: "false"
       - run: test "${{ steps.weir.outcome }}" = failure
