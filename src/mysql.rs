@@ -115,6 +115,18 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
         .collect())
 }
 
+/// Lowers an expression over a single table, such as an index part.
+pub fn lower_expression(expr: &ast::Expr, table: &str, catalog: &Catalog) -> Expr {
+    let mut lower = Lower {
+        catalog,
+        relations: vec![],
+        scopes: vec![vec![]],
+        ignored: vec![],
+    };
+    lower.relation(table.to_string(), Some(table.to_string()));
+    lower.expr(expr)
+}
+
 fn unknown_op(reason: &str, sql: impl ToString) -> Op {
     Op::Unknown {
         reason: reason.to_string(),
@@ -357,13 +369,28 @@ impl Lower<'_> {
                 alias,
                 args: None,
                 index_directives,
+                partitions,
                 ..
             } => {
+                if !partitions.is_empty() {
+                    let names: Vec<_> = partitions.iter().map(|p| p.to_string()).collect();
+                    self.ignored
+                        .push(format!("PARTITION ({})", names.join(", ")));
+                }
                 self.ignored
                     .extend(index_directives.iter().map(|d| d.to_string()));
                 let table = last_name(name);
                 let alias = alias.as_ref().map(|a| a.name.value.to_lowercase());
                 let rel = self.relation(alias.unwrap_or_else(|| table.clone()), Some(table));
+                self.relations[rel.0].index_hints = index_directives
+                    .iter()
+                    .filter_map(|d| match d {
+                        ast::TableIndexDirective::MySql(h) => Some(&h.index_names),
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(|n| n.value.to_lowercase())
+                    .collect();
                 Op::Scan { rel }
             }
             TableFactor::NestedJoin {
@@ -398,7 +425,11 @@ impl Lower<'_> {
         } else {
             alias.clone()
         };
-        self.relations.push(Relation { name, table });
+        self.relations.push(Relation {
+            name,
+            table,
+            index_hints: vec![],
+        });
         self.scopes
             .last_mut()
             .expect("inside a query")
@@ -765,6 +796,16 @@ impl Lower<'_> {
                         }
                         // count(*) counts rows and reads no column.
                         ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard) => {}
+                        _ => return unknown("unsupported argument", f),
+                    }
+                }
+                // GROUP_CONCAT(x ORDER BY y): y is read like an argument.
+                for clause in &list.clauses {
+                    match clause {
+                        ast::FunctionArgumentClause::OrderBy(keys) => {
+                            args.extend(keys.iter().map(|k| self.expr(&k.expr)))
+                        }
+                        ast::FunctionArgumentClause::Separator(_) => {}
                         _ => return unknown("unsupported argument", f),
                     }
                 }

@@ -42,12 +42,42 @@ impl fmt::Display for Diagnostic {
     }
 }
 
+pub fn full_scan(scan: &access::Scan, relations: &[Relation]) -> Diagnostic {
+    let names: Vec<_> = scan
+        .rels
+        .iter()
+        .map(|r| format!("`{}`", relations[r.0].name))
+        .collect();
+    let message = match names.as_slice() {
+        [name] => format!("no index can narrow the read of {name}"),
+        _ => format!("one of {} has to be read in full", names.join(", ")),
+    };
+    let columns: Vec<_> = scan
+        .columns
+        .iter()
+        .map(|c| print::column(c, relations))
+        .collect();
+    Diagnostic {
+        severity: Severity::Warning,
+        code: "full-scan",
+        message,
+        notes: vec![format!(
+            "no index narrows the first read by: {}",
+            columns.join(", ")
+        )],
+    }
+}
+
 pub fn analyze(statement: &Statement, catalog: &Catalog) -> Vec<Diagnostic> {
     let cx = Context {
         catalog,
         relations: &statement.relations,
     };
-    let mut out = Reporter { cx, found: vec![] };
+    let mut out = Reporter {
+        cx,
+        found: vec![],
+        visited: vec![],
+    };
     out.query(&statement.root);
     for text in &statement.ignored {
         let message = format!("`{text}` was read but has no effect on this analysis");
@@ -59,6 +89,7 @@ pub fn analyze(statement: &Statement, catalog: &Catalog) -> Vec<Diagnostic> {
 struct Reporter<'a> {
     cx: Context<'a>,
     found: Vec<Diagnostic>,
+    visited: Vec<BTreeSet<RelId>>,
 }
 
 /// Whether rows can arrive in the needed order without sorting them all first.
@@ -75,10 +106,12 @@ enum Order {
 
 impl Reporter<'_> {
     fn add(&mut self, severity: Severity, code: &'static str, message: String, notes: Vec<String>) {
-        let repeated = self
-            .found
-            .iter()
-            .any(|d| d.code == code && d.message == message);
+        // Two subqueries can each have an unbounded LIMIT, and `diff` counts them.
+        let repeated = code != "limit-not-bounding"
+            && self
+                .found
+                .iter()
+                .any(|d| d.code == code && d.message == message);
         if !repeated {
             self.found.push(Diagnostic {
                 severity,
@@ -98,6 +131,12 @@ impl Reporter<'_> {
     }
 
     fn query(&mut self, root: &Op) {
+        // `ORDER BY alias` repeats the expression, and with it any subquery inside.
+        let rels = root.relations();
+        if !rels.is_empty() && self.visited.contains(&rels) {
+            return;
+        }
+        self.visited.push(rels);
         let (op, nullified) = simplify_joins(root, &self.cx);
         self.limit(&op);
         self.aggregate(&op);
@@ -124,6 +163,18 @@ impl Reporter<'_> {
                 let message = format!("table `{table}` is not in the schema");
                 self.add(Severity::Unknown, "not-understood", message, vec![]);
             }
+            if let Op::Scan { rel } = op
+                && let Some(table) = self.cx.table(*rel)
+            {
+                for hint in &self.cx.relations[rel.0].index_hints {
+                    let known = |i: &crate::catalog::Index| i.name.eq_ignore_ascii_case(hint);
+                    if !table.indexes.iter().any(known) {
+                        let message = format!("index hint names `{hint}`, which does not exist");
+                        let notes = vec!["MySQL rejects this query".into()];
+                        self.add(Severity::Warning, "missing-index", message, notes);
+                    }
+                }
+            }
             let filters = matches!(op, Op::Filter { .. } | Op::Join { .. });
             for expr in op.exprs() {
                 expr.walk(&mut |e| self.expr(e, filters));
@@ -149,7 +200,8 @@ impl Reporter<'_> {
             }
             Expr::Compare { left, right, .. } if filters => {
                 for (side, other) in [(left, right), (right, left)] {
-                    let wrapped = matches!(&**side, Expr::Call { .. });
+                    let wrapped =
+                        matches!(&**side, Expr::Call { .. }) && !self.has_expression_index(side);
                     if wrapped && !side.columns().is_empty() && other.columns().is_empty() {
                         let message = format!("`{}` cannot use a plain index", self.show(expr));
                         let notes = vec![
@@ -166,6 +218,14 @@ impl Reporter<'_> {
         if let Some(query) = expr.subquery() {
             self.query(query);
         }
+    }
+
+    fn has_expression_index(&self, expr: &Expr) -> bool {
+        let key = print::key(expr);
+        expr.columns().iter().any(|c| {
+            let indexes = self.cx.table(c.rel).into_iter().flat_map(|t| &t.indexes);
+            indexes.flat_map(|i| &i.seek).any(|s| s.key == key)
+        })
     }
 
     fn pattern(&mut self, expr: &Expr, arg: &Expr, what: &str) {
@@ -202,8 +262,8 @@ impl Reporter<'_> {
         let leads = |c: &ColumnRef| {
             let indexes = self.cx.table(c.rel).into_iter().flat_map(|t| &t.indexes);
             indexes
-                .filter_map(|i| i.parts.first())
-                .any(|p| p.column == c.name)
+                .filter_map(|i| i.seek.first())
+                .any(|p| p.key == c.name)
         };
         let rels: BTreeSet<RelId> = expr.columns().iter().map(|c| c.rel).collect();
         let mergeable = rels.len() == 1 && branches.iter().all(|b| b.iter().any(leads));
@@ -244,9 +304,9 @@ impl Reporter<'_> {
         let fixed = facts.closure(&outer);
         let index = source.relations().into_iter().find_map(|rel| {
             let index = self.cx.table(rel)?.indexes.iter().find(|i| {
-                let first = i.parts.first().map(|p| ColumnRef {
+                let first = i.seek.first().map(|p| ColumnRef {
                     rel,
-                    name: p.column.clone(),
+                    name: p.key.clone(),
                 });
                 first.is_some_and(|c| fixed.contains(&c))
             })?;
@@ -312,7 +372,9 @@ impl Reporter<'_> {
                 }
             }
         });
-        for c in loose {
+        // Columns of an enclosing query are constant here.
+        let own = input.relations();
+        for c in loose.into_iter().filter(|c| own.contains(&c.rel)) {
             let message = format!(
                 "`{}` is not determined by {clause}, so its value is arbitrary",
                 print::column(&c, self.cx.relations)
@@ -324,22 +386,10 @@ impl Reporter<'_> {
 
     fn full_scans(&mut self, op: &Op) {
         for scan in access::of_block(op, &self.cx).scans {
-            let names: Vec<_> = scan
-                .rels
-                .iter()
-                .map(|r| format!("`{}`", self.name(*r)))
-                .collect();
-            let message = match names.as_slice() {
-                [name] => format!("no index can narrow the read of {name}"),
-                _ => format!("one of {} has to be read in full", names.join(", ")),
-            };
-            let columns: Vec<_> = scan
-                .columns
-                .iter()
-                .map(|c| print::column(c, self.cx.relations))
-                .collect();
-            let note = format!("no index narrows the first read by: {}", columns.join(", "));
-            self.add(Severity::Warning, "full-scan", message, vec![note]);
+            if scan.avoidable {
+                let d = full_scan(&scan, self.cx.relations);
+                self.add(d.severity, d.code, d.message, d.notes);
+            }
         }
     }
 
@@ -438,8 +488,10 @@ impl Reporter<'_> {
         group: Option<&Vec<Expr>>,
     ) -> Order {
         let constants = facts.closure(&Columns::new());
+        let own = source.relations();
         let settled = |c: &ColumnRef, earlier: &Columns| {
             constants.contains(c)
+                || !own.contains(&c.rel)
                 || earlier.contains(c)
                 || (earlier.iter().all(|e| e.rel != c.rel) && facts.closure(earlier).contains(c))
         };

@@ -25,7 +25,22 @@ pub fn expr(expr: &Expr, relations: &[Relation]) -> String {
 }
 
 pub fn column(column: &ColumnRef, relations: &[Relation]) -> String {
-    format!("{}.{}", relations[column.rel.0].name, column.name)
+    match relations[column.rel.0].name.as_str() {
+        "" => column.name.clone(),
+        name => format!("{name}.{}", column.name),
+    }
+}
+
+/// Text of an expression without table names, to match it with an index on
+/// the same expression.
+pub fn key(expr: &Expr) -> String {
+    let last = expr.columns().iter().map(|c| c.rel.0).max().unwrap_or(0);
+    let blank = Relation {
+        name: String::new(),
+        table: None,
+        index_hints: vec![],
+    };
+    self::expr(expr, &vec![blank; last + 1])
 }
 
 struct Printer<'a> {

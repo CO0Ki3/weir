@@ -1,7 +1,8 @@
 //! Schema information, read from `CREATE TABLE` statements such as those
 //! printed by `SHOW CREATE TABLE`.
 
-use crate::mysql::{last_name, split_statements};
+use crate::mysql::{last_name, lower_expression, split_statements};
+use crate::print;
 use sqlparser::ast::{self, ColumnOption, Statement, TableConstraint};
 use std::collections::BTreeMap;
 
@@ -38,6 +39,17 @@ pub struct Index {
     pub parts: Vec<IndexPart>,
     /// False if `parts` was cut short, so a unique index proves nothing.
     pub complete: bool,
+    /// All declared parts. A prefix or an expression gives no order, but a
+    /// condition can still seek on it.
+    pub seek: Vec<SeekPart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeekPart {
+    /// Column name, or the text of an expression as `print::key` writes it.
+    pub key: String,
+    /// The part as declared, for people: `email(20)` or `created_at desc`.
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -95,6 +107,7 @@ impl Catalog {
 
 fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
     let default_collation = table_collation(&create.table_options.to_string());
+    let name = last_name(&create.name);
     let mut table = Table::default();
     let mut primary = None;
     let mut others = vec![];
@@ -113,6 +126,10 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
                     desc: false,
                 }],
                 complete: true,
+                seek: vec![SeekPart {
+                    key: name.clone(),
+                    label: name.clone(),
+                }],
             };
             match &option.option {
                 ColumnOption::NotNull => nullable = false,
@@ -127,6 +144,7 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
         }
         let collation = collation
             .or(charset)
+            .map(|c| full_collation(&c))
             .unwrap_or_else(|| default_collation.clone());
         let class = classify(&def.data_type.to_string().to_lowercase(), collation);
         table.columns.push(Column {
@@ -136,6 +154,11 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
         });
     }
 
+    let mut shell = Catalog::default();
+    shell.tables.insert(name.clone(), table.clone());
+    let read_index = |index: Option<String>, unique, columns: &[ast::IndexColumn]| {
+        read_index(index, unique, columns, &name, &shell)
+    };
     for constraint in &create.constraints {
         match constraint {
             TableConstraint::PrimaryKey(k) => {
@@ -180,7 +203,17 @@ fn read_table(create: &ast::CreateTable) -> Result<Table, String> {
     Ok(table)
 }
 
-fn read_index(name: Option<String>, unique: bool, columns: &[ast::IndexColumn]) -> Index {
+fn read_index(
+    name: Option<String>,
+    unique: bool,
+    columns: &[ast::IndexColumn],
+    table: &str,
+    shell: &Catalog,
+) -> Index {
+    let seek = columns
+        .iter()
+        .map(|c| seek_part(&c.column, table, shell))
+        .collect();
     let mut parts = vec![];
     for c in columns {
         let ast::Expr::Identifier(ident) = &c.column.expr else {
@@ -201,7 +234,26 @@ fn read_index(name: Option<String>, unique: bool, columns: &[ast::IndexColumn]) 
         unique,
         parts,
         complete,
+        seek,
     }
+}
+
+fn seek_part(part: &ast::OrderByExpr, table: &str, shell: &Catalog) -> SeekPart {
+    let desc = matches!(part.options.sort, Some(ast::OrderBySort::Desc));
+    let label = format!("{}{}", part.expr, if desc { " desc" } else { "" });
+    let label = label.replace('`', "").to_lowercase();
+    let key = match &part.expr {
+        ast::Expr::Identifier(ident) => ident.value.to_lowercase(),
+        // The parser reads the prefix `email(20)` as a function call.
+        ast::Expr::Function(f) if is_prefix(f, table, shell) => last_name(&f.name),
+        other => print::key(&lower_expression(other, table, shell)),
+    };
+    SeekPart { key, label }
+}
+
+fn is_prefix(f: &ast::Function, table: &str, shell: &Catalog) -> bool {
+    let columns = shell.table(table);
+    columns.is_some_and(|t| t.column(&last_name(&f.name)).is_some())
 }
 
 fn table_collation(options: &str) -> String {
@@ -224,7 +276,24 @@ fn table_collation(options: &str) -> String {
                 .or_else(|| after("set"))
                 .map(|c| format!("charset:{c}"))
         })
-        .unwrap_or_else(|| "default".into())
+        .map(|c| full_collation(&c))
+        .unwrap_or_else(|| "utf8mb4_0900_ai_ci".into())
+}
+
+/// Resolves a character set to its default collation in MySQL 8, so that
+/// `CHARSET=utf8mb4` and `COLLATE=utf8mb4_0900_ai_ci` compare as equal.
+fn full_collation(name: &str) -> String {
+    let name = match name.strip_prefix("charset:") {
+        None => name.to_string(),
+        Some("utf8mb4") => "utf8mb4_0900_ai_ci".into(),
+        Some("latin1") => "latin1_swedish_ci".into(),
+        Some("binary") => "binary".into(),
+        Some(charset) => format!("{charset}_general_ci"),
+    };
+    match name.strip_prefix("utf8_") {
+        Some(rest) => format!("utf8mb3_{rest}"),
+        None => name,
+    }
 }
 
 fn classify(data_type: &str, collation: String) -> TypeClass {

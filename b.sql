@@ -1,0 +1,2 @@
+create table users(id bigint not null primary key,email varchar(100) not null,v int not null);
+create table orders(id bigint not null primary key,user_id bigint not null,status varchar(10) not null,created_at datetime not null,kind int not null);

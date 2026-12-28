@@ -14,6 +14,8 @@ pub struct Relation {
     pub name: String,
     /// `None` when the source is something the plan does not model, such as a derived table.
     pub table: Option<String>,
+    /// Indexes named in `USE`, `FORCE` or `IGNORE INDEX`.
+    pub index_hints: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
