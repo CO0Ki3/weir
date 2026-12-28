@@ -1,0 +1,3 @@
+{ "name": "drizzle-example", "private": true, "type": "module",
+  "scripts": { "start": "node app.js" },
+  "dependencies": { "drizzle-orm": "0.45.4", "pg": "8.23.1" } }

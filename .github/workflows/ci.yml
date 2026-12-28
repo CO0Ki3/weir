@@ -37,22 +37,33 @@ jobs:
       - run: timeout 60 bash -c 'until ${{ matrix.ready }}; do sleep 1; done'
       - run: python3 scripts/${{ matrix.script }} --count 1500
 
-  # The whole path with a real application. The branch side shortens an index,
+  # The whole path with real applications. The branch side shortens an index,
   # so the action has to fail.
-  hibernate-liquibase:
+  app:
+    name: app (${{ matrix.app }}, ${{ matrix.database }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        database: [mysql, postgresql]
+        include:
+          - { app: hibernate-liquibase, database: mysql }
+          - { app: hibernate-liquibase, database: postgresql }
+          - { app: drizzle, database: postgresql }
+          - { app: prisma, database: postgresql }
+          - { app: typeorm, database: postgresql }
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - if: matrix.app == 'hibernate-liquibase'
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
           cache: maven
-      - run: scripts/example-app.sh ${{ matrix.database }}
+      - if: matrix.app != 'hibernate-liquibase'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: scripts/example-app.sh ${{ matrix.app }} ${{ matrix.database }}
       - id: weir
         uses: ./
         continue-on-error: true
@@ -64,3 +75,5 @@ jobs:
           after-log: branch.log
           comment: "false"
       - run: test "${{ steps.weir.outcome }}" = failure
+      # Failing for another reason would look the same.
+      - run: grep -q "1 got worse" "$RUNNER_TEMP/weir-report.txt"

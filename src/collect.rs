@@ -17,6 +17,8 @@ const BOOKKEEPING: &[&str] = &[
     "alembic_version",
     "django_migrations",
     "typeorm_metadata",
+    // TypeORM and Laravel
+    "migrations",
     "sequelizemeta",
     "knex_migrations",
     "knex_migrations_lock",
@@ -26,7 +28,12 @@ const BOOKKEEPING: &[&str] = &[
 
 /// Databases and schemas that belong to the server.
 const SYSTEM: &[&str] = &["information_schema", "performance_schema", "mysql", "sys"];
-const POSTGRES_SYSTEM: &[&str] = &["information_schema", "pg_catalog"];
+const POSTGRES_SYSTEM: &[&str] = &[
+    "information_schema",
+    "pg_catalog",
+    "current_schema",
+    "current_database",
+];
 
 #[derive(Debug, Default)]
 pub struct Collected {

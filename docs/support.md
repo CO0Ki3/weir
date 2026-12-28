@@ -36,7 +36,7 @@ SQL, such as MongoDB, are out of scope: the analysis depends on relational plans
 |---|---|---|
 | - | Hibernate with Liquibase, on MySQL | Verified |
 | 1 | Hibernate with Liquibase, on PostgreSQL | Verified |
-| 2 | Drizzle, Prisma, TypeORM | #20 |
+| 2 | Drizzle, Prisma, TypeORM, each with its own migrations, on PostgreSQL | Verified |
 | 3 | SQLAlchemy with Alembic, Django | #21 |
 | 4 | EF Core, Active Record, Eloquent, GORM | #22 |
 

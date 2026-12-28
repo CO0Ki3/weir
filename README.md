@@ -61,7 +61,7 @@ is the JSON log with `log_statement = all`, read with `--database postgresql`.
 This works for any language and ORM. It misses
 queries that no test runs, and it does not know which line of code sent a query.
 
-`examples/apps/hibernate-liquibase` is an application to try it with.
+`examples/apps` has applications to try it with.
 
 ## Running on pull requests
 
@@ -98,8 +98,8 @@ The comment needs `pull-requests: write` and is skipped for forks. It contains
 the SQL of your tests, including the values that the log shows in it. Set `comment: "false"` to
 leave it out.
 
-`.github/workflows/ci.yml` runs the Hibernate and Liquibase example this way on
-both databases.
+`.github/workflows/ci.yml` runs the applications in `examples/apps` this way.
+They use Hibernate with Liquibase, Drizzle, Prisma, and TypeORM.
 
 ## Mapping a database
 

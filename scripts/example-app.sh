@@ -1,23 +1,30 @@
 #!/usr/bin/env bash
-# Migrates and runs the example application on a throwaway server, once for
-# each side, and leaves the four files that the action takes.
+# Migrates and runs an application from examples/apps on a throwaway server,
+# once for each side, and leaves the four files that the action takes.
 #
-# usage: scripts/example-app.sh mysql|postgresql
+# usage: scripts/example-app.sh APP mysql|postgresql
 set -euo pipefail
 
-app=examples/apps/hibernate-liquibase
-mvn -q -B -f "$app" compile
+app=examples/apps/$1
+database=$2
 
-run() { mvn -q -B -f "$app" exec:java "-Dexec.args=$1 $2 $3"; }
+# run HOST:PORT USER SIDE
+if [ -f "$app/pom.xml" ]; then
+  mvn -q -B -f "$app" compile
+  run() { mvn -q -B -f "$app" exec:java "-Dexec.args=jdbc:$database://$1/$3 $2 $3"; }
+else
+  npm ci --prefix "$app" --no-audit --no-fund
+  run() { npm start --silent --prefix "$app" -- "$database://$2@$1/$3" "$3"; }
+fi
 wait_for() { for _ in $(seq 60); do "$@" > /dev/null 2>&1 && return; sleep 1; done; echo "server did not start" >&2; exit 1; }
 
-case "$1" in
+case "$database" in
   mysql)
     docker run -d --rm --name db -p 3306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=1 -e MYSQL_ROOT_HOST=% mysql:8.4
     wait_for docker exec db mysql -h127.0.0.1 -e "select 1"
     for side in base branch; do
       docker exec db mysql -e "create database $side; set global general_log_file = '/var/lib/mysql/$side.log'; set global general_log = on"
-      run "jdbc:mysql://127.0.0.1:3306/$side" root "$side"
+      run 127.0.0.1:3306 root "$side"
       docker exec db mysql -e "set global general_log = off"
       docker exec db cat "/var/lib/mysql/$side.log" > "$side.log"
       docker exec db mysqldump --no-data "$side" > "$side.sql"
@@ -29,11 +36,11 @@ case "$1" in
     wait_for docker exec db psql -U postgres -h 127.0.0.1 -c "select 1"
     for side in base branch; do
       docker exec db psql -U postgres -q -c "create database $side" -c "alter database $side set log_statement = 'all'"
-      run "jdbc:postgresql://127.0.0.1:5432/$side" postgres "$side"
+      run 127.0.0.1:5432 postgres "$side"
       # One log for all databases. Every entry names its own.
       docker exec db cat /tmp/log/all.json | grep "\"dbname\":\"$side\"" > "$side.log"
       docker exec db pg_dump -U postgres --schema-only "$side" > "$side.sql"
     done
     ;;
-  *) echo "usage: $0 mysql|postgresql" >&2; exit 2 ;;
+  *) echo "usage: $0 APP mysql|postgresql" >&2; exit 2 ;;
 esac

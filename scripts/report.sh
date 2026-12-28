@@ -38,6 +38,7 @@ marker="<!-- weir -->"
   fi
 } > "$work/report.md"
 cat "$work/text"
+if [ -n "${RUNNER_TEMP:-}" ]; then cp "$work/text" "$RUNNER_TEMP/weir-report.txt"; fi
 cat "$work/report.md" >> "$GITHUB_STEP_SUMMARY"
 
 if [ "$COMMENT" = true ] && [ -n "$PR" ]; then
