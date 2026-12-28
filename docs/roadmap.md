@@ -14,9 +14,9 @@ branch: migrations -> empty MySQL -> schema map --+
 | Part | State |
 |---|---|
 | Analyze queries against one schema | Done |
-| Compare the same queries across two schemas | In review, #1 |
-| Load partitioned tables and invisible indexes | Planned, #2 |
-| Schema map | Planned, #5 |
+| Compare the same queries across two schemas | Done |
+| Load partitioned tables and invisible indexes | Done |
+| Schema map | Done |
 | Compare changed queries, not only changed schemas | Planned, #3 |
 | Collect queries from an application | Not designed |
 | Row counts from production | Not designed |
@@ -39,8 +39,7 @@ The map holds structure only, never rows, so it is safe to keep as a CI artifact
 
 The pull request job starts an empty MySQL, applies the branch's migrations, and
 reads the result. This works with any migration tool and needs no access to a
-real database. `SHOW CREATE TABLE` output already loads today; what is missing is
-reading it from a running server, and keeping foreign keys.
+real database. `mysqldump --no-data` turns that server into a file for `weir map`.
 
 ## Baseline
 
