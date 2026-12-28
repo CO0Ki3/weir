@@ -15,6 +15,8 @@ if [ -f "$app/pom.xml" ]; then
   mvn -q -B -f "$app" compile
   run() {
     local url=jdbc:$database://$1/$3
+    # The server signs its certificate itself.
+    if [ "$database" = mariadb ]; then url+="?sslMode=trust"; fi
     if [ "$database" = oracle ]; then url=jdbc:oracle:thin:@//$1/FREEPDB1; fi
     mvn -q -B -f "$app" exec:java "-Dexec.args=$url $2 $3"
   }

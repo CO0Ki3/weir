@@ -9,7 +9,12 @@ for (const args of [["generate"], ["migrate", "deploy"]]) {
 }
 
 const { PrismaClient } = await import("@prisma/client");
-const db = new PrismaClient();
+const { PrismaPg } = await import("@prisma/adapter-pg");
+const { PrismaMariaDb } = await import("@prisma/adapter-mariadb");
+const adapter = url.startsWith("mysql")
+  ? new PrismaMariaDb(`${url.replace("mysql", "mariadb")}?allowPublicKeyRetrieval=true`)
+  : new PrismaPg({ connectionString: url });
+const db = new PrismaClient({ adapter });
 const email = "a@example.com";
 const user = await db.user.create({ data: { email } });
 await db.user.upsert({ where: { email }, create: { email }, update: { email } });

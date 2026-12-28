@@ -29,6 +29,12 @@ updates:
     directories: ["/examples/apps/*"]
     patterns: ["*"]
     multi-ecosystem-group: apps
+    # Prisma 8 is another ORM: it has no client to generate, and MySQL is a preview.
+    ignore:
+      - dependency-name: prisma
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@prisma/*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: pip
     directories: ["/examples/apps/django", "/examples/apps/sqlalchemy"]
     patterns: ["*"]
