@@ -3,7 +3,8 @@ require "active_record"
 require "erb"
 
 url, side = ARGV
-mysql = url.sub!("mysql://", "trilogy://")
+mysql = url.start_with?("mysql://")
+url = url.sub("mysql://", "trilogy://")
 # In Rails, these two settings do the same:
 #   config.active_record.query_log_tags_enabled = true
 #   config.active_record.query_log_tags = [:source_location]

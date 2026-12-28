@@ -7,13 +7,13 @@ set -euo pipefail
 
 app=examples/apps/$1
 database=$2
-# Drivers reach MariaDB as if it were MySQL.
+# Drivers reach MariaDB as if it were MySQL, except for that of Java.
 scheme=${database/mariadb/mysql}
 
 # run HOST:PORT USER SIDE
 if [ -f "$app/pom.xml" ]; then
   mvn -q -B -f "$app" compile
-  run() { mvn -q -B -f "$app" exec:java "-Dexec.args=jdbc:$scheme://$1/$3 $2 $3"; }
+  run() { mvn -q -B -f "$app" exec:java "-Dexec.args=jdbc:$database://$1/$3 $2 $3"; }
 elif [ -f "$app/requirements.txt" ]; then
   env=$(mktemp -d)
   python3 -m venv "$env"
