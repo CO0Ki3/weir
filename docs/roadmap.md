@@ -76,6 +76,5 @@ The pull request comment shows only what changed:
 
 ## Open questions
 
-- How to find the line of code behind a collected query.
 - Whether to read row counts. Without them a full scan of a 100-row table looks
   as bad as one of 10 million rows.

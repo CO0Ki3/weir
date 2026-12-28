@@ -141,3 +141,26 @@ where s = 'it''s'
         ]
     );
 }
+
+#[test]
+fn places_in_the_code_are_kept() {
+    let line = |sql: &str| format!("2026-12-28T01:00:00.000001Z\t   10 Query\t{sql}\n");
+    let log = [
+        "select id from t where a = 1 /*source_location='b.rb%3A2'*/",
+        "select id from t where a = 2 /*source_location='a.rb%3A1',traceparent='00-1'*/",
+        "select id from t where a = 3",
+        "/* my note */ select id from u where a = 3",
+    ];
+    let log: String = log.iter().map(|sql| line(sql)).collect();
+    let queries = collect(&[log], &MYSQL).queries;
+    assert_eq!(
+        queries,
+        [
+            "-- from: a.rb:1\n-- from: b.rb:2\nselect id from t where a = 1",
+            "/* my note */ select id from u where a = 3"
+        ]
+    );
+    let lowered = lower_script(&queries.join(";\n"), "q.sql", &Catalog::default()).unwrap();
+    assert_eq!(lowered[0].origins, ["a.rb:1", "b.rb:2"]);
+    assert!(lowered[1].origins.is_empty());
+}

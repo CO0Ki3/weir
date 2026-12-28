@@ -182,6 +182,16 @@ fn collect(args: Args) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn print_origins(statement: &Statement) {
+    const SHOWN: usize = 3;
+    for origin in statement.origins.iter().take(SHOWN) {
+        println!("  from {origin}");
+    }
+    if statement.origins.len() > SHOWN {
+        println!("  and {} more places", statement.origins.len() - SHOWN);
+    }
+}
+
 /// The start of a query, for a report.
 fn one_line(sql: &str) -> String {
     let text = sql.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -247,14 +257,14 @@ fn compare(args: Args) -> Result<ExitCode, String> {
     if args.json {
         let queries: Vec<_> = queries
             .iter()
-            .map(|(s, change)| serde_json::json!({ "loc": s.loc, "sql": s.sql, "change": change }))
+            .map(|(s, change)| serde_json::json!({ "loc": s.loc, "sql": s.sql, "origins": s.origins, "change": change }))
             .collect();
         print_json(&serde_json::json!({
             "schema": schema,
             "queries": queries,
             "added": added
                 .iter()
-                .map(|(s, problems)| serde_json::json!({ "loc": s.loc, "sql": s.sql, "problems": problems }))
+                .map(|(s, problems)| serde_json::json!({ "loc": s.loc, "sql": s.sql, "origins": s.origins, "problems": problems }))
                 .collect::<Vec<_>>(),
         }))?;
         return Ok(code);
@@ -276,6 +286,7 @@ fn compare(args: Args) -> Result<ExitCode, String> {
         };
         println!("{}:{} {verdict}", loc.file, loc.line);
         println!("  {}", one_line(&statement.sql));
+        print_origins(statement);
         change.schema.iter().for_each(|s| println!("  {s}"));
         change.worse.iter().for_each(|d| print!("+ {d}"));
         for d in &change.better {
@@ -286,6 +297,7 @@ fn compare(args: Args) -> Result<ExitCode, String> {
     for (statement, problems) in &added {
         println!("{}:{} is new", statement.loc.file, statement.loc.line);
         println!("  {}", one_line(&statement.sql));
+        print_origins(statement);
         problems.iter().for_each(|d| print!("+ {d}"));
         println!();
     }

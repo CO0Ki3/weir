@@ -45,6 +45,9 @@ pub struct Statement {
     /// Equal for queries that differ only in values and formatting.
     pub fingerprint: String,
     pub sql: String,
+    /// Places in the code that send this query, where a comment says so.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<String>,
     /// Indexed by `RelId`; covers nested queries too.
     pub relations: Vec<Relation>,
     /// For a write, the rows it reads. The assigned values are its projection.

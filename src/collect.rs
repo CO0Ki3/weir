@@ -4,7 +4,7 @@
 
 use crate::lower::split_statements;
 use crate::rules::Rules;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Tables that migration tools keep for themselves.
 const BOOKKEEPING: &[&str] = &[
@@ -12,6 +12,7 @@ const BOOKKEEPING: &[&str] = &[
     "databasechangeloglock",
     "flyway_schema_history",
     "schema_migrations",
+    "ar_internal_metadata",
     "_prisma_migrations",
     "__drizzle_migrations",
     "alembic_version",
@@ -37,7 +38,8 @@ const POSTGRES_SYSTEM: &[&str] = &[
 
 #[derive(Debug, Default)]
 pub struct Collected {
-    /// Distinct queries in a stable order.
+    /// Distinct queries in a stable order, each after lines that say where it
+    /// comes from, if that is known.
     pub queries: Vec<String>,
     /// Text that could not be split into tokens.
     pub unreadable: usize,
@@ -51,7 +53,7 @@ pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
     };
     let internal = |names: &[String]| is_internal(names, rules);
     let mut found = Collected::default();
-    let mut distinct: BTreeMap<String, String> = BTreeMap::new();
+    let mut distinct: BTreeMap<String, (BTreeSet<String>, String)> = BTreeMap::new();
     for sql in logs.iter().flat_map(|log| read(log)) {
         let Ok(chunks) = split_statements(&sql, rules) else {
             found.unreadable += 1;
@@ -63,13 +65,21 @@ pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
             // `SELECT @@version` and the like read no table.
             let connection = chunk.starts_with(&["SELECT"]) && !chunk.has_word("FROM");
             if wanted && !connection && !internal(&chunk.names()) {
-                distinct
+                let entry = distinct
                     .entry(chunk.fingerprint())
-                    .or_insert_with(|| chunk.text());
+                    .or_insert_with(|| (BTreeSet::new(), chunk.untagged()));
+                entry.0.extend(chunk.origins());
             }
         }
     }
-    found.queries = distinct.into_values().collect();
+    let write = |(origins, sql): (BTreeSet<String>, String)| {
+        // A line break would end the comment.
+        let lines = origins
+            .iter()
+            .map(|o| format!("-- from: {}\n", o.replace(['\n', '\r'], " ")));
+        lines.collect::<String>() + &sql
+    };
+    found.queries = distinct.into_values().map(write).collect();
     found
 }
 

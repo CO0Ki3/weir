@@ -59,7 +59,21 @@ Turn on the log of the server that the tests use, and this extracts every distin
 statement from it. For MySQL and MariaDB that is the general log. For PostgreSQL 15 or later it
 is the JSON log with `log_statement = all`, read with `--database postgresql`.
 This works for any language and ORM. It misses
-queries that no test runs, and it does not know which line of code sent a query.
+queries that no test runs.
+
+A log does not say which code sent a query, but many libraries can add that as a
+comment. Reports then show the place, such as `from app/models/order.rb:31`. Both
+of these are understood, with any of the keys:
+
+```sql
+select ... /*source_location='app%2Fmodels%2Forder.rb%3A31',controller='orders',action='index'*/
+select ... /*source_location:app/models/order.rb:31*/
+```
+
+The first is the [sqlcommenter](https://google.github.io/sqlcommenter/) format,
+which has libraries for several ORMs. In Rails, set `query_log_tags_enabled` and
+add `:source_location` to `query_log_tags`, for the test environment only, since
+looking up the place is slow.
 
 `examples/apps` has applications to try it with.
 

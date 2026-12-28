@@ -1,6 +1,7 @@
 //! Turns the statements of a script into logical plans.
 
 use crate::catalog::{Catalog, TypeClass};
+use crate::origin;
 use crate::plan::*;
 use crate::rules::Rules;
 use sqlparser::ast::{self, BinaryOperator as Bin, SetExpr, TableFactor, UnaryOperator};
@@ -75,6 +76,14 @@ pub struct Chunk {
     pub line: u64,
     tokens: Vec<TokenWithSpan>,
     rules: &'static Rules,
+}
+
+fn comment_of(token: &Token) -> Option<&str> {
+    match token {
+        Token::Whitespace(Whitespace::SingleLineComment { comment, .. }) => Some(comment),
+        Token::Whitespace(Whitespace::MultiLineComment(comment)) => Some(comment),
+        _ => None,
+    }
 }
 
 /// Stands for an expression in an ON CONFLICT target.
@@ -385,14 +394,29 @@ impl Chunk {
 
     /// The name from a `-- name: recent_orders` or `/* name: ... */` comment.
     fn name(&self) -> Option<String> {
-        self.tokens.iter().find_map(|t| {
-            let comment = match &t.token {
-                Token::Whitespace(Whitespace::SingleLineComment { comment, .. }) => comment,
-                Token::Whitespace(Whitespace::MultiLineComment(comment)) => comment,
-                _ => return None,
-            };
-            Some(comment.trim().strip_prefix("name:")?.trim().to_string())
-        })
+        let name = self.comments().find_map(|c| c.trim().strip_prefix("name:"));
+        name.map(|n| n.trim().to_string())
+    }
+
+    fn comments(&self) -> impl Iterator<Item = &str> {
+        self.tokens.iter().filter_map(|t| comment_of(&t.token))
+    }
+
+    /// From tags that a library added, or `-- from:` lines of `weir collect`.
+    pub fn origins(&self) -> Vec<String> {
+        let read = |c: &str| match c.trim().strip_prefix("from:") {
+            Some(place) => Some(place.trim().to_string()),
+            None => origin::origin(c),
+        };
+        self.comments().filter_map(read).collect()
+    }
+
+    /// The text without comments that only carry tags.
+    pub fn untagged(&self) -> String {
+        let tagged = |t: &&TokenWithSpan| comment_of(&t.token).is_some_and(origin::is_tags);
+        let tokens = self.tokens.iter().filter(|t| !tagged(t));
+        let text: String = tokens.map(|t| t.token.to_string()).collect();
+        text.trim().to_string()
     }
 
     /// The statement without the parts that do not matter to a plan: values,
@@ -539,6 +563,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
             let text = chunk.text();
             let (name, fingerprint) = (chunk.name(), chunk.fingerprint());
             let sql = chunk.without_heading();
+            let origins = chunk.origins();
             let mut lower = Lower {
                 catalog,
                 relations: vec![],
@@ -572,6 +597,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 name,
                 fingerprint,
                 sql,
+                origins,
                 relations: lower.relations,
                 root,
                 write,
