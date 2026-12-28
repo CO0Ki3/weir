@@ -2,11 +2,12 @@
 //! everything reported here follows from the shape of the query.
 
 use crate::access;
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, Index, Method, Table};
 use crate::facts::{Columns, Context, Facts, simplify_joins};
+use crate::lower::ROW;
 use crate::plan::*;
 use crate::print;
-use crate::rules::Rules;
+use crate::rules::{Other, Rules, postgres_compares};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -153,6 +154,37 @@ impl Reporter<'_> {
         &self.cx.relations[rel.0].name
     }
 
+    /// What ON CONFLICT asks for and the table does not have.
+    fn conflict(&self, write: &Write, table: &Table) -> Option<String> {
+        match write.conflict.as_ref()? {
+            Conflict::Constraint(name) => {
+                let known = |i: &Index| i.unique && i.name.eq_ignore_ascii_case(name);
+                // Exclusion constraints are not read, so their names are not known.
+                (!table.indexes.iter().any(known) && !table.constraints.contains(name))
+                    .then(|| format!("ON CONFLICT names constraint `{name}`, which does not exist"))
+            }
+            Conflict::Columns(columns, condition) => {
+                let wanted: BTreeSet<&String> = columns.iter().collect();
+                let fits = |i: &Index| {
+                    let keys: BTreeSet<_> = i.seek.iter().map(|s| &s.key).collect();
+                    let covered = match (&i.predicate, condition) {
+                        (None, _) => true,
+                        (Some(own), Some(given)) => print::key(own) == print::key(given),
+                        (Some(_), None) => false,
+                    };
+                    i.unique && keys == wanted && covered
+                };
+                let missing = !table.indexes.iter().any(fits);
+                missing.then(|| {
+                    format!(
+                        "ON CONFLICT needs a unique index on ({})",
+                        columns.join(", ")
+                    )
+                })
+            }
+        }
+    }
+
     fn write(&mut self, write: &Write) {
         for column in &write.columns {
             self.expr(column, false);
@@ -178,7 +210,7 @@ impl Reporter<'_> {
             let Some(name) = name else { continue };
             let mut tables = write.tables.iter().filter_map(|t| self.cx.catalog.table(t));
             let generated = tables.any(|t| t.column(name).is_some_and(|c| c.generated));
-            if generated && !write.defaulted.contains(&i) {
+            if generated && !write.overriding && !write.defaulted.contains(&i) {
                 let message = format!("{kind} sets the generated column `{name}`");
                 let notes = vec![format!("{} rejects any value but DEFAULT", self.database())];
                 self.add(Severity::Warning, "generated-column", message, notes);
@@ -210,21 +242,13 @@ impl Reporter<'_> {
             let notes = vec![format!("{} rejects this statement", self.database())];
             self.add(Severity::Warning, "missing-value", message, notes);
         }
-        if !write.conflict.is_empty() {
-            let wanted: BTreeSet<&String> = write.conflict.iter().collect();
-            let matches = |i: &crate::catalog::Index| {
-                i.unique && i.seek.iter().map(|s| &s.key).collect::<BTreeSet<_>>() == wanted
-            };
-            if !table.indexes.iter().any(matches) {
-                let columns = write.conflict.join(", ");
-                let message = format!("ON CONFLICT needs a unique index on ({columns})");
-                let notes = vec![format!("{} rejects this statement", self.database())];
-                self.add(Severity::Warning, "missing-index", message, notes);
-            }
+        if let Some(problem) = self.conflict(write, table) {
+            let notes = vec![format!("{} rejects this statement", self.database())];
+            self.add(Severity::Warning, "missing-index", problem, notes);
         }
         let short = short && write.width.is_some_and(|w| w < expected);
         let complete = write.columns.is_empty() && write.width != Some(0) && !short;
-        if write.ignore || complete {
+        if write.ignore || complete || table.filled_by_trigger {
             return;
         }
         for c in table.columns.iter().filter(|c| c.is_required()) {
@@ -278,7 +302,7 @@ impl Reporter<'_> {
                 && let Some(table) = self.cx.table(*rel)
             {
                 for hint in &self.cx.relations[rel.0].index_hints {
-                    let known = |i: &crate::catalog::Index| i.name.eq_ignore_ascii_case(hint);
+                    let known = |i: &Index| i.name.eq_ignore_ascii_case(hint);
                     if !table.indexes.iter().any(known) {
                         let message = format!("index hint names `{hint}`, which does not exist");
                         let notes = vec![format!("{} rejects this query", self.database())];
@@ -293,7 +317,38 @@ impl Reporter<'_> {
         });
     }
 
+    /// PostgreSQL has no operator between unrelated types.
+    fn types(&mut self, left: &Expr, right: &Expr) {
+        let (l, r) = (
+            access::type_of(left, &self.cx),
+            access::type_of(right, &self.cx),
+        );
+        let fits = match (l, r) {
+            (Some(Other::Column(own)), Some(other)) | (Some(other), Some(Other::Column(own))) => {
+                postgres_compares(own, other)
+            }
+            _ => true,
+        };
+        if !fits {
+            let (l, r) = (self.show(left), self.show(right));
+            let message = format!("`{l}` and `{r}` have types that do not compare");
+            let notes = vec!["PostgreSQL rejects this query".into()];
+            self.add(Severity::Warning, "type-mismatch", message, notes);
+        }
+    }
+
     fn expr(&mut self, expr: &Expr, filters: bool) {
+        if self.cx.catalog.rules.is_postgres() {
+            match expr {
+                Expr::Compare { left, right, .. } => self.types(left, right),
+                Expr::InList { arg, list } => list.iter().for_each(|e| self.types(arg, e)),
+                Expr::Between { arg, low, high } => {
+                    self.types(arg, low);
+                    self.types(arg, high);
+                }
+                _ => {}
+            }
+        }
         match expr {
             Expr::Unknown { reason, sql } => {
                 let message = format!("{reason}: `{sql}`");
@@ -311,8 +366,8 @@ impl Reporter<'_> {
             }
             Expr::Compare { left, right, .. } if filters => {
                 for (side, other) in [(left, right), (right, left)] {
-                    let wrapped =
-                        matches!(&**side, Expr::Call { .. }) && !self.has_expression_index(side);
+                    let wrapped = matches!(&**side, Expr::Call { name, .. } if name != ROW)
+                        && !self.has_expression_index(side);
                     if wrapped && !side.columns().is_empty() && other.columns().is_empty() {
                         let message = format!("`{}` cannot use a plain index", self.show(expr));
                         let notes = vec![
@@ -329,6 +384,15 @@ impl Reporter<'_> {
         if let Some(query) = expr.subquery() {
             self.query(query);
         }
+    }
+
+    /// `ORDER BY place <-> point` can come from a GiST index on `place`.
+    fn has_search_index(&self, expr: &Expr) -> bool {
+        expr.columns().iter().any(|c| {
+            let indexes = self.cx.table(c.rel).into_iter().flat_map(|t| &t.indexes);
+            let mut search = indexes.filter(|i| i.method == Method::Search);
+            search.any(|i| i.seek.iter().any(|s| s.key == c.name))
+        })
     }
 
     fn has_expression_index(&self, expr: &Expr) -> bool {
@@ -463,7 +527,15 @@ impl Reporter<'_> {
         let clause = if distinct { "DISTINCT" } else { "GROUP BY" };
 
         let postgres = self.cx.catalog.rules.is_postgres();
-        let redundant = !keys.is_empty() && facts.is_unique(&columns, input, &self.cx);
+        // `unnest` and its like repeat a row for each element.
+        let mut multiplied = keys.iter().any(|k| self.cx.catalog.may_multiply(k));
+        op.walk(&mut |op| {
+            if let Op::Project { .. } = op {
+                multiplied |= op.exprs().iter().any(|e| self.cx.catalog.may_multiply(e));
+            }
+        });
+        let redundant =
+            !multiplied && !keys.is_empty() && facts.is_unique(&columns, input, &self.cx);
         if redundant && !self.cx.is_shared(input) {
             let message = format!("{clause} does nothing: every group has exactly one row");
             let mut notes = vec!["proved from the unique keys and the join conditions".into()];
@@ -578,7 +650,8 @@ impl Reporter<'_> {
         let mut notes = vec![reason];
         if let [(keys, distinct)] = aggregates.as_slice() {
             let columns: Columns = keys.iter().filter_map(|k| k.as_column().cloned()).collect();
-            let removable = !keys.is_empty() && !self.cx.is_shared(source);
+            let multiplied = keys.iter().any(|k| self.cx.catalog.may_multiply(k));
+            let removable = !keys.is_empty() && !multiplied && !self.cx.is_shared(source);
             if removable && facts.is_unique(&columns, source, &self.cx) {
                 let clause = if *distinct { "DISTINCT" } else { "GROUP BY" };
                 let sort: Vec<SortKey> = sort.iter().map(ungroup).collect();
@@ -735,7 +808,11 @@ impl Reporter<'_> {
                     continue;
                 }
                 // An index on the same expression can give this order.
-                if !has_aggregate_expr(&key.expr) && self.has_expression_index(&key.expr) {
+                let nearest =
+                    matches!(&key.expr, Expr::Call { .. }) && self.has_search_index(&key.expr);
+                if !has_aggregate_expr(&key.expr)
+                    && (nearest || self.has_expression_index(&key.expr))
+                {
                     return Order::Free;
                 }
                 let text = self.show(&key.expr);

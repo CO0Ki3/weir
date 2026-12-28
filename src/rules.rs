@@ -10,6 +10,16 @@ pub enum Engine {
     PostgreSql,
 }
 
+/// The other side of a comparison.
+#[derive(Debug, Clone, Copy)]
+pub enum Other<'a> {
+    Column(&'a TypeClass),
+    Number(&'a str),
+    Boolean,
+    /// A quoted value, which takes the type of the column in PostgreSQL.
+    Text,
+}
+
 #[derive(Debug)]
 pub struct Rules {
     pub engine: Engine,
@@ -34,9 +44,9 @@ pub struct Rules {
     pub scan_locks: Option<&'static str>,
     /// Why an INSERT without a required column fails.
     pub required_column: &'static str,
-    /// Whether an index on a text column serves a comparison with a column or
-    /// value of another type. `None` stands for a number written in the query.
-    pub text_index_serves: fn(own: &str, other: Option<&TypeClass>) -> bool,
+    /// Whether an index on a column serves a comparison with something of
+    /// another type.
+    pub index_serves: fn(own: &TypeClass, other: Other) -> bool,
 }
 
 impl Rules {
@@ -61,17 +71,21 @@ pub static MYSQL: Rules = Rules {
     ),
     required_column: "the column is NOT NULL without a default, so MySQL rejects this in strict \
                       mode, the default",
-    text_index_serves: mysql_text_index_serves,
+    index_serves: mysql_index_serves,
 };
 
 /// MySQL converts the column when the other side is no text, and then cannot
 /// use its index. Two columns of one character set only compare if one is
 /// `_bin`, which wins. Across character sets the narrower side is converted to
 /// utf8mb4.
-fn mysql_text_index_serves(own: &str, other: Option<&TypeClass>) -> bool {
+fn mysql_index_serves(own: &TypeClass, other: Other) -> bool {
+    let TypeClass::String(own) = own else {
+        return true;
+    };
     let other = match other {
-        Some(TypeClass::String(other)) => other,
-        Some(TypeClass::Other) => return true,
+        Other::Column(TypeClass::String(other)) => other,
+        Other::Column(TypeClass::Other) => return true,
+        Other::Text => return true,
         _ => return false,
     };
     let charset = |c: &str| c.split('_').next().unwrap_or_default().to_string();
@@ -98,7 +112,40 @@ pub static POSTGRESQL: Rules = Rules {
     // Only the rows that match.
     scan_locks: None,
     required_column: "the column is NOT NULL without a default, so PostgreSQL rejects this",
-    // Text and numbers do not compare at all, and collations do not matter
-    // for equality.
-    text_index_serves: |_, other| matches!(other, Some(TypeClass::String(_) | TypeClass::Other)),
+    index_serves: postgres_index_serves,
 };
+
+/// The index stays usable if the column itself is not converted.
+fn postgres_index_serves(own: &TypeClass, other: Other) -> bool {
+    if !postgres_compares(own, other) {
+        return false;
+    }
+    match (own, other) {
+        (TypeClass::Integer, Other::Column(TypeClass::Decimal)) => false,
+        (TypeClass::Integer, Other::Number(n)) => !n.contains('.'),
+        _ => true,
+    }
+}
+
+/// Whether PostgreSQL has an operator for the comparison at all. True if the
+/// types are not known well enough.
+pub fn postgres_compares(own: &TypeClass, other: Other) -> bool {
+    let family = |c: &TypeClass| match c {
+        TypeClass::Integer | TypeClass::Decimal => Some("number".to_string()),
+        TypeClass::String(_) => Some("text".into()),
+        TypeClass::Named(n) if n.starts_with("date") || n.starts_with("timestamp") => {
+            Some("date".into())
+        }
+        TypeClass::Named(n) => Some(n.clone()),
+        TypeClass::Other => None,
+    };
+    let Some(own) = family(own) else {
+        return true;
+    };
+    match other {
+        Other::Column(c) => family(c).is_none_or(|other| own == other),
+        Other::Number(_) => own == "number",
+        Other::Boolean => own == "boolean",
+        Other::Text => true,
+    }
+}

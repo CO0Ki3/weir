@@ -89,6 +89,16 @@ fn simplify(
                 .into_iter()
                 .find_map(|r| rejected.get_key_value(&r));
             let mut kind = *kind;
+            if kind == JoinKind::Full {
+                // Either side can lack a match, so nothing carries over.
+                let none = BTreeMap::new();
+                return Op::Join {
+                    kind,
+                    left: Box::new(simplify(left, &none, cx, found)),
+                    right: Box::new(simplify(right, &none, cx, found)),
+                    on: on.clone(),
+                };
+            }
             if let (JoinKind::Left, Some((rel, predicate))) = (kind, hit) {
                 found.push(Nullified {
                     rel: *rel,
@@ -232,6 +242,10 @@ impl Facts {
                 }
             }
             Op::Join {
+                kind: JoinKind::Full,
+                ..
+            } => self.optional.extend(op.relations()),
+            Op::Join {
                 kind: JoinKind::Left,
                 left,
                 right,
@@ -335,7 +349,7 @@ impl Facts {
                 ..
             } => true,
             Expr::Literal {
-                kind: LiteralKind::Number,
+                kind: LiteralKind::Number | LiteralKind::Boolean,
                 ..
             } => {
                 matches!(class, TypeClass::Integer | TypeClass::Decimal)
@@ -358,6 +372,10 @@ impl Facts {
         let Some(table) = cx.table(rel) else {
             return vec![];
         };
+        // The rows of child tables can repeat what the keys rule out.
+        if table.inherited {
+            return vec![];
+        }
         let mut keys = vec![];
         let indexes = table.indexes.iter().chain(&table.invisible);
         // A partial index leaves the other rows out.

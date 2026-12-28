@@ -138,7 +138,8 @@ each with its expected output.
 | `index-lost` | Only from `diff`: an index the query could seek on is gone |
 | `missing-value` | `INSERT` that leaves out a required column or has the wrong number of values |
 | `generated-column` | A write that gives a value to a generated column |
-| `missing-index` | `FORCE INDEX` or similar names an index that is gone |
+| `missing-index` | An index hint or `ON CONFLICT` refers to an index that does not exist |
+| `type-mismatch` | PostgreSQL has no operator between the types compared |
 | `redundant-aggregate` | `GROUP BY` or `DISTINCT` where every group has one row |
 | `arbitrary-value` | A selected column that `GROUP BY` does not determine |
 | `outer-join-nullified` | `LEFT JOIN` whose unmatched rows are filtered out later |

@@ -8,7 +8,7 @@ use crate::rules::{self, Engine, Rules};
 use serde::Serialize;
 use sqlparser::ast::{self, ColumnOption, Statement, TableConstraint};
 use sqlparser::tokenizer::Token;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeClass {
@@ -64,6 +64,8 @@ pub enum Method {
     Hash,
     /// GIN, GiST and the like. What they serve depends on the operator.
     Search,
+    /// BRIN: skips blocks, which narrows less than a B-tree.
+    Block,
 }
 
 impl Method {
@@ -118,7 +120,13 @@ pub struct Table {
     /// Never used for reading, but unique ones still hold.
     pub invisible: Vec<Index>,
     pub foreign_keys: Vec<ForeignKey>,
+    /// Names of constraints without an index that is read.
+    pub constraints: BTreeSet<String>,
     pub partitioned: bool,
+    /// Other tables add their rows to it, beyond the reach of its keys.
+    pub inherited: bool,
+    /// A trigger runs before an INSERT and may fill in columns.
+    pub filled_by_trigger: bool,
 }
 
 impl Index {
@@ -130,6 +138,7 @@ impl Index {
             Method::Ordered => {}
             Method::Hash => text.push_str(" using hash"),
             Method::Search => text.push_str(" using a search method"),
+            Method::Block => text.push_str(" using brin"),
         }
         if let Some(predicate) = &self.predicate {
             text.push_str(&format!(" where {}", print::key(predicate)));
@@ -152,6 +161,12 @@ impl Table {
 pub struct Catalog {
     pub rules: &'static Rules,
     tables: BTreeMap<String, Table>,
+    /// Functions of the schema that aggregate, and those that return sets.
+    pub aggregates: BTreeSet<String>,
+    pub set_returning: BTreeSet<String>,
+    /// Domains that bring a default.
+    pub defaulting: BTreeSet<String>,
+    pub views: BTreeSet<String>,
 }
 
 impl Default for Catalog {
@@ -160,17 +175,59 @@ impl Default for Catalog {
     }
 }
 
+/// Built-in functions of PostgreSQL that return sets.
+const SET_RETURNING: &[&str] = &[
+    "unnest",
+    "generate_series",
+    "generate_subscripts",
+    "json_array_elements",
+    "json_array_elements_text",
+    "json_each",
+    "json_each_text",
+    "json_object_keys",
+    "json_populate_recordset",
+    "json_to_recordset",
+    "jsonb_array_elements",
+    "jsonb_array_elements_text",
+    "jsonb_each",
+    "jsonb_each_text",
+    "jsonb_object_keys",
+    "jsonb_path_query",
+    "jsonb_populate_recordset",
+    "jsonb_to_recordset",
+    "regexp_matches",
+    "regexp_split_to_table",
+    "string_to_table",
+    "ts_stat",
+];
+
 impl Catalog {
     pub fn new(rules: &'static Rules) -> Catalog {
         Catalog {
             rules,
             tables: BTreeMap::new(),
+            aggregates: BTreeSet::new(),
+            set_returning: BTreeSet::new(),
+            defaulting: BTreeSet::new(),
+            views: BTreeSet::new(),
         }
     }
 
     /// Names are matched without case and without the database qualifier.
     pub fn table(&self, name: &str) -> Option<&Table> {
         self.tables.get(name)
+    }
+
+    /// Whether an expression can turn one row into several.
+    pub fn may_multiply(&self, expr: &Expr) -> bool {
+        let mut found = false;
+        expr.walk(&mut |e| {
+            if let Expr::Call { name, .. } = e {
+                found |=
+                    SET_RETURNING.contains(&name.as_str()) || self.set_returning.contains(name);
+            }
+        });
+        found
     }
 
     pub fn table_mut(&mut self, name: &str) -> Option<&mut Table> {

@@ -117,6 +117,7 @@ impl Printer<'_> {
                 let kind = match kind {
                     JoinKind::Inner => "inner",
                     JoinKind::Left => "left",
+                    JoinKind::Full => "full",
                 };
                 let on = on
                     .as_ref()

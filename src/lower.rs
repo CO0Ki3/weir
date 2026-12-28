@@ -40,6 +40,31 @@ const AGGREGATES: &[&str] = &[
     "percentile_cont",
     "percentile_disc",
     "mode",
+    "rank",
+    "dense_rank",
+    "percent_rank",
+    "cume_dist",
+    "covar_pop",
+    "covar_samp",
+    "regr_avgx",
+    "regr_avgy",
+    "regr_count",
+    "regr_intercept",
+    "regr_r2",
+    "regr_slope",
+    "regr_sxx",
+    "regr_sxy",
+    "regr_syy",
+    "xmlagg",
+    "range_intersect_agg",
+    "json_agg_strict",
+    "jsonb_agg_strict",
+    "json_object_agg_strict",
+    "jsonb_object_agg_strict",
+    "json_object_agg_unique",
+    "jsonb_object_agg_unique",
+    "json_object_agg_unique_strict",
+    "jsonb_object_agg_unique_strict",
     "corr",
     "range_agg",
 ];
@@ -52,8 +77,14 @@ pub struct Chunk {
     rules: &'static Rules,
 }
 
+/// Stands for an expression in an ON CONFLICT target.
+const EXPRESSION: &str = "weir_expression";
+
 impl Chunk {
-    pub fn parse(self) -> Result<ast::Statement, String> {
+    pub fn parse(mut self) -> Result<ast::Statement, String> {
+        if self.rules.is_postgres() {
+            self.simplify();
+        }
         let mut parser = Parser::new(self.rules.dialect).with_tokens_with_locations(self.tokens);
         let statement = parser.parse_statement().map_err(|e| e.to_string())?;
         match parser.peek_token().token {
@@ -140,9 +171,144 @@ impl Chunk {
         start.is_some()
     }
 
+    pub fn has_words(&self, wanted: &[&str]) -> bool {
+        let words: Vec<String> = self.words().map(|(_, w)| w).collect();
+        words.windows(wanted.len()).any(|w| w == wanted)
+    }
+
+    /// The last part of the name that follows a word, as in `VIEW shop.v`.
+    pub fn name_after(&self, word: &str) -> Option<String> {
+        let at = self.words().find(|(_, w)| w == word)?.0;
+        let mut name = None;
+        for t in &self.tokens[at + 1..] {
+            match &t.token {
+                Token::Whitespace(_) if name.is_none() => {}
+                Token::Word(w)
+                    if w.quote_style.is_none()
+                        && ["ONLY", "IF", "NOT", "EXISTS"]
+                            .contains(&w.value.to_uppercase().as_str()) => {}
+                Token::Word(w) => name = Some(w.value.to_lowercase()),
+                Token::Period => {}
+                _ => break,
+            }
+        }
+        name
+    }
+
+    /// `ALTER COLUMN a SET STATISTICS 100` and the like.
+    pub fn alters_storage(&self) -> bool {
+        self.alters(&["ALTER", "COLUMN"])
+            && (["STATISTICS", "STORAGE", "COMPRESSION"]
+                .iter()
+                .any(|w| self.has_words(&["SET", w]))
+                || self.significant().collect::<Vec<_>>().windows(2).any(|w| {
+                    matches!(w[0], Token::Word(k) if k.value.eq_ignore_ascii_case("set"))
+                        && *w[1] == Token::LParen
+                }))
+    }
+
+    fn significant(&self) -> impl Iterator<Item = &Token> {
+        let tokens = self.tokens.iter().map(|t| &t.token);
+        tokens.filter(|t| !matches!(t, Token::Whitespace(_)))
+    }
+
+    /// Removes the tokens from `(` to its `)`, starting at `open`.
+    fn cut_group(&mut self, open: usize) {
+        let mut depth = 0;
+        let mut end = open;
+        for (i, t) in self.tokens.iter().enumerate().skip(open) {
+            match t.token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+            end = i;
+            if depth == 0 {
+                break;
+            }
+        }
+        self.tokens.drain(open..=end);
+    }
+
+    /// Index of the next token that is no space, if it opens a group.
+    fn group_at(&self, from: usize) -> Option<usize> {
+        let mut rest = self.tokens.iter().enumerate().skip(from);
+        let (i, t) = rest.find(|(_, t)| !matches!(t.token, Token::Whitespace(_)))?;
+        (t.token == Token::LParen).then_some(i)
+    }
+
+    /// Removes details of indexes and foreign keys that the parser does not
+    /// know and that no query depends on.
+    pub fn cut_definition(&mut self) {
+        let index =
+            self.starts_with(&["CREATE", "INDEX"]) || self.starts_with(&["CREATE", "UNIQUE"]);
+        let words: Vec<(usize, String)> = self.words().collect();
+        for (n, (i, word)) in words.iter().enumerate().rev() {
+            let before = |k: usize| n.checked_sub(k).map(|m| words[m].1.as_str());
+            if index && word == "ONLY" && before(1) == Some("ON") {
+                self.tokens.remove(*i);
+            }
+            // `gist_trgm_ops (siglen='32')`
+            let class = index && word.ends_with("_OPS");
+            // `ON DELETE SET NULL (column)`
+            let action = matches!(word.as_str(), "NULL" | "DEFAULT")
+                && before(1) == Some("SET")
+                && before(2) == Some("DELETE");
+            if (class || action)
+                && let Some(open) = self.group_at(i + 1)
+            {
+                self.cut_group(open);
+            }
+        }
+    }
+
+    /// Rewrites clauses of PostgreSQL that the parser does not know.
+    fn simplify(&mut self) {
+        let words: Vec<(usize, String)> = self.words().collect();
+        for (n, (i, word)) in words.iter().enumerate().rev() {
+            let next = |k: usize| words.get(n + k).map(|w| w.1.as_str());
+            // FOR NO KEY UPDATE and FOR KEY SHARE lock less, which is not modelled.
+            if word == "FOR" && next(1) == Some("NO") && next(2) == Some("KEY") {
+                self.tokens.drain(words[n + 1].0..words[n + 3].0);
+            } else if word == "FOR" && next(1) == Some("KEY") && next(2) == Some("SHARE") {
+                self.tokens.drain(words[n + 1].0..words[n + 2].0);
+            }
+            // ON CONFLICT (lower(email)): only columns can be parsed.
+            if word == "CONFLICT"
+                && let Some(open) = self.group_at(i + 1)
+            {
+                let mut depth = 0;
+                let mut nested = false;
+                for t in &self.tokens[open..] {
+                    match t.token {
+                        Token::LParen => depth += 1,
+                        Token::RParen => depth -= 1,
+                        _ => {}
+                    }
+                    nested |= depth > 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                if nested {
+                    let at = self.tokens[open].span;
+                    self.cut_group(open);
+                    let word = Token::make_word(EXPRESSION, None);
+                    let group = [Token::LParen, word, Token::RParen];
+                    let group = group.map(|token| TokenWithSpan { token, span: at });
+                    self.tokens.splice(open..open, group);
+                }
+            }
+        }
+    }
+
     /// Removes the sequence options after `ADD GENERATED ... AS IDENTITY`.
     pub fn cut_identity(&mut self) {
-        let end = self.words().find(|(_, w)| w == "IDENTITY").map(|(i, _)| i);
+        let words: Vec<(usize, String)> = self.words().collect();
+        let end = words
+            .windows(2)
+            .find(|w| w[0].1 == "AS" && w[1].1 == "IDENTITY");
+        let end = end.map(|w| w[1].0);
         if let Some(end) = end {
             self.tokens.truncate(end + 1);
         }
@@ -284,6 +450,39 @@ impl Chunk {
             .trim()
             .to_string()
     }
+}
+
+/// Like `split_statements`, for a dump: a rule can hold several statements in
+/// parentheses, and a function its whole body between BEGIN ATOMIC and END.
+pub fn split_definitions(sql: &str, rules: &'static Rules) -> Result<Vec<Chunk>, String> {
+    let mut whole: Vec<Chunk> = vec![];
+    let mut open = 0;
+    for chunk in split_statements(sql, rules)? {
+        let words: Vec<String> = chunk.words().map(|(_, w)| w).collect();
+        let continued = open > 0;
+        let mut before = "";
+        for (i, word) in words.iter().enumerate() {
+            let atomic = word == "BEGIN" && words.get(i + 1).is_some_and(|w| w == "ATOMIC");
+            if atomic || (word == "CASE" && open > 0 && before != "END") {
+                open += 1;
+            } else if word == "END" && open > 0 {
+                open -= 1;
+            }
+            before = word;
+        }
+        for t in &chunk.tokens {
+            match t.token {
+                Token::LParen => open += 1,
+                Token::RParen => open -= 1,
+                _ => {}
+            }
+        }
+        match whole.last_mut().filter(|_| continued) {
+            Some(last) => last.tokens.extend(chunk.tokens),
+            None => whole.push(chunk),
+        }
+    }
+    Ok(whole)
 }
 
 pub fn split_statements(sql: &str, rules: &'static Rules) -> Result<Vec<Chunk>, String> {
@@ -472,8 +671,8 @@ impl Lower<'_> {
             from.extend(more.iter().cloned());
         }
         let source = self.read(&from, &update.selection, &update.order_by, &update.limit);
-        let (columns, mut items) = self.assignments(&update.assignments);
-        items.extend(self.items(update.returning.as_deref().unwrap_or_default()));
+        let (columns, items) = self.assignments(&update.assignments);
+        let returning = self.items(update.returning.as_deref().unwrap_or_default());
         self.scopes.pop();
         let changed = columns.iter().filter_map(|c| c.as_column()).map(|c| c.rel);
         *write = Some(Write {
@@ -481,7 +680,8 @@ impl Lower<'_> {
             tables: self.tables(changed),
             columns,
             width: None,
-            conflict: vec![],
+            conflict: None,
+            overriding: false,
             defaulted: update
                 .assignments
                 .iter()
@@ -491,10 +691,11 @@ impl Lower<'_> {
                 .collect(),
             ignore: false,
         });
-        Op::Project {
+        let op = Op::Project {
             input: Box::new(source),
             items,
-        }
+        };
+        projected(op, returning)
     }
 
     fn delete(&mut self, delete: &ast::Delete, write: &mut Option<Write>) -> Op {
@@ -533,7 +734,8 @@ impl Lower<'_> {
             tables: self.tables(changed),
             columns: vec![],
             width: None,
-            conflict: vec![],
+            conflict: None,
+            overriding: false,
             defaulted: vec![],
             ignore: false,
         });
@@ -594,11 +796,25 @@ impl Lower<'_> {
             set.filter(|(_, a)| is_default(&a.value))
                 .map(|(i, _)| named + i),
         );
-        let mut conflict = vec![];
+        let mut conflict = None;
         if let Some(ast::OnInsert::OnConflict(on)) = &insert.on {
-            if let Some(ast::ConflictTarget::Columns { columns, .. }) = &on.conflict_target {
-                conflict = columns.iter().map(|c| c.value.to_lowercase()).collect();
-            }
+            conflict = match &on.conflict_target {
+                Some(ast::ConflictTarget::Columns { columns, predicate }) => {
+                    let names = columns.iter().map(|c| c.value.to_lowercase()).collect();
+                    let predicate = predicate.as_ref().map(|p| self.expr(p));
+                    Some(Conflict::Columns(names, predicate))
+                }
+                Some(ast::ConflictTarget::OnConstraint(name)) => {
+                    Some(Conflict::Constraint(last_name(name)))
+                }
+                None => None,
+            };
+            // An expression is not looked for.
+            let opaque = |c: &Conflict| match c {
+                Conflict::Columns(names, _) => names.iter().any(|n| n == EXPRESSION),
+                Conflict::Constraint(_) => false,
+            };
+            conflict = conflict.filter(|c| !opaque(c));
             if let ast::OnConflictAction::DoUpdate(update) = &on.action {
                 // EXCLUDED is the row that was meant to be inserted.
                 self.scopes.push(vec![]);
@@ -619,7 +835,7 @@ impl Lower<'_> {
                 self.scopes.remove(at);
             }
         }
-        items.extend(self.items(insert.returning.as_deref().unwrap_or_default()));
+        let returning = self.items(insert.returning.as_deref().unwrap_or_default());
         if let Some(ast::OnInsert::DuplicateKeyUpdate(update)) = &insert.on {
             // The new values can use the tables of the SELECT and the alias of
             // the new row. The table itself comes first.
@@ -658,18 +874,11 @@ impl Lower<'_> {
             columns,
             width,
             conflict,
+            overriding: insert.overriding.is_some(),
             defaulted,
-            // OVERRIDING SYSTEM VALUE is not about missing values, but it does
-            // allow what is reported for identity columns.
             ignore: insert.ignore,
         });
-        if items.is_empty() {
-            return source;
-        }
-        Op::Project {
-            input: Box::new(source),
-            items,
-        }
+        projected(projected(source, items), returning)
     }
 
     /// The rows an UPDATE or DELETE looks at.
@@ -768,6 +977,36 @@ impl Lower<'_> {
                 return self.query(inner);
             }
             SetExpr::SetOperation { .. } => return self.union(query),
+            // WITH moved AS (DELETE FROM a RETURNING *) ...
+            SetExpr::Update(ast::Statement::Update(update)) => {
+                self.ignored.push("the write inside WITH".into());
+                return self.update(update, &mut None);
+            }
+            SetExpr::Delete(ast::Statement::Delete(delete)) => {
+                self.ignored.push("the write inside WITH".into());
+                return self.delete(delete, &mut None);
+            }
+            SetExpr::Insert(ast::Statement::Insert(insert)) => {
+                self.ignored.push("the write inside WITH".into());
+                return self.insert(insert, &mut None);
+            }
+            SetExpr::Values(rows) => {
+                let width = rows.rows.first().map_or(0, |r| r.len());
+                let values = rows.rows.iter().flat_map(|r| self.exprs(r.iter()));
+                let values = values.collect();
+                let items = (1..=width).map(|i| Item {
+                    // Differs from row to row.
+                    expr: Expr::Call {
+                        name: "value".into(),
+                        args: vec![],
+                    },
+                    name: Some(format!("column{i}")),
+                });
+                return Op::Project {
+                    input: Box::new(Op::Values { values }),
+                    items: items.collect(),
+                };
+            }
             _ => return unknown_op("this kind of query is not supported", query),
         };
         self.ignored
@@ -775,9 +1014,9 @@ impl Lower<'_> {
         self.ignored
             .extend(select.optimizer_hints.iter().map(|h| h.to_string()));
 
-        let Some(mut op) = self.from(&select.from) else {
-            return unknown_op("SELECT without FROM", query);
-        };
+        let mut op = self
+            .from(&select.from)
+            .unwrap_or(Op::Values { values: vec![] });
         if let Some(predicate) = &select.selection {
             let predicate = self.expr(predicate);
             push_down(&mut op, &predicate);
@@ -789,7 +1028,15 @@ impl Lower<'_> {
 
         let items = self.items(&select.projection);
         let group = match &select.group_by {
-            ast::GroupByExpr::Expressions(keys, modifiers) if modifiers.is_empty() => keys,
+            ast::GroupByExpr::Expressions(keys, modifiers)
+                if modifiers.is_empty()
+                    && !keys.iter().any(|k| {
+                        use ast::Expr as E;
+                        matches!(k, E::Rollup(_) | E::Cube(_) | E::GroupingSets(_))
+                    }) =>
+            {
+                keys
+            }
             _ => return unknown_op("GROUP BY modifiers are not supported yet", query),
         };
         let keys: Vec<Expr> = group.iter().map(|k| self.key(k, &items, false)).collect();
@@ -930,12 +1177,13 @@ impl Lower<'_> {
                 }
                 J::Left(c) | J::LeftOuter(c) => (JoinKind::Left, false, c),
                 J::Right(c) | J::RightOuter(c) => (JoinKind::Left, true, c),
+                J::FullOuter(c) => (JoinKind::Full, false, c),
                 _ => {
                     // Not MySQL. Keep both sides so their columns still resolve.
                     let on = Some(unknown("join type is not supported", join));
                     let (left_box, right) = (Box::new(left), Box::new(right));
                     left = Op::Join {
-                        kind: JoinKind::Left,
+                        kind: JoinKind::Full,
                         left: left_box,
                         right,
                         on,
@@ -1011,6 +1259,41 @@ impl Lower<'_> {
             }
     }
 
+    /// `generate_series(1, 5) AS n`: rows that no index and no key describes.
+    fn table_function(
+        &mut self,
+        name: &str,
+        args: Vec<Expr>,
+        alias: Option<&ast::TableAlias>,
+    ) -> Op {
+        let label = alias.map_or(name.to_string(), |a| a.name.value.to_lowercase());
+        let rel = self.relation(label.clone(), None);
+        let named: Vec<String> = alias
+            .into_iter()
+            .flat_map(|a| &a.columns)
+            .map(|c| c.name.value.to_lowercase())
+            .collect();
+        // These return one column, which goes by the alias.
+        let single = [
+            "unnest",
+            "generate_series",
+            "string_to_table",
+            "regexp_split_to_table",
+        ];
+        self.relations[rel.0].columns = match named.is_empty() {
+            false => Some(named),
+            true if single.contains(&name) => Some(vec![label]),
+            true => None,
+        };
+        Op::Derived {
+            rel,
+            queries: vec![Op::Values { values: args }],
+            distinct: false,
+            materialized: false,
+            fence: true,
+        }
+    }
+
     fn find_cte(&self, name: &str) -> Option<usize> {
         self.ctes
             .iter()
@@ -1067,6 +1350,7 @@ impl Lower<'_> {
                 if !lateral
                     && !fenced
                     && !(postgres && matches!(*input, Op::Sort { .. }))
+                    && !items.iter().any(|i| self.catalog.may_multiply(&i.expr))
                     && is_mergeable(&input, &items, joined) =>
             {
                 let exprs = items.into_iter().map(|i| i.expr);
@@ -1261,6 +1545,35 @@ impl Lower<'_> {
                 alias: Some(alias),
                 ..
             } => self.derived(subquery, alias, *lateral, joined),
+            TableFactor::Table {
+                name,
+                alias,
+                args: Some(args),
+                ..
+            } => {
+                let args = args.args.iter().filter_map(|a| match a {
+                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e),
+                    _ => None,
+                });
+                let args = self.exprs(args);
+                self.table_function(&last_name(name), args, alias.as_ref())
+            }
+            TableFactor::Function {
+                name, args, alias, ..
+            } => {
+                let args = args.iter().filter_map(|a| match a {
+                    ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e),
+                    _ => None,
+                });
+                let args = self.exprs(args);
+                self.table_function(&last_name(name), args, alias.as_ref())
+            }
+            TableFactor::UNNEST {
+                array_exprs, alias, ..
+            } => {
+                let args = self.exprs(array_exprs);
+                self.table_function("unnest", args, alias.as_ref())
+            }
             other => {
                 let rel = self.relation("unknown".into(), None);
                 Op::Unknown {
@@ -1456,6 +1769,10 @@ impl Lower<'_> {
                     if qualifier.is_none() && hidden {
                         return unknown("ambiguous column", sql.to_string());
                     }
+                    let system = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"];
+                    if self.catalog.rules.is_postgres() && system.contains(&name.as_str()) {
+                        break;
+                    }
                     if self.is_known(*rel) && !self.has_column(*rel, &name) {
                         return unknown("column is not in the schema", sql.to_string());
                     }
@@ -1467,6 +1784,16 @@ impl Lower<'_> {
                     }
                 }
                 (None, _) => {}
+            }
+        }
+        if self.catalog.rules.is_postgres() {
+            // Every table has these, and a table name alone means its whole row.
+            let system = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"];
+            let row = |scope: &Scope| scope.iter().any(|(alias, _)| *alias == name);
+            if system.contains(&name.as_str())
+                || (qualifier.is_none() && self.scopes.iter().any(row))
+            {
+                return Expr::Call { name, args: vec![] };
             }
         }
         unknown("cannot resolve column", sql.to_string())
@@ -1510,6 +1837,13 @@ impl Lower<'_> {
             }
             E::BinaryOp { left, op, right } if regex_operator(op).is_none() => {
                 let (l, r) = (self.expr(left), self.expr(right));
+                if self.catalog.rules.is_postgres()
+                    && *op == Bin::Eq
+                    && let (Expr::Column(c), Some(value)) = (&l, truth(&r))
+                    && self.class(c) == Some(&TypeClass::Named("boolean".into()))
+                {
+                    return if value { l } else { not(l) };
+                }
                 binary(op, l, r)
             }
             E::UnaryOp { op, expr: inner } => {
@@ -1624,7 +1958,17 @@ impl Lower<'_> {
                 left,
                 compare_op: Bin::NotEq,
                 right,
-            } => not(self.any(left, right)),
+            } => match self.any(left, right) {
+                // True for an empty array, whatever `left` is.
+                Expr::InList { arg, mut list } => {
+                    list.insert(0, *arg);
+                    Expr::Call {
+                        name: "<> all".into(),
+                        args: list,
+                    }
+                }
+                other => not(other),
+            },
             E::IsNotDistinctFrom(left, right) => Expr::Compare {
                 op: CompareOp::NullSafeEq,
                 left: self.boxed(left),
@@ -1635,7 +1979,25 @@ impl Lower<'_> {
                 left: self.boxed(left),
                 right: self.boxed(right),
             }),
-            E::IsTrue(inner) if self.catalog.rules.is_postgres() => self.expr(inner),
+            E::IsTrue(inner) => match self.expr(inner) {
+                column @ Expr::Column(_) if self.catalog.rules.is_postgres() => column,
+                other => Expr::Call {
+                    name: "is_true".into(),
+                    args: vec![other],
+                },
+            },
+            E::IsNotTrue(e)
+            | E::IsFalse(e)
+            | E::IsNotFalse(e)
+            | E::IsUnknown(e)
+            | E::IsNotUnknown(e) => Expr::Call {
+                name: "is_truth_value".into(),
+                args: vec![self.expr(e)],
+            },
+            E::Tuple(parts) => Expr::Call {
+                name: ROW.into(),
+                args: self.exprs(parts),
+            },
             E::Array(array) => Expr::Call {
                 name: "array".into(),
                 args: self.exprs(&array.elem),
@@ -1670,6 +2032,7 @@ impl Lower<'_> {
                     || name.starts_with("varchar");
                 let same = match &arg {
                     Expr::Literal { .. } | Expr::Param { .. } => true,
+                    Expr::Call { name, .. } => name == "array",
                     Expr::Column(c) => text && self.is_text(c),
                     _ => false,
                 };
@@ -1743,11 +2106,13 @@ impl Lower<'_> {
         }
     }
 
+    fn class(&self, column: &ColumnRef) -> Option<&TypeClass> {
+        let table = self.relations[column.rel.0].table.as_deref()?;
+        Some(&self.catalog.table(table)?.column(&column.name)?.class)
+    }
+
     fn is_text(&self, column: &ColumnRef) -> bool {
-        let table = self.relations[column.rel.0].table.as_deref();
-        let table = table.and_then(|t| self.catalog.table(t));
-        let column = table.and_then(|t| t.column(&column.name));
-        column.is_some_and(|c| matches!(c.class, TypeClass::String(_)))
+        matches!(self.class(column), Some(TypeClass::String(_)))
     }
 
     fn pattern(&mut self, op: &str, arg: &ast::Expr, pattern: &ast::Expr) -> Expr {
@@ -1770,10 +2135,14 @@ impl Lower<'_> {
                 arg,
                 query: Box::new(self.query(q)),
             },
-            other => Expr::InList {
-                arg,
-                list: vec![self.expr(other)],
-            },
+            other => {
+                // `array['a', 'b']`, which pg_dump also writes for IN.
+                let list = match self.expr(other) {
+                    Expr::Call { name, args } if name == "array" => args,
+                    other => vec![other],
+                };
+                Expr::InList { arg, list }
+            }
         }
     }
 
@@ -1799,6 +2168,13 @@ impl Lower<'_> {
                         }
                         // count(*) counts rows and reads no column.
                         ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard) => {}
+                        // to_jsonb(u.*)
+                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::QualifiedWildcard(
+                            name,
+                        )) => args.push(Expr::Call {
+                            name: last_name(name),
+                            args: vec![],
+                        }),
                         _ => return unknown("unsupported argument", f),
                     }
                 }
@@ -1826,7 +2202,10 @@ impl Lower<'_> {
             args.push(self.expr(filter));
         }
         args.extend(f.within_group.iter().map(|k| self.expr(&k.expr)));
-        if AGGREGATES.contains(&name.as_str()) {
+        if AGGREGATES.contains(&name.as_str())
+            || self.catalog.aggregates.contains(&name)
+            || !f.within_group.is_empty()
+        {
             Expr::Aggregate {
                 func: name,
                 args,
@@ -1835,6 +2214,17 @@ impl Lower<'_> {
         } else {
             Expr::Call { name, args }
         }
+    }
+}
+
+/// Puts a projection on top, unless there is nothing to project.
+fn projected(input: Op, items: Vec<Item>) -> Op {
+    if items.is_empty() {
+        return input;
+    }
+    Op::Project {
+        input: Box::new(input),
+        items,
     }
 }
 
@@ -1859,7 +2249,7 @@ fn is_mergeable(input: &Op, items: &[Item], joined: bool) -> bool {
         match op {
             Op::Scan { .. } => true,
             // A union is not merged, only a derived table inside this one.
-            Op::Derived { queries, .. } => queries.len() == 1,
+            Op::Derived { queries, .. } => matches!(queries.as_slice(), [Op::Project { .. }]),
             Op::Filter { input, .. } => is_plain(input),
             Op::Join { left, right, .. } => is_plain(left) && is_plain(right),
             _ => false,
@@ -1970,6 +2360,9 @@ fn is_default(expr: &ast::Expr) -> bool {
     }
 }
 
+/// Name of the call that stands for `(a, b)`.
+pub const ROW: &str = "row";
+
 /// Counts the tables called like a CTE in the query it belongs to.
 fn uses_of(cte: &ast::Cte, query: &ast::Query) -> usize {
     let name = cte.alias.name.value.to_lowercase();
@@ -2010,6 +2403,16 @@ fn regex_operator(op: &Bin) -> Option<(&'static str, bool)> {
     })
 }
 
+fn truth(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Literal {
+            kind: LiteralKind::Boolean,
+            value,
+        } => Some(value.eq_ignore_ascii_case("true")),
+        _ => None,
+    }
+}
+
 fn not(arg: Expr) -> Expr {
     Expr::Not { arg: Box::new(arg) }
 }
@@ -2020,7 +2423,7 @@ fn literal(value: &ast::Value) -> Expr {
         V::Number(..) => LiteralKind::Number,
         V::SingleQuotedString(_) | V::DoubleQuotedString(_) => LiteralKind::String,
         V::Null => LiteralKind::Null,
-        V::Boolean(_) => LiteralKind::Number,
+        V::Boolean(_) => LiteralKind::Boolean,
         V::Placeholder(name) => return Expr::Param { name: name.clone() },
         _ => LiteralKind::Other,
     };

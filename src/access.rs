@@ -2,8 +2,10 @@
 
 use crate::catalog::{Index, Method, TypeClass};
 use crate::facts::{Context, Facts, simplify_joins};
+use crate::lower::ROW;
 use crate::plan::*;
 use crate::print;
+use crate::rules::Other;
 use std::collections::BTreeSet;
 
 /// A prefix of an index that the conditions of a query can seek on.
@@ -14,12 +16,15 @@ pub struct Path {
     pub point: bool,
     /// Tables that have to be read first to know what to look for.
     pub needs: BTreeSet<RelId>,
+    /// Only skips blocks of rows, as BRIN does.
+    pub coarse: bool,
 }
 
 impl Path {
     /// True if this path is at least as good as `other` wherever `other` works.
     pub fn covers(&self, other: &Path) -> bool {
         self.needs.is_subset(&other.needs)
+            && (!self.coarse || other.coarse)
             && (self.point
                 || (!other.point && other.columns.iter().all(|c| self.columns.contains(c))))
     }
@@ -65,8 +70,6 @@ impl Kind {
         matches!(self, Kind::One | Kind::Many)
     }
 }
-
-type Held = BTreeSet<(RelId, String)>;
 
 /// A condition that could seek on `column` once `sources` have been read.
 #[derive(Clone)]
@@ -258,6 +261,7 @@ fn conditions_of<'a>(
             let targets = match kind {
                 JoinKind::Inner => &op.relations() - &(&optional(left) | &optional(right)),
                 JoinKind::Left => &right.relations() - &optional(right),
+                JoinKind::Full => BTreeSet::new(),
             };
             if let Some(on) = on {
                 out.extend(on.conjuncts().into_iter().map(|e| (e, targets.clone())));
@@ -271,15 +275,17 @@ fn conditions_of<'a>(
 
 fn optional(op: &Op) -> BTreeSet<RelId> {
     let mut found = BTreeSet::new();
-    op.walk(&mut |op| {
-        if let Op::Join {
+    op.walk(&mut |op| match op {
+        Op::Join {
             kind: JoinKind::Left,
             right,
             ..
-        } = op
-        {
-            found.extend(right.relations());
-        }
+        } => found.extend(right.relations()),
+        Op::Join {
+            kind: JoinKind::Full,
+            ..
+        } => found.extend(op.relations()),
+        _ => {}
     });
     found
 }
@@ -287,6 +293,15 @@ fn optional(op: &Op) -> BTreeSet<RelId> {
 /// Conditions on a column with a GIN or GiST index. Which operators such an
 /// index answers depends on its operator class, so any of them may.
 fn searches_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek>) {
+    // Plain comparisons need a B-tree, except through rare extensions.
+    let operator = match expr {
+        Expr::Like { .. } | Expr::Regexp { .. } | Expr::Call { .. } => true,
+        Expr::Or { args } => args.iter().all(|a| !matches!(a, Expr::Compare { .. })),
+        _ => false,
+    };
+    if !operator {
+        return;
+    }
     for column in expr.columns().into_iter().filter(|c| own.contains(&c.rel)) {
         let indexes = cx.table(column.rel).into_iter().flat_map(|t| &t.indexes);
         let search = indexes.filter(|i| i.method == Method::Search);
@@ -307,27 +322,23 @@ fn searches_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<S
     }
 }
 
-/// Texts of the conditions that hold for all rows a query wants from a table,
-/// to compare with the condition of a partial index.
-pub fn held(source: &Op) -> BTreeSet<(RelId, String)> {
+/// Conditions on a single table that hold for all rows a query wants from it.
+pub type Held<'a> = Vec<(RelId, &'a Expr)>;
+
+pub fn held(source: &Op) -> Held<'_> {
     let mut conditions = vec![];
     conditions_of(source, &source.relations(), &mut conditions);
-    let mut found = BTreeSet::new();
+    let mut found = vec![];
     for (expr, targets) in conditions {
-        let rels: BTreeSet<RelId> = expr.columns().iter().map(|c| c.rel).collect();
-        if let (Some(rel), 1) = (rels.first().filter(|r| targets.contains(r)), rels.len()) {
-            found.insert((*rel, print::key(expr)));
-        }
-        for rel in &targets {
-            // A comparison is never true for NULL.
-            if let Expr::Compare { op, left, right } = expr
-                && *op != CompareOp::NullSafeEq
-            {
-                for c in [left, right].into_iter().filter_map(|e| e.as_column()) {
-                    if c.rel == *rel {
-                        found.insert((*rel, format!("{} is not null", c.name)));
-                    }
-                }
+        // A join condition says something about each side, such as NOT NULL.
+        for rel in expr
+            .columns()
+            .iter()
+            .map(|c| c.rel)
+            .collect::<BTreeSet<_>>()
+        {
+            if targets.contains(&rel) {
+                found.push((rel, expr));
             }
         }
     }
@@ -335,11 +346,145 @@ pub fn held(source: &Op) -> BTreeSet<(RelId, String)> {
 }
 
 /// False for a partial index that may lack rows the query wants.
-pub fn has_every_row(index: &Index, rel: RelId, held: &BTreeSet<(RelId, String)>) -> bool {
-    let conditions = index.predicate.iter().flat_map(|p| p.conjuncts());
-    conditions
-        .into_iter()
-        .all(|c| held.contains(&(rel, print::key(c))))
+pub fn has_every_row(index: &Index, rel: RelId, held: &Held) -> bool {
+    let mut parts = index.predicate.iter().flat_map(|p| p.conjuncts());
+    parts.all(|part| implied(part, rel, held))
+}
+
+fn implied(part: &Expr, rel: RelId, held: &Held) -> bool {
+    if let Expr::Or { args } = part
+        && args
+            .iter()
+            .any(|a| a.conjuncts().iter().all(|p| implied(p, rel, held)))
+    {
+        return true;
+    }
+    held.iter()
+        .any(|(r, condition)| *r == rel && implies(condition, part, rel))
+}
+
+/// Whether every row that meets `condition` meets `wanted`. `wanted` belongs to
+/// an index, so its columns have no table.
+fn implies(condition: &Expr, wanted: &Expr, rel: RelId) -> bool {
+    let own = condition.columns().iter().all(|c| c.rel == rel);
+    if own && print::key(condition) == print::key(wanted) {
+        return true;
+    }
+    if let Expr::Or { args } = condition {
+        return args
+            .iter()
+            .all(|a| a.conjuncts().iter().any(|c| implies(c, wanted, rel)));
+    }
+    let named = |e: &Expr, name: &str| {
+        e.as_column()
+            .is_some_and(|c| c.rel == rel && c.name == name)
+    };
+    // Values that `condition` leaves for the column.
+    let values = |name: &str| -> Option<Vec<&Expr>> {
+        match condition {
+            Expr::Compare {
+                op: CompareOp::Eq,
+                left,
+                right,
+            } if named(left, name) => Some(vec![&**right]),
+            Expr::InList { arg, list } if named(arg, name) => Some(list.iter().collect()),
+            _ => None,
+        }
+    };
+    match wanted {
+        Expr::Not { arg } => match &**arg {
+            Expr::IsNull { arg } => arg
+                .as_column()
+                .is_some_and(|c| rejects_null(condition, rel, &c.name)),
+            _ => false,
+        },
+        Expr::InList { arg, list } => {
+            let allowed: BTreeSet<String> = list.iter().map(print::key).collect();
+            let constant =
+                |e: &&Expr| matches!(e, Expr::Literal { .. }) && allowed.contains(&print::key(e));
+            let found = arg.as_column().and_then(|c| values(&c.name));
+            found.is_some_and(|v| v.iter().all(constant))
+        }
+        Expr::Compare { op, left, right } => {
+            let (Some(c), Some(bound)) = (left.as_column(), number(right)) else {
+                return false;
+            };
+            if let Some(values) = values(&c.name) {
+                return values
+                    .iter()
+                    .all(|v| number(v).is_some_and(|v| holds(v, *op, bound)));
+            }
+            match condition {
+                Expr::Compare {
+                    op: given,
+                    left,
+                    right,
+                } if named(left, &c.name) => {
+                    number(right).is_some_and(|limit| narrower(*given, limit, *op, bound))
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn number(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Literal {
+            kind: LiteralKind::Number,
+            value,
+        } => value.parse().ok(),
+        _ => None,
+    }
+}
+
+fn holds(value: f64, op: CompareOp, bound: f64) -> bool {
+    match op {
+        CompareOp::Eq | CompareOp::NullSafeEq => value == bound,
+        CompareOp::Ne => value != bound,
+        CompareOp::Lt => value < bound,
+        CompareOp::Le => value <= bound,
+        CompareOp::Gt => value > bound,
+        CompareOp::Ge => value >= bound,
+    }
+}
+
+/// Whether `x given limit` leaves nothing outside `x wanted bound`.
+fn narrower(given: CompareOp, limit: f64, wanted: CompareOp, bound: f64) -> bool {
+    use CompareOp::{Ge, Gt, Le, Lt};
+    match (given, wanted) {
+        (Gt, Gt) | (Ge, Ge) | (Gt, Ge) => limit >= bound,
+        (Ge, Gt) => limit > bound,
+        (Lt, Lt) | (Le, Le) | (Lt, Le) => limit <= bound,
+        (Le, Lt) => limit < bound,
+        _ => false,
+    }
+}
+
+/// Whether `condition` is never true when the column is NULL.
+fn rejects_null(condition: &Expr, rel: RelId, name: &str) -> bool {
+    let is = |e: &Expr| {
+        e.as_column()
+            .is_some_and(|c| c.rel == rel && c.name == name)
+    };
+    match condition {
+        Expr::Compare { op, left, right } => {
+            *op != CompareOp::NullSafeEq && (is(left) || is(right))
+        }
+        Expr::InList { arg, .. }
+        | Expr::InQuery { arg, .. }
+        | Expr::Between { arg, .. }
+        | Expr::Like { arg, .. }
+        | Expr::Regexp { arg, .. } => is(arg),
+        Expr::Column(_) => is(condition),
+        Expr::Not { arg } => match &**arg {
+            Expr::IsNull { arg } => is(arg),
+            Expr::Column(_) => is(arg),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek>) {
@@ -377,7 +522,30 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
             });
         }
     };
+    let row = |e: &Expr| matches!(e, Expr::Call { name, .. } if name == ROW);
     match expr {
+        // `(a, b) > (1, 2)` seeks on `a`, `(a, b) = (1, 2)` on both, and
+        // `(a, b) IN (...)` as well.
+        Expr::Compare { op, left, right } if row(left) && row(right) => {
+            let (left, right) = (left.children(), right.children());
+            match op {
+                CompareOp::Eq => left.iter().zip(&right).for_each(|(l, r)| {
+                    add(l, Kind::One, &[r]);
+                    add(r, Kind::One, &[l]);
+                }),
+                CompareOp::Ne | CompareOp::NullSafeEq => {}
+                _ => {
+                    if let (Some(l), Some(r)) = (left.first(), right.first()) {
+                        add(l, Kind::Range, &[r]);
+                    }
+                }
+            }
+        }
+        Expr::InList { arg, .. } | Expr::InQuery { arg, .. } if row(arg) => {
+            arg.children()
+                .into_iter()
+                .for_each(|a| add(a, Kind::Many, &[]));
+        }
         Expr::Compare { op, left, right } => {
             let kind = match op {
                 // PostgreSQL has no index lookup for IS NOT DISTINCT FROM.
@@ -451,17 +619,23 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
 /// False if the column has to be converted before it can be compared, which
 /// keeps an index on it from being used.
 fn keeps_index(column: &ColumnRef, other: &Expr, cx: &Context) -> bool {
-    let Some(TypeClass::String(own)) = cx.class(column) else {
+    let (Some(own), Some(other)) = (cx.class(column), type_of(other, cx)) else {
         return true;
     };
-    let serves = cx.catalog.rules.text_index_serves;
-    match other {
-        Expr::Literal {
-            kind: LiteralKind::Number,
-            ..
-        } => serves(own, None),
-        Expr::Column(c) => cx.class(c).is_none_or(|class| serves(own, Some(class))),
-        _ => true,
+    (cx.catalog.rules.index_serves)(own, other)
+}
+
+/// The type of a column or constant, where it is known.
+pub fn type_of<'a>(expr: &'a Expr, cx: &Context<'a>) -> Option<Other<'a>> {
+    match expr {
+        Expr::Column(c) => cx.class(c).map(Other::Column),
+        Expr::Literal { kind, value } => match kind {
+            LiteralKind::Number => Some(Other::Number(value)),
+            LiteralKind::Boolean => Some(Other::Boolean),
+            LiteralKind::String => Some(Other::Text),
+            LiteralKind::Null | LiteralKind::Other => None,
+        },
+        _ => None,
     }
 }
 
@@ -475,7 +649,7 @@ fn leads(branch: &Expr, rel: RelId, own: &BTreeSet<RelId>, cx: &Context) -> bool
     seeks.retain(|s| s.column.rel == rel && s.sources.is_empty());
     searches_of(branch, own, cx, &mut seeks);
     // A partial index is left out here, which only costs a mention.
-    !paths(rel, &seeks, &BTreeSet::new(), cx).is_empty()
+    !paths(rel, &seeks, &vec![], cx).is_empty()
 }
 
 /// Adds every table that an index can reach from those already read.
@@ -541,6 +715,7 @@ fn paths_from(rel: RelId, seeks: &[&Seek], held: &Held, cx: &Context) -> Vec<Pat
             (Method::Search, kind) => kind == Kind::Search,
             (_, Kind::Search) => false,
             (Method::Hash, kind) => kind == Kind::One,
+            (Method::Block, kind) => kind != Kind::Prefix,
             (Method::Ordered, Kind::Prefix) => {
                 let c_collation = cx
                     .class(&seek.column)
@@ -557,6 +732,7 @@ fn paths_from(rel: RelId, seeks: &[&Seek], held: &Held, cx: &Context) -> Vec<Pat
             columns: vec![],
             point: false,
             needs: BTreeSet::new(),
+            coarse: index.method == Method::Block,
         };
         let mut exact = index.unique && index.complete;
         for (i, key) in declared.iter().chain(hidden).enumerate() {

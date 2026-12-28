@@ -3,7 +3,7 @@
 use crate::catalog::{
     Catalog, Index, IndexPart, Method, SeekPart, Table, read_foreign_key, read_table,
 };
-use crate::lower::{Chunk, last_name, lower_expression, split_statements};
+use crate::lower::{Chunk, last_name, lower_expression, split_definitions};
 use crate::print;
 use crate::rules::POSTGRESQL;
 use sqlparser::ast::{self, AlterColumnOperation, AlterTableOperation, Statement, TableConstraint};
@@ -39,6 +39,14 @@ const SKIPPED: &[&[&str]] = &[
     &["CREATE", "SERVER"],
     &["CREATE", "MATERIALIZED", "VIEW"],
     &["CREATE", "TEXT", "SEARCH"],
+    &["CREATE", "USER", "MAPPING"],
+    &["CREATE", "CONVERSION"],
+    &["CREATE", "DEFAULT", "CONVERSION"],
+    &["CREATE", "TRANSFORM"],
+    &["CREATE", "ACCESS", "METHOD"],
+    &["CREATE", "FOREIGN", "DATA"],
+    &["CREATE", "LANGUAGE"],
+    &["CREATE", "TRUSTED"],
 ];
 
 /// Changes to a table that do not concern its columns or indexes.
@@ -51,7 +59,6 @@ const HARMLESS: &[&[&str]] = &[
     &["REPLICA", "IDENTITY"],
     &["CLUSTER", "ON"],
     &["ATTACH", "PARTITION"],
-    &["INHERIT"],
     &["SET", "SCHEMA"],
 ];
 
@@ -63,7 +70,7 @@ impl Catalog {
             .lines()
             .map(|l| if l.starts_with('\\') { "" } else { l })
             .collect();
-        for chunk in split_statements(&sql.join("\n"), &POSTGRESQL)? {
+        for chunk in split_definitions(&sql.join("\n"), &POSTGRESQL)? {
             let at = chunk.line;
             read(chunk, &mut catalog).map_err(|e| format!("line {at}: {e}"))?;
         }
@@ -71,8 +78,33 @@ impl Catalog {
     }
 }
 
+/// Takes from a skipped statement what matters to queries.
+fn note(chunk: &Chunk, catalog: &mut Catalog) {
+    let after = |word: &str| chunk.name_after(word);
+    if chunk.is_create_view() {
+        catalog.views.extend(after("VIEW"));
+    } else if chunk.starts_with(&["CREATE", "AGGREGATE"]) {
+        catalog.aggregates.extend(after("AGGREGATE"));
+    } else if chunk.starts_with(&["CREATE", "FUNCTION"]) {
+        if chunk.has_words(&["RETURNS", "SETOF"]) || chunk.has_words(&["RETURNS", "TABLE"]) {
+            catalog.set_returning.extend(after("FUNCTION"));
+        }
+    } else if chunk.starts_with(&["CREATE", "DOMAIN"]) {
+        if chunk.has_word("DEFAULT") {
+            catalog.defaulting.extend(after("DOMAIN"));
+        }
+    } else if chunk.has_word("BEFORE")
+        && chunk.has_word("INSERT")
+        && chunk.has_word("TRIGGER")
+        && let Some(table) = after("ON").and_then(|t| catalog.table_mut(&t))
+    {
+        table.filled_by_trigger = true;
+    }
+}
+
 fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
     if SKIPPED.iter().any(|w| chunk.starts_with(w)) || chunk.is_create_view() {
+        note(&chunk, catalog);
         return Ok(());
     }
     // `CREATE OR REPLACE FUNCTION` and the like. Tables and indexes have no such form.
@@ -85,14 +117,52 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
         if !table || HARMLESS.iter().any(|w| chunk.alters(w)) {
             return Ok(());
         }
+        if chunk.alters_storage() {
+            return Ok(());
+        }
+        // Views can have column defaults.
+        if chunk
+            .name_after("TABLE")
+            .is_some_and(|t| catalog.views.contains(&t))
+        {
+            return Ok(());
+        }
+        if chunk.alters(&["INHERIT"]) {
+            let parent = chunk
+                .name_after("INHERIT")
+                .and_then(|t| catalog.table_mut(&t));
+            parent.into_iter().for_each(|t| t.inherited = true);
+            return Ok(());
+        }
         chunk.cut_identity();
     }
+    chunk.cut_definition();
     let partitioned = chunk.cut_partitions();
     match chunk.parse()? {
         Statement::CreateTable(create) => {
             let name = last_name(&create.name);
             let mut table = read_table(&create, &POSTGRESQL)?;
             table.partitioned = partitioned;
+            // A dump lists only what the child adds.
+            for parent in create.inherits.iter().flatten() {
+                if let Some(parent) = catalog.table_mut(&last_name(parent)) {
+                    parent.inherited = true;
+                    let own: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+                    let more = parent.columns.iter().filter(|c| !own.contains(&c.name));
+                    table
+                        .columns
+                        .splice(0..0, more.cloned().collect::<Vec<_>>());
+                }
+            }
+            for c in &mut table.columns {
+                let domain = c
+                    .data_type
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or_default()
+                    .replace('"', "");
+                c.has_default |= catalog.defaulting.contains(&domain);
+            }
             if catalog.insert(name.clone(), table).is_some() {
                 return Err(format!("table `{name}` is defined twice"));
             }
@@ -144,7 +214,12 @@ fn change(table: &mut Table, name: &str, operation: &AlterTableOperation) -> Res
                 table.foreign_keys.push(read_foreign_key(k));
                 Ok(())
             }
-            TableConstraint::Check(_) | TableConstraint::Exclude(_) => Ok(()),
+            TableConstraint::Exclude(k) => {
+                let name = k.name.as_ref().map(|n| n.value.to_lowercase());
+                table.constraints.extend(name);
+                Ok(())
+            }
+            TableConstraint::Check(_) => Ok(()),
             other => Err(format!("constraint on `{name}` is not supported: {other}")),
         },
         AlterTableOperation::AlterColumn { column_name, op } => {
@@ -213,6 +288,7 @@ fn read_index(create: &ast::CreateIndex, table: &str, catalog: &Catalog) -> Inde
     let method = match &create.using {
         None | Some(ast::IndexType::BTree) => Method::Ordered,
         Some(ast::IndexType::Hash) => Method::Hash,
+        Some(ast::IndexType::BRIN) => Method::Block,
         Some(_) => Method::Search,
     };
     let mut parts = vec![];

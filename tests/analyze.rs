@@ -150,7 +150,6 @@ fn unsupported_input_is_reported() {
     for sql in [
         "truncate table users",
         "select row_number() over (order by id) from users",
-        "with x as (select 1) select * from x",
         "select missing from users",
         "select id from nowhere",
         "select from where",

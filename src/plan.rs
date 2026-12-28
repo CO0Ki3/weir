@@ -82,6 +82,14 @@ impl WriteKind {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Conflict {
+    /// The columns, and the condition of a partial index if one is meant.
+    Columns(Vec<String>, Option<Expr>),
+    Constraint(String),
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Write {
     pub kind: WriteKind,
     /// Changed tables, by name in the schema.
@@ -90,12 +98,14 @@ pub struct Write {
     pub columns: Vec<Expr>,
     /// Values per row of an INSERT, if that is known.
     pub width: Option<usize>,
-    /// Columns that ON CONFLICT names. They need a unique index.
-    pub conflict: Vec<String>,
+    /// What ON CONFLICT refers to. It needs a unique index.
+    pub conflict: Option<Conflict>,
     /// Columns that are given nothing but DEFAULT.
     pub defaulted: Vec<usize>,
     /// `INSERT IGNORE` fills in missing values.
     pub ignore: bool,
+    /// OVERRIDING lets an INSERT set an identity column.
+    pub overriding: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -103,6 +113,8 @@ pub struct Write {
 pub enum JoinKind {
     Inner,
     Left,
+    /// Keeps the unmatched rows of both sides.
+    Full,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,6 +195,8 @@ pub struct Item {
 #[serde(rename_all = "snake_case")]
 pub enum LiteralKind {
     Number,
+    /// A number in MySQL, a type of its own in PostgreSQL.
+    Boolean,
     String,
     Null,
     Other,
