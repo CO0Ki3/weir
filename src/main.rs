@@ -152,7 +152,7 @@ fn xml_files(
 /// Text of a file in UTF-8 or, if it says so, UTF-16.
 fn decoded(bytes: &[u8]) -> String {
     let wide = |read: fn([u8; 2]) -> u16| {
-        let units = bytes[2..].chunks_exact(2).map(|b| read([b[0], b[1]]));
+        let units = bytes[2..].as_chunks().0.iter().map(|b| read(*b));
         let text = String::from_utf16_lossy(&units.collect::<Vec<_>>());
         // The declaration names the old encoding.
         text.replacen("UTF-16", "UTF-8", 1)
