@@ -1,16 +1,21 @@
 use std::process::ExitCode;
 use weir::plan::Statement;
-use weir::{analyze, catalog::Catalog, diff, map, map::Map, mysql, print};
+use weir::{analyze, catalog::Catalog, collect, diff, map, map::Map, mysql, print};
 
 const USAGE: &str = "\
 usage: weir check --schema <schema.sql> [--json] <query.sql>...
        weir diff --before <schema.sql> --after <schema.sql> [--json|--mermaid] [query.sql]...
+       weir diff --before <schema.sql> --after <schema.sql>
+                 --before-queries <query.sql> --after-queries <query.sql> [--strict] [--json|--mermaid]
+       weir collect <general.log>...
        weir map --schema <schema.sql> [--mermaid] [query.sql]...
 
 A schema file holds CREATE TABLE statements or the output of mysqldump --no-data.
 Queries given to map add the relations that their joins suggest.
 
-diff exits with 1 if a query got worse. Any error exits with 2.";
+collect prints the distinct SELECT statements in a MySQL general log.
+
+diff exits with 1 if a query got worse, or with --strict if a new query has problems. Any error exits with 2.";
 
 /// Long chains of AND and OR nest deeply, so the work gets a roomy stack.
 const STACK: usize = 256 * 1024 * 1024;
@@ -36,6 +41,9 @@ struct Args {
     schema: Option<String>,
     before: Option<String>,
     after: Option<String>,
+    before_queries: Option<String>,
+    after_queries: Option<String>,
+    strict: bool,
     json: bool,
     mermaid: bool,
     files: Vec<String>,
@@ -55,6 +63,9 @@ fn run() -> Result<ExitCode, String> {
             ("check" | "map", "--schema") => parsed.schema = Some(value()?),
             ("diff", "--before") => parsed.before = Some(value()?),
             ("diff", "--after") => parsed.after = Some(value()?),
+            ("diff", "--before-queries") => parsed.before_queries = Some(value()?),
+            ("diff", "--after-queries") => parsed.after_queries = Some(value()?),
+            ("diff", "--strict") => parsed.strict = true,
             ("check" | "diff", "--json") => parsed.json = true,
             ("diff" | "map", "--mermaid") => parsed.mermaid = true,
             (_, "-h" | "--help") => {
@@ -67,13 +78,14 @@ fn run() -> Result<ExitCode, String> {
             _ => parsed.files.push(arg),
         }
     }
-    if parsed.files.is_empty() && command == "check" {
+    if parsed.files.is_empty() && matches!(command.as_str(), "check" | "collect") {
         return Err(format!("no query files\n{USAGE}"));
     }
     match command.as_str() {
         "check" => check(parsed),
         "diff" => compare(parsed),
         "map" => draw(parsed),
+        "collect" => collect(parsed),
         other => Err(format!("unknown command {other}\n{USAGE}")),
     }
 }
@@ -138,20 +150,85 @@ fn draw(args: Args) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn collect(args: Args) -> Result<ExitCode, String> {
+    // A log can hold binary values, which are not valid UTF-8.
+    let read = |path: &String| match std::fs::read(path) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) => Err(format!("{path}: {e}")),
+    };
+    let logs = args.files.iter().map(read).collect::<Result<Vec<_>, _>>()?;
+    let found = collect::collect(&logs);
+    for query in &found.queries {
+        println!("{query};\n");
+    }
+    eprintln!("{} distinct queries", found.queries.len());
+    if found.writes > 0 {
+        eprintln!(
+            "{} writes skipped, they are not supported yet",
+            found.writes
+        );
+    }
+    if found.unreadable > 0 {
+        eprintln!("{} statements could not be read", found.unreadable);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The start of a query, for a report.
+fn one_line(sql: &str) -> String {
+    let text = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.char_indices().nth(200) {
+        Some((end, _)) => format!("{} ...", &text[..end]),
+        None => text,
+    }
+}
+
 fn compare(args: Args) -> Result<ExitCode, String> {
     let before = load(args.before, "--before")?;
     let after = load(args.after, "--after")?;
-    let old = lower_all(&args.files, &before)?;
-    let new = lower_all(&args.files, &after)?;
     let schema = diff::schema_changes(&before, &after);
-    let queries: Vec<_> = old
-        .iter()
-        .zip(&new)
-        .map(|(old, new)| (&new.loc, diff::compare((old, &before), (new, &after))))
-        .filter(|(_, c)| !c.worse.is_empty() || !c.better.is_empty())
-        .collect();
+    let separate = match (&args.before_queries, &args.after_queries) {
+        (Some(old), Some(new)) if args.files.is_empty() => Some((old, new)),
+        (None, None) => None,
+        _ => {
+            return Err(format!(
+                "--before-queries and --after-queries go together and replace the file list\n{USAGE}"
+            ));
+        }
+    };
+    let (old, new) = match separate {
+        Some((old, new)) => (lower(old, &before)?, lower(new, &after)?),
+        None => (
+            lower_all(&args.files, &before)?,
+            lower_all(&args.files, &after)?,
+        ),
+    };
+    let mut queries = vec![];
+    let mut added = vec![];
+    for (i, statement) in new.iter().enumerate() {
+        let side = (statement, &after);
+        let found = match separate {
+            None => diff::Match::Same(&old[i]),
+            Some(_) => diff::find(statement, &old),
+        };
+        let change = match found {
+            diff::Match::Same(o) => diff::compare((o, &before), side),
+            diff::Match::Renewed(o) => diff::compare_rewritten((o, &before), side),
+            diff::Match::Added => {
+                let problems = diff::problems(side);
+                if !problems.is_empty() {
+                    added.push((statement, problems));
+                }
+                continue;
+            }
+        };
+        if !change.worse.is_empty() || !change.better.is_empty() {
+            queries.push((statement, change));
+        }
+    }
     let worse = queries.iter().filter(|(_, c)| !c.worse.is_empty()).count();
-    let code = ExitCode::from(u8::from(worse > 0));
+    let failed = worse > 0 || (args.strict && !added.is_empty());
+    let code = ExitCode::from(u8::from(failed));
 
     if args.mermaid {
         let maps = (Map::new(&before, &old), Map::new(&after, &new));
@@ -161,9 +238,16 @@ fn compare(args: Args) -> Result<ExitCode, String> {
     if args.json {
         let queries: Vec<_> = queries
             .iter()
-            .map(|(loc, change)| serde_json::json!({ "loc": loc, "change": change }))
+            .map(|(s, change)| serde_json::json!({ "loc": s.loc, "sql": s.sql, "change": change }))
             .collect();
-        print_json(&serde_json::json!({ "schema": schema, "queries": queries }))?;
+        print_json(&serde_json::json!({
+            "schema": schema,
+            "queries": queries,
+            "added": added
+                .iter()
+                .map(|(s, problems)| serde_json::json!({ "loc": s.loc, "sql": s.sql, "problems": problems }))
+                .collect::<Vec<_>>(),
+        }))?;
         return Ok(code);
     }
     if !schema.is_empty() {
@@ -174,18 +258,26 @@ fn compare(args: Args) -> Result<ExitCode, String> {
             .for_each(|c| println!("  {c}"));
         println!();
     }
-    for (loc, change) in &queries {
+    for (statement, change) in &queries {
+        let loc = &statement.loc;
         let verdict = if change.worse.is_empty() {
             "got better"
         } else {
             "got worse"
         };
         println!("{}:{} {verdict}", loc.file, loc.line);
+        println!("  {}", one_line(&statement.sql));
         change.schema.iter().for_each(|s| println!("  {s}"));
         change.worse.iter().for_each(|d| print!("+ {d}"));
         for d in &change.better {
             println!("- fixed[{}]: {}", d.code, d.message);
         }
+        println!();
+    }
+    for (statement, problems) in &added {
+        println!("{}:{} is new", statement.loc.file, statement.loc.line);
+        println!("  {}", one_line(&statement.sql));
+        problems.iter().for_each(|d| print!("+ {d}"));
         println!();
     }
     println!("{} queries compared, {worse} got worse", new.len());

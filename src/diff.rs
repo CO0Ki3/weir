@@ -73,6 +73,50 @@ pub fn compare(before: Side, after: Side) -> Change {
     }
 }
 
+/// Which old query each new query is compared with.
+pub enum Match<'a> {
+    /// The same query up to its values.
+    Same(&'a Statement),
+    /// Another query under the same name.
+    Renewed(&'a Statement),
+    Added,
+}
+
+pub fn find<'a>(new: &Statement, old: &'a [Statement]) -> Match<'a> {
+    if let Some(same) = old.iter().find(|o| o.fingerprint == new.fingerprint) {
+        return Match::Same(same);
+    }
+    let named = new
+        .name
+        .as_ref()
+        .and_then(|n| old.iter().find(|o| o.name.as_ref() == Some(n)));
+    named.map_or(Match::Added, Match::Renewed)
+}
+
+/// Problems of a rewritten query that its old version did not have. Tables and
+/// aliases may differ, so only the kind of problem is compared.
+pub fn compare_rewritten(before: Side, after: Side) -> Change {
+    let (old, new) = (problems(before), problems(after));
+    let without = |a: &[Diagnostic], b: &[Diagnostic]| -> Vec<Diagnostic> {
+        a.iter()
+            .filter(|d| b.iter().all(|o| o.code != d.code))
+            .cloned()
+            .collect()
+    };
+    Change {
+        worse: without(&new, &old),
+        better: without(&old, &new),
+        schema: vec![],
+    }
+}
+
+/// What a query without an old version is reported for.
+pub fn problems((statement, catalog): Side) -> Vec<Diagnostic> {
+    let mut found = analyze(statement, catalog);
+    found.retain(|d| d.severity != Severity::Info && !ADVICE.contains(&d.code));
+    found
+}
+
 fn blocks((statement, catalog): Side) -> Vec<Block> {
     let relations = &statement.relations;
     access::of_statement(statement, &Context { catalog, relations })

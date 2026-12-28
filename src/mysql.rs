@@ -5,7 +5,7 @@ use crate::plan::*;
 use sqlparser::ast::{self, BinaryOperator as Bin, SetExpr, TableFactor, UnaryOperator};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
 
 const DIALECT: MySqlDialect = MySqlDialect {};
 
@@ -140,7 +140,81 @@ impl Chunk {
         names
     }
 
-    fn text(&self) -> String {
+    pub fn has_word(&self, word: &str) -> bool {
+        self.words().any(|(_, w)| w == word)
+    }
+
+    /// Every word of the statement, quoted or not, in lower case.
+    pub fn names(&self) -> Vec<String> {
+        let words = self.tokens.iter().filter_map(|t| match &t.token {
+            Token::Word(w) => Some(w.value.to_lowercase()),
+            _ => None,
+        });
+        words.collect()
+    }
+
+    /// The name from a `-- name: recent_orders` or `/* name: ... */` comment.
+    fn name(&self) -> Option<String> {
+        self.tokens.iter().find_map(|t| {
+            let comment = match &t.token {
+                Token::Whitespace(Whitespace::SingleLineComment { comment, .. }) => comment,
+                Token::Whitespace(Whitespace::MultiLineComment(comment)) => comment,
+                _ => return None,
+            };
+            Some(comment.trim().strip_prefix("name:")?.trim().to_string())
+        })
+    }
+
+    /// The statement without the parts that do not matter to a plan: values,
+    /// letter case, spacing, comments, and the length of value lists.
+    pub fn fingerprint(&self) -> String {
+        let mut out: Vec<String> = vec![];
+        // `ORDER BY 1` is a column position, not a value.
+        let mut positions = false;
+        for t in &self.tokens {
+            let word = match &t.token {
+                Token::Whitespace(Whitespace::MultiLineComment(c)) if c.starts_with('+') => {
+                    format!("/*{c}*/")
+                }
+                Token::Whitespace(_) | Token::EOF => continue,
+                Token::Word(w) if w.quote_style.is_none() || w.quote_style == Some('`') => {
+                    let word = w.value.to_lowercase();
+                    match word.as_str() {
+                        "by" => positions = true,
+                        "limit" | "having" | "order" | "union" => positions = false,
+                        _ => {}
+                    }
+                    word
+                }
+                Token::Number(..) if !positions => "?".into(),
+                Token::Placeholder(_) => "?".into(),
+                Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => {
+                    // Whether a pattern starts with a wildcard decides if an index helps.
+                    let pattern = out.last().is_some_and(|w| w == "like");
+                    if pattern && s.starts_with(['%', '_']) {
+                        "?%"
+                    } else {
+                        "?"
+                    }
+                    .into()
+                }
+                Token::RParen => {
+                    positions = false;
+                    ")".into()
+                }
+                other => other.to_string(),
+            };
+            let repeats = word == "?" && out.ends_with(&["?".into(), ",".into()]) && in_list(&out);
+            if repeats {
+                out.pop();
+            } else {
+                out.push(word);
+            }
+        }
+        out.join(" ")
+    }
+
+    pub fn text(&self) -> String {
         self.tokens
             .iter()
             .map(|t| t.token.to_string())
@@ -187,6 +261,8 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 line: chunk.line,
             };
             let text = chunk.text();
+            let (name, fingerprint) = (chunk.name(), chunk.fingerprint());
+            let sql = text.clone();
             let mut lower = Lower {
                 catalog,
                 relations: vec![],
@@ -200,6 +276,9 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
             };
             Statement {
                 loc,
+                name,
+                fingerprint,
+                sql,
                 relations: lower.relations,
                 root,
                 ignored: lower.ignored,
@@ -218,6 +297,12 @@ pub fn lower_expression(expr: &ast::Expr, table: &str, catalog: &Catalog) -> Exp
     };
     lower.relation(table.to_string(), Some(table.to_string()));
     lower.expr(expr)
+}
+
+/// True if the last open parenthesis belongs to `IN (...)`.
+fn in_list(words: &[String]) -> bool {
+    let open = words.iter().rposition(|w| w == "(");
+    open.is_some_and(|i| i > 0 && words[i - 1] == "in")
 }
 
 fn unknown_op(reason: &str, sql: impl ToString) -> Op {
