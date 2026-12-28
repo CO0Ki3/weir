@@ -157,7 +157,8 @@ jobs:
         run: grep -qE "from (app.rb|App.java):" "$RUNNER_TEMP/weir-report.txt"
       # The branch also loads the orders of each user one by one.
       - if: matrix.app == 'sqlalchemy' && matrix.database != 'oracle'
-        run: grep -qF "warning[repeated-query]: runs 4 times in a row" "$RUNNER_TEMP/weir-report.txt"
+        run: |
+          grep -qF "warning[repeated-query]: runs 4 times in a row" "$RUNNER_TEMP/weir-report.txt"
       # The mappers alone lead to the same finding, without a log.
       - if: matrix.app == 'mybatis'
         run: |
