@@ -1,0 +1,75 @@
+# Roadmap
+
+Weir should answer two questions in a pull request: **how does the database
+structure change, and which queries get worse because of it?**
+
+```
+base:   migrations -> empty MySQL -> schema map --+
+                                                  +--> schema diff --> affected queries
+branch: migrations -> empty MySQL -> schema map --+
+```
+
+## Status
+
+| Part | State |
+|---|---|
+| Analyze queries against one schema | Done |
+| Compare the same queries across two schemas | In review, #1 |
+| Load partitioned tables and invisible indexes | Planned, #2 |
+| Schema map | Planned, #5 |
+| Compare changed queries, not only changed schemas | Planned, #3 |
+| Collect queries from an application | Not designed |
+| Row counts from production | Not designed |
+
+## Schema map
+
+A schema map is the structure of one database, written to a file:
+
+- tables, columns, types, collations, and nullability
+- primary keys, unique keys, and indexes, with column order and direction
+- relations between tables
+
+Relations come from foreign keys. Many databases do not declare them, so joins
+in the queries can suggest more. The map marks those as inferred, because a join
+does not prove a relation.
+
+The map holds structure only, never rows, so it is safe to keep as a CI artifact.
+
+### Where it comes from
+
+The pull request job starts an empty MySQL, applies the branch's migrations, and
+reads the result. This works with any migration tool and needs no access to a
+real database. `SHOW CREATE TABLE` output already loads today; what is missing is
+reading it from a running server, and keeping foreign keys.
+
+## Baseline
+
+A map means little alone. It is compared with a baseline:
+
+| Baseline | Shows |
+|---|---|
+| The commit the branch started from | What this pull request changes |
+| Production | Drift, such as an index someone added by hand |
+
+The first one decides whether the check fails. It is built in the same job, by
+running the migrations of that commit against a second empty MySQL. The latest
+`main` would not do: other people's merges would show up as changes in this pull
+request.
+
+The production baseline is optional and only informs. It needs a schema dump
+from someone with access, and no connection from CI.
+
+## Report
+
+The pull request comment shows only what changed:
+
+1. A diagram of the changed tables and their direct neighbors.
+2. The list of added, dropped, and changed columns, indexes, and relations.
+3. The queries that get worse, each next to the change that causes it.
+
+## Open questions
+
+- How to collect queries from an ORM. Recording the SQL that tests run, with the
+  call stack, avoids parsing application code but misses untested queries.
+- Whether to read row counts. Without them a full scan of a 100-row table looks
+  as bad as one of 10 million rows.
