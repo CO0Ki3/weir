@@ -883,6 +883,7 @@ pub fn lower_script(sql: &str, file: &str, catalog: &Catalog) -> Result<Vec<Stat
                 windows: vec![],
                 views: vec![],
                 open_views: vec![],
+                recursions: vec![],
                 last_scope: vec![],
             };
             let mut write = None;
@@ -976,6 +977,7 @@ fn new_lower(catalog: &Catalog) -> Lower<'_> {
         windows: vec![],
         views: vec![],
         open_views: vec![],
+        recursions: vec![],
         last_scope: vec![],
     }
 }
@@ -1034,6 +1036,8 @@ struct Lower<'a> {
     common: BTreeSet<(RelId, String)>,
     /// Views that were expanded, with the relations each brought.
     views: Vec<(String, std::ops::Range<usize>)>,
+    /// Recursive CTEs being lowered right now, innermost last.
+    recursions: Vec<Recursion>,
     /// Views being expanded right now, to stop if one leads to itself.
     open_views: Vec<String>,
     /// `WINDOW w AS (...)` of the query being lowered.
@@ -1052,6 +1056,17 @@ struct Cte {
     uses: usize,
     /// Queries around the WITH clause. The CTE does not see those further in.
     depth: usize,
+}
+
+struct Recursion {
+    /// Its place among the CTEs in reach.
+    at: usize,
+    /// Number of queries around the one that defines it.
+    depth: usize,
+    /// Its columns, known once the first part is.
+    columns: Option<Vec<String>>,
+    /// Whether it did read itself.
+    used: bool,
 }
 
 /// CTEs that use each other twice double the plan with every step.
@@ -1963,6 +1978,7 @@ impl Lower<'_> {
             distinct: false,
             materialized: false,
             fence: true,
+            recursive: false,
         }
     }
 
@@ -1976,9 +1992,11 @@ impl Lower<'_> {
         self.open_views.push(name.to_string());
         let scopes = std::mem::take(&mut self.scopes);
         let ctes = std::mem::take(&mut self.ctes);
+        let recursions = std::mem::take(&mut self.recursions);
         let body = self.query(query);
         self.scopes = scopes;
         self.ctes = ctes;
+        self.recursions = recursions;
         self.open_views.pop();
         Some(body)
     }
@@ -2139,6 +2157,7 @@ impl Lower<'_> {
                 distinct: false,
                 materialized: !self.catalog.rules.derived_streams,
                 fence: false,
+                recursive: false,
             },
         }
     }
@@ -2148,6 +2167,12 @@ impl Lower<'_> {
         let mut branches = vec![];
         let mut open = vec![&*query.body];
         while let Some(part) = open.pop() {
+            if let ([first], Some(r)) = (branches.as_slice(), self.recursions.last_mut())
+                && r.depth + 1 == self.scopes.len()
+                && r.columns.is_none()
+            {
+                r.columns = output_names(first);
+            }
             match part {
                 SetExpr::SetOperation {
                     left,
@@ -2188,6 +2213,7 @@ impl Lower<'_> {
                 distinct,
                 materialized: false,
                 fence: false,
+                recursive: false,
             };
         };
         let items: Vec<Item> = names
@@ -2206,6 +2232,7 @@ impl Lower<'_> {
             distinct,
             materialized: false,
             fence: false,
+            recursive: false,
         };
         let Some(sort) = self.sort_keys(query, &items) else {
             return unknown_op("ORDER BY ALL is not MySQL", query);
@@ -2240,27 +2267,61 @@ impl Lower<'_> {
                 if let Some(alias) = alias {
                     label.name = alias.name.clone();
                 }
+                if let Some(r) = self.recursions.iter_mut().find(|r| r.at == at) {
+                    r.used = true;
+                    let columns = r.columns.clone();
+                    let rel = self.relation(label.name.value.to_lowercase(), None);
+                    self.relations[rel.0].columns = columns;
+                    return Op::Derived {
+                        rel,
+                        queries: vec![],
+                        distinct: false,
+                        materialized: false,
+                        fence: true,
+                        recursive: true,
+                    };
+                }
                 let text = cte.query.to_string().to_lowercase();
                 // Without RECURSIVE its own name means a table or an earlier CTE.
-                let recursive = recursive
+                let keyword = !self.catalog.rules.is_sqlserver() && !self.catalog.rules.is_sqlite();
+                let recursive = (recursive || !keyword)
                     && text
                         .split(|c: char| !c.is_alphanumeric() && c != '_')
                         .any(|w| w == name);
-                if recursive || self.relations.len() > MAX_RELATIONS {
+                if self.relations.len() > MAX_RELATIONS {
                     let rel = self.relation(label.name.value.to_lowercase(), None);
                     return Op::Unknown {
-                        reason: format!("recursive or very large CTE `{name}` is not supported"),
+                        reason: format!("very large CTE `{name}` is not supported"),
                         sql: cte.to_string(),
                         rel: Some(rel),
                     };
                 }
-                // A CTE sees only those defined before it.
-                let later = self.ctes.split_off(at);
+                // A CTE sees only those defined before it, and itself if it may.
+                let later = self.ctes.split_off(at + usize::from(recursive));
                 let start = self.relations.len();
                 let nearer = self.scopes.split_off(depth);
-                let body = self.query(&cte.query);
+                if recursive {
+                    let columns = cte
+                        .alias
+                        .columns
+                        .iter()
+                        .map(|c| c.name.value.to_lowercase());
+                    let columns: Vec<String> = columns.collect();
+                    self.recursions.push(Recursion {
+                        at,
+                        depth,
+                        columns: (!columns.is_empty()).then_some(columns),
+                        used: false,
+                    });
+                }
+                let mut body = self.query(&cte.query);
+                let recursive = recursive && self.recursions.pop().is_some_and(|r| r.used);
+                if recursive {
+                    mark_recursive(&mut body);
+                }
                 self.scopes.extend(nearer);
-                let fenced = self.is_fenced(&cte, uses);
+                // Conditions from outside would end the recursion too early.
+                let fenced = recursive || self.is_fenced(&cte, uses);
                 let mut op = self.place(body, &label, false, joined, fenced);
                 if let (true, Op::Derived { fence, .. }) = (fenced, &mut op) {
                     *fence = true;
@@ -3200,6 +3261,17 @@ fn is_read_only(op: &Op, kind: WriteKind, rules: &Rules) -> bool {
         }
     });
     found
+}
+
+/// Marks the union that a recursive CTE consists of.
+fn mark_recursive(op: &mut Op) {
+    match op {
+        Op::Project { input, .. } | Op::Limit { input, .. } | Op::Sort { input, .. } => {
+            mark_recursive(input)
+        }
+        Op::Derived { recursive, .. } => *recursive = true,
+        _ => {}
+    }
 }
 
 /// Puts a projection on top, unless there is nothing to project.

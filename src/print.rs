@@ -187,6 +187,7 @@ impl Printer<'_> {
                 queries,
                 distinct,
                 materialized,
+                recursive,
                 ..
             } => {
                 let mut names = vec![];
@@ -200,10 +201,11 @@ impl Printer<'_> {
                     self.line("}");
                     names.push(name);
                 }
-                let mut kind = String::from(if queries.len() > 1 {
-                    "union"
-                } else {
-                    "derived"
+                let mut kind = String::from(match queries.len() {
+                    0 => "previous round",
+                    1 => "derived",
+                    _ if *recursive => "recursive union",
+                    _ => "union",
                 });
                 if *distinct {
                     kind.push_str(" distinct");
@@ -212,7 +214,8 @@ impl Printer<'_> {
                     kind.push_str(" materialized");
                 }
                 let name = &self.relations[rel.0].name;
-                format!("{kind} {} as {name}", names.join(", "))
+                let names: String = names.iter().map(|n| format!(" {n},")).collect();
+                format!("{kind}{} as {name}", names.trim_end_matches(','))
             }
             Op::Values { values } => format!("values [{}]", self.list(values)),
             Op::Unknown { reason, rel, .. } => {

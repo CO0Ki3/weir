@@ -110,5 +110,11 @@ table with its own indexes: a materialized view of PostgreSQL and an indexed vie
 SQL Server. The planner of SQL Server may still go to the tables behind an indexed
 view, which depends on the edition.
 
+Every round of a recursive CTE looks up what follows the round before, so the column
+it joins by needs an index on all five. A `LIMIT` around it ends the recursion early
+on PostgreSQL, SQL Server and SQLite, while MySQL and MariaDB build all of it first.
+Only SQL Server takes conditions from outside into the first part, and only on columns
+that every round passes on unchanged; Weir does not count on that.
+
 An answer for one is often wrong for the other, so these rules are kept in one
 place per database, and each has to be confirmed on a real server.

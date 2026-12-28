@@ -26,7 +26,7 @@ the SQL that reached it.
 | Run on pull requests | Done |
 | Other databases and ORMs | See [the support plan](support.md) |
 | Analyze UPDATE, DELETE and INSERT | Done |
-| Derived tables, UNION and common table expressions | Done, except recursive ones |
+| Derived tables, UNION and common table expressions | Done, recursive ones too |
 | Window functions | Done |
 | Views | Done |
 | Row counts from production | Not designed |

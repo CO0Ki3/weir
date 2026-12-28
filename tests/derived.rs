@@ -94,7 +94,7 @@ fn common_table_expressions() {
     let sql = "with a (x) as (select status from orders where status = 1), b as (select x from a) select x from b";
     assert_eq!(codes(sql), ["full-scan"]);
     let sql = "with recursive t as (select 1 n union all select n + 1 from t where n < 5) select n from t";
-    assert!(codes(sql).contains(&"not-understood"));
+    assert!(!codes(sql).contains(&"not-understood"), "{:?}", codes(sql));
 }
 
 #[test]

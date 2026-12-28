@@ -162,6 +162,7 @@ its expected output.
 | `index-lost` | Only from `diff`: an index the query could seek on is gone |
 | `missing-value` | `INSERT` that leaves out a required column or has the wrong number of values |
 | `generated-column` | A write that gives a value to a generated column |
+| `read-only-view` | A write through a view that the database does not write to, such as one with `DISTINCT` |
 | `missing-index` | An index hint or `ON CONFLICT` refers to an index that does not exist |
 | `converted-column` | A comparison with another type that keeps the index of the column from being used |
 | `type-mismatch` | PostgreSQL has no operator between the types compared |

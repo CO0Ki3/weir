@@ -1156,6 +1156,7 @@ impl Reporter<'_> {
                 queries,
                 materialized,
                 distinct,
+                recursive,
                 ..
             } = op
             else {
@@ -1163,7 +1164,8 @@ impl Reporter<'_> {
             };
             if !materialized {
                 // The branches of a UNION, or a subquery that streams.
-                if *distinct && !self.cx.catalog.rules.union_stops_early {
+                // A recursion compares each round with those before it.
+                if *distinct && !recursive && !self.cx.catalog.rules.union_stops_early {
                     reason = Some("UNION reads everything to remove duplicates".into());
                 }
                 if self.cx.catalog.rules.derived_streams {

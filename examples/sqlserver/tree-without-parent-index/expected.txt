@@ -1,0 +1,10 @@
+schema changes
+  index categories.idx_parent (parent_id) was dropped
+
+query.sql:3 got worse
+  with tree as ( select id, name from categories where id = 1 union all select c.id, c.name from categories c join tree on c.parent_id = tree.id ) select id, name from tree
+  index categories.idx_parent (parent_id) was dropped
++ warning[full-scan]: no index can narrow the read of `c`
+  - no index narrows the first read by: c.parent_id
+
+1 queries compared, 1 got worse

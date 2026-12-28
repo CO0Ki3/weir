@@ -179,6 +179,9 @@ pub enum Op {
         materialized: bool,
         /// Conditions from outside do not get in.
         fence: bool,
+        /// Its last queries read what the round before gave. Without any query,
+        /// it is that round.
+        recursive: bool,
     },
     /// Rows written out in the statement. Nothing is read.
     Values {
