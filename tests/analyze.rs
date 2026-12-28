@@ -168,7 +168,7 @@ fn or_on_one_column_is_fine() {
 fn unsupported_input_is_reported() {
     for sql in [
         "truncate table users",
-        "select id from users union select id from orders",
+        "select row_number() over (order by id) from users",
         "with x as (select 1) select * from x",
         "select missing from users",
         "select id from nowhere",
@@ -225,4 +225,17 @@ fn a_table_reached_through_a_join_is_not_a_full_scan() {
 fn comparing_text_with_a_number_loses_the_index() {
     assert_eq!(codes("select id from users where email = 5"), ["full-scan"]);
     assert!(codes("select id from users where email = '5'").is_empty());
+}
+
+#[test]
+fn distinct_stops_early_and_group_by_does_not() {
+    assert!(codes("select distinct amount from orders limit 5").is_empty());
+    assert_eq!(
+        codes("select distinct amount from orders order by amount limit 5"),
+        ["limit-not-bounding"]
+    );
+    assert_eq!(
+        codes("select amount from orders group by amount limit 5"),
+        ["limit-not-bounding"]
+    );
 }

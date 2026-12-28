@@ -14,6 +14,8 @@ pub struct Relation {
     pub name: String,
     /// `None` when the source is something the plan does not model, such as a derived table.
     pub table: Option<String>,
+    /// Output columns of a derived table or union, where known.
+    pub columns: Option<Vec<String>>,
     /// Indexes named in `USE`, `FORCE` or `IGNORE INDEX`.
     pub index_hints: Vec<String>,
 }
@@ -127,6 +129,17 @@ pub enum Op {
     Project {
         input: Box<Op>,
         items: Vec<Item>,
+    },
+    /// The result of other queries: a derived table, a CTE, or a union. Each
+    /// query is a block of its own. Derived tables that MySQL merges into the
+    /// outer query do not appear here, since lowering merges them too.
+    Derived {
+        rel: RelId,
+        queries: Vec<Op>,
+        /// Duplicates are removed across the queries.
+        distinct: bool,
+        /// Built in full before the first row is used.
+        materialized: bool,
     },
     /// Rows written out in the statement. Nothing is read.
     Values {
@@ -291,6 +304,33 @@ impl Expr {
         }
     }
 
+    fn children_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            Expr::Column(_) | Expr::Literal { .. } | Expr::Param { .. } => vec![],
+            Expr::Scalar { .. } | Expr::Exists { .. } | Expr::Unknown { .. } => vec![],
+            Expr::Compare { left, right, .. } => vec![left, right],
+            Expr::And { args } | Expr::Or { args } => args.iter_mut().collect(),
+            Expr::Call { args, .. } | Expr::Aggregate { args, .. } => args.iter_mut().collect(),
+            Expr::Not { arg } | Expr::IsNull { arg } | Expr::InQuery { arg, .. } => vec![arg],
+            Expr::InList { arg, list } => std::iter::once(&mut **arg).chain(list).collect(),
+            Expr::Between { arg, low, high } => vec![arg, low, high],
+            Expr::Like { arg, pattern } | Expr::Regexp { arg, pattern } => vec![arg, pattern],
+        }
+    }
+
+    /// Replaces every column, outside subqueries, for which `with` has a value.
+    pub fn replace_columns(&mut self, with: &dyn Fn(&ColumnRef) -> Option<Expr>) {
+        if let Expr::Column(c) = self {
+            if let Some(new) = with(c) {
+                *self = new;
+            }
+            return;
+        }
+        for child in self.children_mut() {
+            child.replace_columns(with);
+        }
+    }
+
     pub fn subquery(&self) -> Option<&Op> {
         match self {
             Expr::Scalar { query } | Expr::Exists { query } | Expr::InQuery { query, .. } => {
@@ -345,7 +385,7 @@ impl Expr {
 impl Op {
     pub fn inputs(&self) -> Vec<&Op> {
         match self {
-            Op::Scan { .. } | Op::Values { .. } | Op::Unknown { .. } => vec![],
+            Op::Scan { .. } | Op::Values { .. } | Op::Unknown { .. } | Op::Derived { .. } => vec![],
             Op::Join { left, right, .. } => vec![left, right],
             Op::Filter { input, .. }
             | Op::Aggregate { input, .. }
@@ -357,7 +397,7 @@ impl Op {
 
     pub fn exprs(&self) -> Vec<&Expr> {
         match self {
-            Op::Scan { .. } | Op::Unknown { .. } => vec![],
+            Op::Scan { .. } | Op::Unknown { .. } | Op::Derived { .. } => vec![],
             Op::Values { values } => values.iter().collect(),
             Op::Filter { predicate, .. } => vec![predicate],
             Op::Join { on, .. } => on.iter().collect(),
@@ -378,6 +418,14 @@ impl Op {
         }
     }
 
+    /// The queries behind a derived table. `walk` does not enter them.
+    pub fn derived(&self) -> &[Op] {
+        match self {
+            Op::Derived { queries, .. } => queries,
+            _ => &[],
+        }
+    }
+
     /// The FROM/WHERE part of a query, below grouping, sorting and limiting.
     pub fn source(&self) -> &Op {
         match self {
@@ -388,6 +436,25 @@ impl Op {
             // HAVING
             Op::Filter { input, .. } if input.is_grouped() => input.source(),
             other => other,
+        }
+    }
+
+    pub fn source_mut(&mut self) -> &mut Op {
+        let deeper = match self {
+            Op::Filter { input, .. } => input.is_grouped(),
+            Op::Project { .. } | Op::Limit { .. } | Op::Sort { .. } | Op::Aggregate { .. } => true,
+            _ => false,
+        };
+        if !deeper {
+            return self;
+        }
+        match self {
+            Op::Project { input, .. }
+            | Op::Limit { input, .. }
+            | Op::Sort { input, .. }
+            | Op::Aggregate { input, .. }
+            | Op::Filter { input, .. } => input.source_mut(),
+            _ => unreachable!("only the operators above lie on top of a source"),
         }
     }
 
@@ -403,7 +470,7 @@ impl Op {
     pub fn relations(&self) -> BTreeSet<RelId> {
         let mut found = BTreeSet::new();
         self.walk(&mut |op| match op {
-            Op::Scan { rel } | Op::Unknown { rel: Some(rel), .. } => {
+            Op::Scan { rel } | Op::Derived { rel, .. } | Op::Unknown { rel: Some(rel), .. } => {
                 found.insert(*rel);
             }
             _ => {}
@@ -416,6 +483,10 @@ impl Op {
         let own = self.relations();
         let mut found = BTreeSet::new();
         self.walk(&mut |op| {
+            for query in op.derived() {
+                let outer = query.outer_columns();
+                found.extend(outer.into_iter().filter(|c| !own.contains(&c.rel)));
+            }
             for expr in op.exprs() {
                 found.extend(expr.columns().into_iter().filter(|c| !own.contains(&c.rel)));
             }
@@ -426,7 +497,9 @@ impl Op {
     pub fn has_unknown(&self) -> bool {
         let mut found = false;
         self.walk(&mut |op| {
-            found |= matches!(op, Op::Unknown { .. }) || op.exprs().iter().any(|e| e.has_unknown());
+            found |= matches!(op, Op::Unknown { .. })
+                || op.exprs().iter().any(|e| e.has_unknown())
+                || op.derived().iter().any(Op::has_unknown);
         });
         found
     }

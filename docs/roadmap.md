@@ -26,7 +26,7 @@ the SQL that reached it.
 | Run on pull requests | Done |
 | Other databases than MySQL | Planned, #14 |
 | Analyze UPDATE, DELETE and INSERT | Done |
-| Derived tables, UNION and common table expressions | Planned, #13 |
+| Derived tables, UNION and common table expressions | Done, except recursive ones |
 | Row counts from production | Not designed |
 
 ## Schema map

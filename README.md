@@ -155,9 +155,8 @@ enough matches.
 
 ## Not supported yet
 
-`UNION`, common table expressions, derived tables, window functions,
-views, and schemas given as migrations. Run the migrations against an empty MySQL
-and dump the result instead. Two databases that share a table name cannot be
+Recursive common table expressions, window functions, views, and schemas given as
+migrations. Run the migrations against an empty MySQL and dump the result instead. Two databases that share a table name cannot be
 loaded together. A partitioned table loads, but the extra cost of a lookup that
 has to try every partition is not considered.
 

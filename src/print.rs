@@ -40,6 +40,7 @@ pub fn key(expr: &Expr) -> String {
     let blank = Relation {
         name: String::new(),
         table: None,
+        columns: None,
         index_hints: vec![],
     };
     self::expr(expr, &vec![blank; last + 1])
@@ -170,11 +171,44 @@ impl Printer<'_> {
                 let items: Vec<String> = items
                     .iter()
                     .map(|i| {
-                        let alias = i.name.as_ref().map(|n| format!(" as {n}"));
+                        let own = i.expr.as_column().map(|c| &c.name);
+                        let alias = i.name.as_ref().filter(|n| Some(*n) != own);
+                        let alias = alias.map(|n| format!(" as {n}"));
                         format!("{}{}", self.expr(&i.expr), alias.unwrap_or_default())
                     })
                     .collect();
                 format!("project {input}, [{}]", items.join(", "))
+            }
+            Op::Derived {
+                rel,
+                queries,
+                distinct,
+                materialized,
+            } => {
+                let mut names = vec![];
+                for query in queries {
+                    let name = format!("$q{}", self.queries);
+                    self.queries += 1;
+                    self.line(&format!("{name} = query {{"));
+                    self.depth += 1;
+                    self.op(query);
+                    self.depth -= 1;
+                    self.line("}");
+                    names.push(name);
+                }
+                let mut kind = String::from(if queries.len() > 1 {
+                    "union"
+                } else {
+                    "derived"
+                });
+                if *distinct {
+                    kind.push_str(" distinct");
+                }
+                if *materialized {
+                    kind.push_str(" materialized");
+                }
+                let name = &self.relations[rel.0].name;
+                format!("{kind} {} as {name}", names.join(", "))
             }
             Op::Values { values } => format!("values [{}]", self.list(values)),
             Op::Unknown { reason, rel, .. } => {

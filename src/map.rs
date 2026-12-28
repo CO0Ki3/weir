@@ -255,28 +255,32 @@ fn joins(statement: &Statement, catalog: &Catalog) -> Vec<((String, String), (St
         Some((statement.relations[c.rel.0].table.clone()?, c.name.clone()))
     };
     let mut found = vec![];
-    statement.root.walk(&mut |op| {
-        for expr in op.exprs() {
-            expr.walk_deep(&mut |e| {
-                let Expr::Compare {
-                    op: CompareOp::Eq,
-                    left,
-                    right,
-                } = e
-                else {
-                    return;
-                };
-                let (Some(l), Some(r)) = (left.as_column(), right.as_column()) else {
-                    return;
-                };
-                if l.rel == r.rel || is_key(l) == is_key(r) {
-                    return;
-                }
-                let (from, to) = if is_key(r) { (l, r) } else { (r, l) };
-                found.extend(end(from).zip(end(to)));
-            });
-        }
-    });
+    let mut blocks = vec![&statement.root];
+    while let Some(block) = blocks.pop() {
+        block.walk(&mut |op| {
+            blocks.extend(op.derived());
+            for expr in op.exprs() {
+                expr.walk_deep(&mut |e| {
+                    let Expr::Compare {
+                        op: CompareOp::Eq,
+                        left,
+                        right,
+                    } = e
+                    else {
+                        return;
+                    };
+                    let (Some(l), Some(r)) = (left.as_column(), right.as_column()) else {
+                        return;
+                    };
+                    if l.rel == r.rel || is_key(l) == is_key(r) {
+                        return;
+                    }
+                    let (from, to) = if is_key(r) { (l, r) } else { (r, l) };
+                    found.extend(end(from).zip(end(to)));
+                });
+            }
+        });
+    }
     found
 }
 
