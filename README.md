@@ -368,6 +368,8 @@ No warning means that nothing on this list was found. It does not mean the query
 is fast: a selective-looking plan can still read many rows before it finds
 enough matches.
 
+Query files and the JSON output are described in [docs/queries.md](docs/queries.md).
+
 ## Design
 
 - The plan is logical. It records what a query computes; indexes and MySQL's
@@ -390,6 +392,7 @@ enough matches.
 `cargo test` needs nothing else. The fuzzers in `scripts` compare what Weir says with
 what a real server does, on random queries, schema changes and migrations. See their
 headers for setup. CI runs them for every database.
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to report or fix a wrong warning.
 
 ## License
 
