@@ -3,6 +3,9 @@ on:
   push:
     branches: [master]
   pull_request:
+  # New releases of the databases can change what is true.
+  schedule:
+    - cron: "17 3 * * 1"
 permissions:
   contents: read
 jobs:
@@ -10,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # In the version that `rust-toolchain` asks for.
+      - run: rustup component add clippy rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
@@ -41,7 +46,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - if: matrix.server
-        run: docker run -d --rm ${{ matrix.server }}
+        # Docker Hub refuses a pull now and then.
+        run: for wait in 10 30 0; do docker run -d --rm ${{ matrix.server }} && exit; sleep $wait; done; exit 1
       - if: matrix.server
         run: timeout 240 bash -c 'until ${{ matrix.ready }}; do sleep 1; done'
       - run: python3 scripts/${{ matrix.script }} --count 1500

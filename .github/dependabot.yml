@@ -1,0 +1,55 @@
+version: 2
+
+# One pull request a month for the example applications, whatever they are written in.
+multi-ecosystem-groups:
+  apps:
+    schedule:
+      interval: monthly
+
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      crates:
+        patterns: ["*"]
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: monthly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directories: ["/examples/apps/*"]
+    patterns: ["*"]
+    multi-ecosystem-group: apps
+  - package-ecosystem: pip
+    directories: ["/examples/apps/django", "/examples/apps/sqlalchemy"]
+    patterns: ["*"]
+    multi-ecosystem-group: apps
+  - package-ecosystem: bundler
+    directories: ["/examples/apps/activerecord"]
+    patterns: ["*"]
+    multi-ecosystem-group: apps
+  - package-ecosystem: composer
+    directories: ["/examples/apps/eloquent"]
+    patterns: ["*"]
+    multi-ecosystem-group: apps
+  - package-ecosystem: gomod
+    directories: ["/examples/apps/gorm"]
+    patterns: ["*"]
+    multi-ecosystem-group: apps
+  - package-ecosystem: maven
+    directories: ["/examples/apps/hibernate-liquibase", "/examples/apps/mybatis"]
+    patterns: ["*"]
+    multi-ecosystem-group: apps
+  - package-ecosystem: nuget
+    directories: ["/examples/apps/efcore"]
+    patterns: ["*"]
+    multi-ecosystem-group: apps

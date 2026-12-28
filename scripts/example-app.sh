@@ -40,6 +40,15 @@ else
   npm ci --prefix "$app" --no-audit --no-fund
   run() { npm start --silent --prefix "$app" -- "$scheme://$2@$1/$3" "$3"; }
 fi
+# Docker Hub refuses a pull now and then.
+start() {
+  for wait in 10 30 0; do
+    if docker run -d --rm --name db "$@"; then return; fi
+    sleep "$wait"
+  done
+  return 1
+}
+
 wait_for() { for _ in $(seq 60); do "$@" > /dev/null 2>&1 && return; sleep 1; done; echo "server did not start" >&2; exit 1; }
 
 case "$database" in
@@ -49,7 +58,7 @@ case "$database" in
     else
       image=mariadb:11.4 client=mariadb dump=mariadb-dump
     fi
-    docker run -d --rm --name db -p 3306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=1 -e MYSQL_ROOT_HOST=% "$image"
+    start -p 3306:3306 -e MYSQL_ALLOW_EMPTY_PASSWORD=1 -e MYSQL_ROOT_HOST=% "$image"
     wait_for docker exec db "$client" -h127.0.0.1 -e "select 1"
     for side in base branch; do
       docker exec db "$client" -e "create database $side; set global general_log_file = '/var/lib/mysql/$side.log'; set global general_log = on"
@@ -60,7 +69,7 @@ case "$database" in
     done
     ;;
   postgresql)
-    docker run -d --rm --name db -p 5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17 \
+    start -p 5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17 \
       -c logging_collector=on -c log_destination=jsonlog -c log_directory=/tmp/log -c log_filename=all
     wait_for docker exec db psql -U postgres -h 127.0.0.1 -c "select 1"
     for side in base branch; do
@@ -73,7 +82,7 @@ case "$database" in
     ;;
   sqlserver)
     export DB_PASSWORD=Weir_test_1
-    docker run -d --rm --name db -p 1433:1433 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$DB_PASSWORD" \
+    start -p 1433:1433 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD="$DB_PASSWORD" \
       mcr.microsoft.com/mssql/server:2022-latest
     query() { docker exec -i db /opt/mssql-tools18/bin/sqlcmd -b -I -C -S localhost -U sa -P "$DB_PASSWORD" "$@"; }
     wait_for query -Q "select 1"
@@ -96,7 +105,7 @@ case "$database" in
     ;;
   oracle)
     export DB_PASSWORD=weir
-    docker run -d --rm --name db -p 1521:1521 -e ORACLE_PASSWORD=weir gvenzl/oracle-free:slim
+    start -p 1521:1521 -e ORACLE_PASSWORD=weir gvenzl/oracle-free:slim
     # The first start unpacks the database.
     for _ in $(seq 180); do docker logs db 2>&1 | grep -q "DATABASE IS READY TO USE" && break; sleep 1; done
     docker cp scripts db:/tmp/weir
