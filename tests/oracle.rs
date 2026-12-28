@@ -225,3 +225,164 @@ fn recorded_statements() {
         ]
     );
 }
+
+// The rest are cases that a review found, each confirmed on the server.
+
+/// Written by `scripts/oracle-schema.sql`.
+const ODD: &str = include_str!("dumps/odd-oracle.sql");
+
+fn codes_in(schema: &str, sql: &str) -> Vec<&'static str> {
+    let catalog = Catalog::read(schema, &ORACLE).unwrap();
+    let statements = lower_script(sql, "q.sql", &catalog).unwrap();
+    analyze(&statements[0], &catalog)
+        .iter()
+        .map(|d| d.code)
+        .collect()
+}
+
+fn odd(sql: &str) -> Vec<&'static str> {
+    codes_in(ODD, sql)
+}
+
+#[test]
+fn marks_of_outer_joins_in_expressions() {
+    let sql = |mark: &str| {
+        format!(
+            "select t.k from t, c, c e where c.t_id(+) = t.id and {mark} = c.name and e.id(+) = t.id and t.g = 7"
+        )
+    };
+    for mark in [
+        "substr(e.name(+), 1, 3)",
+        "trim(e.name(+))",
+        "case when e.name(+) = 'x' then 'a' end",
+    ] {
+        assert!(
+            !codes(&sql(mark)).contains(&"outer-join-nullified"),
+            "{mark}"
+        );
+    }
+    silent(
+        "select t.k from t, (select c.t_id from c, t z where z.id = c.t_id) x where x.t_id(+) = t.id and t.g = 7",
+    );
+}
+
+#[test]
+fn what_the_server_fills_in() {
+    assert!(odd("insert into ct (nm) values ('a')").is_empty());
+    assert!(odd("insert into a6 (id, x) values (1, xmltype('<a/>'))").is_empty());
+    assert!(odd("insert into idb (id, nm) values (5, 'a')").is_empty());
+    assert!(odd("insert into ida (nm) values ('a')").is_empty());
+    assert_eq!(
+        odd("insert into ida (id, nm) values (5, 'a')"),
+        ["generated-column"]
+    );
+}
+
+#[test]
+fn groups() {
+    for sql in [
+        "select g, stats_mode(k) from t group by g",
+        "select g, approx_median(a) from t group by g",
+        "select g, count(*) from t where 'x' = s group by g order by s",
+        "select g, count(*) from t where s in ('x') group by g order by s",
+    ] {
+        silent(sql);
+    }
+    assert_eq!(
+        codes("select g, count(*) from t where s = 'x' group by cube (g) order by s"),
+        ["arbitrary-value"]
+    );
+}
+
+#[test]
+fn keys_and_their_indexes() {
+    // Rows can repeat a key that was never validated.
+    assert!(odd("select id from a3 group by id").is_empty());
+    assert_eq!(
+        odd("select v from a2 order by id fetch first 5 rows only"),
+        ["limit-not-bounding"]
+    );
+    assert!(odd("select v from a2 where id = 5").is_empty());
+    assert!(
+        odd("select id from a4 where id > 5 order by id, cr fetch first 5 rows only").is_empty()
+    );
+}
+
+#[test]
+fn indexes_on_expressions() {
+    for (sql, index) in [
+        (
+            "select id from f where trunc(d, 'MM') = date '2026-01-01'",
+            "F_M",
+        ),
+        ("select id from f where b is null", "F_B"),
+        (
+            "select s from f where case when v = 1 then id end = 5",
+            "F_C",
+        ),
+    ] {
+        assert!(odd(sql).is_empty(), "{sql}: {:?}", odd(sql));
+        let lines = ODD
+            .lines()
+            .filter(|l| !l.contains(&format!("INDEX \"{index}\"")));
+        let without: String = lines.map(|l| format!("{l}\n")).collect();
+        assert!(codes_in(&without, sql).contains(&"full-scan"), "{sql}");
+    }
+}
+
+#[test]
+fn more_conversions() {
+    for sql in [
+        "select id from f where s in (select v from n)",
+        "select id from f where s = (select v from n where id = 5)",
+        "select id from f where d >= to_timestamp('2026-01-01', 'YYYY-MM-DD')",
+        "select id from f where d > current_timestamp",
+        "select id from f where ts > systimestamp - interval '7' day",
+    ] {
+        let found = odd(sql);
+        assert!(
+            found.contains(&"converted-column") && found.contains(&"full-scan"),
+            "{sql}: {found:?}"
+        );
+    }
+    assert!(odd("select id from f where ts > localtimestamp - interval '7' day").is_empty());
+    assert!(odd("select id from f where d > sysdate - 7").is_empty());
+    assert!(odd("select id from f where c = 'x' and id = 1").contains(&"type-mismatch"));
+    assert!(odd("select id from f where c like 'x%' and id = 1").is_empty());
+}
+
+#[test]
+fn application_statements_are_kept() {
+    let kept = [
+        "insert into ev (id, nm) select 1, 'a' from dual",
+        "select (select count(*) from ev where nm = 'q') n from dual",
+        "select id from ev where status = 'a' union all select 1 from dual",
+        "select id, all_day from ev where id = 1",
+    ];
+    let line = |sql: &&str| serde_json::json!({ "sql": sql }).to_string();
+    let log: Vec<String> = kept.iter().map(line).collect();
+    assert_eq!(
+        collect(&[log.join("\n")], &ORACLE).queries.len(),
+        kept.len()
+    );
+}
+
+#[test]
+fn common_forms() {
+    assert!(odd("select id from ro where id = 1").is_empty());
+    assert_eq!(odd("update ro set v = 1 where id = 1"), ["read-only-view"]);
+    for sql in [
+        r"select k from t where s like translate(:arg0 using nchar_cs) escape translate('\' using nchar_cs)",
+        "select prior name, level from c start with id = 1 connect by prior id = t_id",
+        "select x.id from (select id, t_id from c) x start with x.id = 1 connect by prior x.id = x.t_id",
+        "select first_value(a ignore nulls) over (order by id) from t where g = 1",
+        "select json_object('id' value id, 'g' value g) from t where g = 1",
+        "select k from t where k = any ('x', 'y')",
+        "select k from t where g = 1 and a ^= 2",
+        "select k from t as of timestamp systimestamp - interval '5' minute where g = 1",
+        "select k from t as of scn 12345 where g = 1",
+        "select xmlelement(e, k) from t where g = 1",
+    ] {
+        silent(sql);
+    }
+}

@@ -85,6 +85,26 @@ const AGGREGATES: &[&str] = &[
     "jsonb_group_object",
     "total",
     "median",
+    // Oracle
+    "stats_mode",
+    "collect",
+    "listagg",
+    "approx_median",
+    "approx_percentile",
+    "bit_and_agg",
+    "bit_or_agg",
+    "bit_xor_agg",
+    "boolean_and_agg",
+    "boolean_or_agg",
+    "checksum",
+    "corr_s",
+    "corr_k",
+    "wm_concat",
+    "group_id",
+    "kurtosis_pop",
+    "kurtosis_samp",
+    "skewness_pop",
+    "skewness_samp",
     "percentile",
 ];
 
@@ -221,8 +241,10 @@ impl Chunk {
                 && (is(i + 1, &["CHECK"]) && is(i + 2, &["OPTION"])
                     || is(i + 1, &["CASCADED", "LOCAL"]) && is(i + 2, &["CHECK"])
                     || is(i + 1, &["NO"]) && is(i + 2, &["DATA"])
+                    || is(i + 1, &["READ"]) && is(i + 2, &["ONLY"])
                     || is(i + 1, &["DATA"]) && i + 2 == words.len())
         });
+        let read_only = end.is_some_and(|i| is(i + 1, &["READ"]));
         let end = end.map_or(self.tokens.len(), |i| words[i].0);
         let mut body = Chunk {
             line: self.line,
@@ -248,6 +270,7 @@ impl Chunk {
             stored: before("MATERIALIZED"),
             separate: before("TEMPTABLE"),
             schema,
+            read_only,
             defaults: BTreeSet::new(),
             redirected: BTreeSet::new(),
         };
@@ -579,6 +602,15 @@ impl Chunk {
             let new = new.map(|token| TokenWithSpan { token, span });
             self.tokens.splice(at..=at, new);
         }
+        // `a ^= b` is another way to write `a <> b`.
+        if oracle {
+            for i in (1..self.tokens.len()).rev() {
+                if self.tokens[i].token == Token::Eq && self.tokens[i - 1].token == Token::Caret {
+                    self.tokens[i - 1].token = Token::Neq;
+                    self.tokens.remove(i);
+                }
+            }
+        }
         // UPDATE t, c SET ... joins them.
         if mysql && self.starts_with(&["UPDATE"]) {
             let depths = self.depths();
@@ -760,6 +792,56 @@ impl Chunk {
                         self.tokens.drain(i + 1..=end(1));
                         self.tokens[i].token = word(GROUPING_SETS);
                     }
+                }
+                // TRANSLATE(:1 USING NCHAR_CS), which Django wraps text in.
+                "TRANSLATE" if oracle && group.is_some() => {
+                    let open = group.expect("just checked");
+                    let last = self.end_of(open);
+                    let using = words[n..].iter().find(|(at, w)| w == "USING" && *at < last);
+                    if let Some((at, _)) = using {
+                        self.tokens.drain(*at..=last);
+                        self.tokens.drain(i..=open);
+                    }
+                }
+                // a = ANY (1, 2) is a IN (1, 2).
+                "ANY" | "SOME" if oracle && !has(1, &["SELECT"]) && !has(1, &["WITH"]) => {
+                    if let (Some(_), Some((equal, Token::Eq))) = (group, self.beside(i, true)) {
+                        self.tokens[equal].token = space();
+                        self.tokens[i].token = word("IN");
+                    }
+                }
+                // SELECT PRIOR name ... CONNECT BY
+                "PRIOR" if oracle && !words[..n].iter().any(|w| w.1 == "CONNECT") => {
+                    self.tokens.remove(i);
+                }
+                // FROM t AS OF TIMESTAMP ...
+                "AS" if oracle && (has(1, &["OF", "TIMESTAMP"]) || has(1, &["OF", "SCN"])) => {
+                    let ends = [
+                        "WHERE", "JOIN", "LEFT", "RIGHT", "INNER", "FULL", "CROSS", "GROUP",
+                        "ORDER", "FETCH",
+                    ];
+                    let next = words[n + 3..].iter().find(|w| ends.contains(&w.1.as_str()));
+                    let mut last = next.map_or(self.tokens.len(), |w| w.0);
+                    let mut depth = 0;
+                    for (at, t) in self.tokens.iter().enumerate().take(last).skip(i) {
+                        match t.token {
+                            Token::LParen => depth += 1,
+                            Token::RParen => depth -= 1,
+                            _ => {}
+                        }
+                        if depth < 0 {
+                            last = at;
+                            break;
+                        }
+                    }
+                    let span = self.tokens[i].span;
+                    self.tokens.splice(
+                        i..last,
+                        [TokenWithSpan {
+                            token: space(),
+                            span,
+                        }],
+                    );
                 }
                 // FOR UPDATE WAIT 5
                 "WAIT" if oracle => {
@@ -967,6 +1049,20 @@ impl Chunk {
         if let Some(end) = end {
             self.tokens.truncate(end + 1);
         }
+    }
+
+    /// Removes `USING REVERSE`, which the export of Oracle puts after a key
+    /// whose index has no order, and tells whether it was there.
+    pub fn cut_reverse(&mut self) -> bool {
+        let words: Vec<(usize, String)> = self.words().collect();
+        let mut found = words
+            .windows(2)
+            .filter(|w| w[0].1 == "USING" && w[1].1 == "REVERSE");
+        let range = found.next().map(|w| w[0].0..=w[1].0);
+        range.clone().into_iter().for_each(|r| {
+            self.tokens.drain(r);
+        });
+        range.is_some()
     }
 
     /// Removes `CLUSTERED` of SQL Server and tells whether it was there.
@@ -2132,6 +2228,12 @@ impl Lower<'_> {
                 let limits = |p: &&ast::Expr| rows_wanted(p).is_none();
                 wanted = parts.iter().find_map(|p| rows_wanted(p));
                 parts.retain(limits);
+                // Marks in places that are not looked at would be lost.
+                let hidden =
+                    |p: &&ast::Expr| p.to_string().matches("(+)").count() != outer_columns(p).len();
+                if parts.iter().any(hidden) {
+                    return unknown_op("this use of (+) is not supported", query);
+                }
                 let marked = parts.iter().filter(|p| !outer_columns(p).is_empty());
                 let marked: Vec<ast::Expr> = marked.map(|p| (*p).clone()).collect();
                 parts.retain(|p| outer_columns(p).is_empty());
@@ -2314,21 +2416,27 @@ impl Lower<'_> {
         clauses: &[ast::ConnectByKind],
     ) -> Option<Op> {
         let [item] = from else { return None };
-        let TableFactor::Table {
-            name,
-            alias,
-            args: None,
-            ..
-        } = &item.relation
-        else {
-            return None;
-        };
         if !item.joins.is_empty() {
             return None;
         }
-        if last_name(name) == "dual" {
-            return self.from(from);
-        }
+        let label = match &item.relation {
+            TableFactor::Table {
+                name, args: None, ..
+            } if last_name(name) == "dual" => return self.from(from),
+            TableFactor::Table {
+                name,
+                alias,
+                args: None,
+                ..
+            } => alias
+                .as_ref()
+                .map_or_else(|| last_name(name), |a| a.name.value.to_lowercase()),
+            TableFactor::Derived { alias, .. } => {
+                let alias = alias.clone().unwrap_or_else(nameless);
+                alias.name.value.to_lowercase()
+            }
+            _ => return None,
+        };
         let mut start = vec![];
         let mut steps = vec![];
         for clause in clauses {
@@ -2337,9 +2445,6 @@ impl Lower<'_> {
                 ast::ConnectByKind::ConnectBy { relationships, .. } => steps.extend(relationships),
             }
         }
-        let label = alias
-            .as_ref()
-            .map_or_else(|| last_name(name), |a| a.name.value.to_lowercase());
         let all = [ast::SelectItem::Wildcard(Default::default())];
         let filtered = |op: Op, args: Vec<Expr>| match args.is_empty() {
             true => op,
@@ -2781,7 +2886,7 @@ impl Lower<'_> {
             return Behind::Unknown;
         }
         let rules = self.catalog.rules;
-        if rules.is_sqlite() || view.separate || is_read_only(&op, kind, rules) {
+        if rules.is_sqlite() || view.separate || view.read_only || is_read_only(&op, kind, rules) {
             return Behind::Nothing(key);
         }
         let table = || {
@@ -3810,8 +3915,10 @@ impl Lower<'_> {
             E::Prior(inner) => {
                 let mut above = self.expr(inner);
                 if let Some((here, prior)) = self.prior {
+                    let names = self.columns(prior).unwrap_or_default();
+                    let names: Vec<String> = names.into_iter().map(str::to_string).collect();
                     above.replace_columns(&|c| {
-                        (c.rel == here).then(|| {
+                        (c.rel == here || names.contains(&c.name)).then(|| {
                             Expr::Column(ColumnRef {
                                 rel: prior,
                                 name: c.name.clone(),
@@ -3949,9 +4056,20 @@ impl Lower<'_> {
                 else_result,
                 ..
             } => {
-                let mut args = self.exprs(operand.as_deref());
+                // CASE a WHEN 1 is CASE WHEN a = 1, which Oracle turns around in
+                // the definition of an index.
+                let operand = operand.as_deref().map(|o| self.boxed(o));
+                let mut args = vec![];
                 for when in conditions {
-                    args.push(self.expr(&when.condition));
+                    let condition = self.expr(&when.condition);
+                    args.push(match &operand {
+                        Some(operand) => Expr::Compare {
+                            op: CompareOp::Eq,
+                            left: operand.clone(),
+                            right: Box::new(condition),
+                        },
+                        None => condition,
+                    });
                     args.push(self.expr(&when.result));
                 }
                 args.extend(self.exprs(else_result.as_deref()));
@@ -4064,7 +4182,7 @@ impl Lower<'_> {
             other => {
                 // `array['a', 'b']`, which pg_dump also writes for IN.
                 let list = match self.expr(other) {
-                    Expr::Call { name, args } if name == "array" => args,
+                    Expr::Call { name, args } if name == "array" || name == ROW => args,
                     other => vec![other],
                 };
                 Expr::InList { arg, list }
@@ -4176,11 +4294,22 @@ impl Lower<'_> {
                     let unit = WITH_UNIT.contains(&name.as_str());
                     let sequence = ["nextval", "lastval", "setval"].contains(&name.as_str())
                         && self.catalog.rules.is_mysql();
-                    if i == 0 && word && (unit || sequence) {
+                    // XMLELEMENT(e, a): the name of the element.
+                    let element = name == "xmlelement" && self.catalog.rules.is_oracle();
+                    if i == 0 && word && (unit || sequence || element) {
                         continue;
                     }
                     match arg {
-                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
+                        // JSON_OBJECT('id' VALUE id)
+                        ast::FunctionArg::ExprNamed {
+                            arg: ast::FunctionArgExpr::Expr(e),
+                            ..
+                        }
+                        | ast::FunctionArg::Named {
+                            arg: ast::FunctionArgExpr::Expr(e),
+                            ..
+                        }
+                        | ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => {
                             args.push(self.expr(e))
                         }
                         // count(*) counts rows and reads no column.
@@ -4202,11 +4331,19 @@ impl Lower<'_> {
                             args.extend(keys.iter().map(|k| self.expr(&k.expr)))
                         }
                         ast::FunctionArgumentClause::Separator(_)
+                        | ast::FunctionArgumentClause::IgnoreOrRespectNulls(_)
                         | ast::FunctionArgumentClause::Limit(_) => {}
                         _ => return unknown("unsupported argument", f),
                     }
                 }
             }
+        }
+        // Oracle stores TRUNC(d, 'MM') as TRUNC("D",'fmmm').
+        if ["trunc", "round"].contains(&name.as_str())
+            && self.catalog.rules.is_oracle()
+            && let Some(Expr::Literal { value, .. }) = args.get_mut(1)
+        {
+            *value = value.to_lowercase().replacen("'fm", "'", 1);
         }
         if name == "regexp_like" && args.len() == 2 {
             let pattern = Box::new(args.remove(1));
@@ -4297,6 +4434,27 @@ fn outer_columns(expr: &ast::Expr) -> Vec<&ast::Expr> {
             E::BinaryOp { left, right, .. } => open.extend([&**left, &**right]),
             E::Nested(e) | E::IsNull(e) | E::IsNotNull(e) => open.push(e),
             E::UnaryOp { expr, .. } | E::Cast { expr, .. } => open.push(expr),
+            E::Trim { expr, .. } | E::Extract { expr, .. } => open.push(expr),
+            E::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                open.push(expr);
+                open.extend(substring_from.as_deref());
+                open.extend(substring_for.as_deref());
+            }
+            E::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                open.extend(operand.as_deref());
+                open.extend(else_result.as_deref());
+                open.extend(conditions.iter().flat_map(|w| [&w.condition, &w.result]));
+            }
             E::Between {
                 expr, low, high, ..
             } => open.extend([&**expr, &**low, &**high]),
@@ -4342,9 +4500,8 @@ fn take_table(op: Op, rel: RelId) -> Option<(Option<Op>, Op)> {
                 Some((Some(rest(remains, *left)), found))
             }
         }
-        other if other.relations().contains(&rel) && other.relations().len() == 1 => {
-            Some((None, other))
-        }
+        // A merged subquery can bring several tables.
+        other if other.relations().contains(&rel) => Some((None, other)),
         _ => None,
     }
 }

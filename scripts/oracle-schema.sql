@@ -32,9 +32,11 @@ begin
         dbms_output.put_line('CREATE TABLE ' || quoted(t.table_name) || ' (');
         line := null;
         for c in (
-            select column_name, data_type, data_length, char_length, data_precision, data_scale, nullable,
-                default_length, virtual_column, identity_column
-            from user_tab_cols where table_name = t.table_name and hidden_column = 'NO' order by column_id
+            select c.column_name, c.data_type, c.data_length, c.char_length, c.data_precision, c.data_scale,
+                c.nullable, c.default_length, c.virtual_column, i.generation_type
+            from user_tab_cols c
+            left join user_tab_identity_cols i on i.table_name = c.table_name and i.column_name = c.column_name
+            where c.table_name = t.table_name and c.hidden_column = 'NO' order by c.column_id
         ) loop
             if line is not null then
                 dbms_output.put_line(line || ',');
@@ -44,32 +46,47 @@ begin
                 when c.data_type = 'RAW' then 'RAW(' || c.data_length || ')'
                 when c.data_type = 'NUMBER' and c.data_precision is not null then 'NUMBER(' || c.data_precision || ',' || nvl(c.data_scale, 0) || ')'
                 -- Types such as SDO_GEOMETRY and INTERVAL DAY(2) TO SECOND(6).
-                when regexp_like(c.data_type, '^(NUMBER|DATE|TIMESTAMP.*|CLOB|NCLOB|BLOB|FLOAT|BINARY_FLOAT|BINARY_DOUBLE|JSON|BOOLEAN)$') then c.data_type
+                when regexp_like(c.data_type, '^(NUMBER|DATE|TIMESTAMP\([0-9]\)( WITH TIME ZONE)?|CLOB|NCLOB|BLOB|FLOAT|BINARY_FLOAT|BINARY_DOUBLE|JSON|BOOLEAN)$') then c.data_type
                 else 'OTHER' end
                 || case when c.nullable = 'N' then ' NOT NULL' end
                 -- Weir only needs to know that the server fills these in.
-                || case when c.identity_column = 'YES' then ' GENERATED ALWAYS AS IDENTITY'
-                        when c.virtual_column = 'YES' then ' GENERATED ALWAYS AS (0) STORED'
+                || case when c.generation_type is not null then ' GENERATED ' || c.generation_type || ' AS IDENTITY'
+                        -- Objects such as XMLTYPE count as virtual too, but have no expression.
+                        when c.virtual_column = 'YES' and c.default_length is not null then ' GENERATED ALWAYS AS (0) STORED'
                         when c.default_length is not null then ' DEFAULT 0' end;
         end loop;
         dbms_output.put_line(line);
         dbms_output.put_line(');');
     end loop;
 
-    for c in (
-        select table_name, constraint_name, constraint_type from user_constraints
-        where constraint_type in ('P', 'U') and status = 'ENABLED'
-            and table_name in (select table_name from user_tables where dropped = 'NO')
-        order by constraint_type, table_name, constraint_name
-    ) loop
-        dbms_output.put_line('ALTER TABLE ' || quoted(c.table_name) || ' ADD CONSTRAINT ' || quoted(c.constraint_name)
-            || case c.constraint_type when 'P' then ' PRIMARY KEY (' else ' UNIQUE (' end || columns_of(c.constraint_name) || ');');
-    end loop;
-
-    for v in (select mview_name name, query text from user_mviews order by mview_name) loop
+    for v in (select mview_name name, query text from user_mviews where query_len < 32000 order by mview_name) loop
         dbms_output.put_line('CREATE MATERIALIZED VIEW ' || quoted(v.name) || ' AS');
         dbms_output.put_line(v.text);
         dbms_output.put_line(';');
+    end loop;
+
+    for c in (
+        select c.table_name, c.constraint_name, c.constraint_type, c.validated, i.index_type
+        from user_constraints c
+        left join user_indexes i on i.index_name = c.index_name
+        where c.constraint_type in ('P', 'U') and c.status = 'ENABLED'
+            and c.table_name in (select table_name from user_tables where dropped = 'NO')
+            -- Nested tables bring keys on hidden columns.
+            and not exists (
+                select 1 from user_cons_columns k
+                join user_tab_cols h on h.table_name = k.table_name and h.column_name = k.column_name
+                where k.constraint_name = c.constraint_name and h.hidden_column = 'YES')
+        order by c.constraint_type, c.table_name, c.constraint_name
+    ) loop
+        if c.validated = 'VALIDATED' then
+            dbms_output.put_line('ALTER TABLE ' || quoted(c.table_name) || ' ADD CONSTRAINT ' || quoted(c.constraint_name)
+                || case c.constraint_type when 'P' then ' PRIMARY KEY (' else ' UNIQUE (' end || columns_of(c.constraint_name) || ')'
+                || case when c.index_type = 'NORMAL/REV' then ' USING REVERSE' end || ';');
+        else
+            -- Rows from before the constraint can still repeat.
+            dbms_output.put_line('CREATE INDEX ' || quoted(c.constraint_name) || ' ON ' || quoted(c.table_name)
+                || ' (' || columns_of(c.constraint_name) || ');');
+        end if;
     end loop;
 
     for i in (
@@ -78,9 +95,12 @@ begin
             and visibility = 'VISIBLE' and status in ('VALID', 'N/A') and dropped = 'NO'
             -- Made by materialized views for themselves.
             and index_name not like 'I\_SNAP$%' escape '\'
-            -- Those of keys are listed above.
-            and index_name not in (select index_name from user_constraints
-                                   where constraint_type in ('P', 'U') and index_name is not null)
+            -- Those of keys are listed above, unless they have more columns.
+            and not exists (
+                select 1 from user_constraints k
+                where k.index_name = user_indexes.index_name and k.constraint_type in ('P', 'U') and k.status = 'ENABLED'
+                    and (select count(*) from user_cons_columns x where x.constraint_name = k.constraint_name)
+                      = (select count(*) from user_ind_columns y where y.index_name = user_indexes.index_name))
         order by table_name, index_name
     ) loop
         line := null;
@@ -112,7 +132,7 @@ begin
             || ' (' || columns_of(k.parent_key) || ');');
     end loop;
 
-    for v in (select view_name, text from user_views order by view_name) loop
+    for v in (select view_name, text from user_views where text_length < 32000 order by view_name) loop
         line := null;
         for c in (select column_name from user_tab_columns where table_name = v.view_name order by column_id) loop
             line := line || case when line is not null then ', ' end || quoted(c.column_name);
@@ -124,13 +144,13 @@ begin
 
     -- A trigger can fill in a column, or decide what a write to a view does.
     for g in (
-        select trigger_name, table_name, trigger_type, triggering_event from user_triggers
+        select trigger_name, table_name, trigger_type, triggering_event, base_object_type from user_triggers
         where status = 'ENABLED' and base_object_type in ('TABLE', 'VIEW')
-            and (trigger_type like 'BEFORE%' or trigger_type like 'INSTEAD%')
+            and (trigger_type like 'BEFORE%' or trigger_type like 'INSTEAD%' or trigger_type = 'COMPOUND')
         order by trigger_name
     ) loop
         dbms_output.put_line('CREATE TRIGGER ' || quoted(g.trigger_name) || ' '
-            || case when g.trigger_type like 'INSTEAD%' then 'INSTEAD OF' else 'BEFORE' end || ' '
+            || case when g.base_object_type = 'VIEW' then 'INSTEAD OF' else 'BEFORE' end || ' '
             || g.triggering_event || ' ON ' || quoted(g.table_name) || ';');
     end loop;
 end;

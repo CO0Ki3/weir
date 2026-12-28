@@ -396,7 +396,9 @@ pub fn holds_all(index: &Index, rel: RelId, held: &Held, cx: &Context) -> bool {
                 .any(|(r, condition)| *r == rel && rejects_null(condition, rel, column))
     };
     has_every_row(index, rel, held)
-        && (!cx.catalog.rules.null_keys_left_out || index.parts.iter().any(|p| present(&p.column)))
+        && (!cx.catalog.rules.null_keys_left_out
+            || index.has_constant()
+            || index.parts.iter().any(|p| present(&p.column)))
 }
 
 fn implied(part: &Expr, rel: RelId, held: &Held) -> bool {
@@ -623,7 +625,10 @@ fn seeks_of(expr: &Expr, own: &BTreeSet<RelId>, cx: &Context, out: &mut Vec<Seek
         }
         Expr::IsNull { arg } => add(arg, Kind::Null, &[]),
         Expr::InList { arg, list } => add(arg, Kind::Many, &list.iter().collect::<Vec<_>>()),
-        Expr::InQuery { arg, .. } => add(arg, Kind::Many, &[]),
+        Expr::InQuery { arg, query } => {
+            let first = first_output(query);
+            add(arg, Kind::Many, &first.into_iter().collect::<Vec<_>>())
+        }
         // Turned into a join, which can start inside: the rows found there say
         // what to look up here. NOT EXISTS has to look at every row.
         Expr::Exists { query } if cx.catalog.rules.exists_joins => {
@@ -715,9 +720,32 @@ fn keeps_index(column: &ColumnRef, other: &Expr, cx: &Context) -> bool {
     (cx.catalog.rules.index_serves)(own, other)
 }
 
+/// What a subquery compares with.
+pub fn first_output(query: &Op) -> Option<&Expr> {
+    match query {
+        Op::Project { items, .. } => items.first().map(|i| &i.expr),
+        _ => None,
+    }
+}
+
 /// The type of a column or constant, where it is known.
 pub fn type_of<'a>(expr: &'a Expr, cx: &Context<'a>) -> Option<Other<'a>> {
+    let oracle = cx.catalog.rules.is_oracle();
     match expr {
+        Expr::Scalar { query } => match first_output(query)? {
+            Expr::Column(c) => cx.class(c).map(Other::Column),
+            _ => None,
+        },
+        Expr::Call { name, args } if oracle => match name.as_str() {
+            "systimestamp" | "current_timestamp" | "to_timestamp_tz" => Some(Other::ZonedTimestamp),
+            "to_timestamp" | "localtimestamp" => Some(Other::Timestamp),
+            // A time with an interval added is still one.
+            "+" | "-" => match type_of(args.first()?, cx)? {
+                time @ (Other::Timestamp | Other::ZonedTimestamp) => Some(time),
+                _ => None,
+            },
+            _ => None,
+        },
         Expr::Column(c) => cx.class(c).map(Other::Column),
         Expr::Literal { kind, value } => match kind {
             LiteralKind::Number => Some(Other::Number(value)),
@@ -823,12 +851,13 @@ fn paths_from(rel: RelId, seeks: &[&Seek], held: &Held, cx: &Context) -> Vec<Pat
             }
             // Something else in the key has to keep the row in the index.
             (Method::Ordered, Kind::Null) if cx.catalog.rules.null_keys_left_out => {
-                index.parts.iter().any(|p| {
-                    let other = |s: &&&Seek| s.column.name == p.column && s.kind != Kind::Null;
-                    p.column != seek.column.name
-                        && (table.column(&p.column).is_some_and(|c| !c.nullable)
-                            || seeks.iter().find(other).is_some())
-                })
+                index.has_constant()
+                    || index.parts.iter().any(|p| {
+                        let other = |s: &&&Seek| s.column.name == p.column && s.kind != Kind::Null;
+                        p.column != seek.column.name
+                            && (table.column(&p.column).is_some_and(|c| !c.nullable)
+                                || seeks.iter().find(other).is_some())
+                    })
             }
             (Method::Ordered, Kind::Range) => index.seek.get(at).is_none_or(|s| !s.pattern),
             (Method::Ordered, _) => true,

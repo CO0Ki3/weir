@@ -223,6 +223,7 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
     chunk.cut_definition();
     let partitioned = chunk.cut_partitions();
     let clustered = chunk.cut_clustered();
+    let reverse = chunk.cut_reverse();
     let chunk_is_primary = chunk.has_words(&["PRIMARY", "KEY"]);
     let rules = catalog.rules;
     match chunk.parse()? {
@@ -282,7 +283,12 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
                 } else {
                     table.indexes.last_mut()
                 };
-                new.into_iter().for_each(|i| i.clustered |= clustered);
+                if let Some(index) = new {
+                    index.clustered |= clustered;
+                    if reverse {
+                        index.method = Method::Hash;
+                    }
+                }
             }
             Ok(())
         }

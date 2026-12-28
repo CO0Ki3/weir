@@ -2,7 +2,7 @@
 //! log of MySQL or the JSON log of PostgreSQL. A log holds whatever reached the
 //! server, so the language and the ORM do not matter.
 
-use crate::lower::split_statements;
+use crate::lower::{Chunk, split_statements};
 use crate::rules::{Engine, Rules};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -83,7 +83,7 @@ pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
             let wanted = kinds.iter().any(|k| chunk.starts_with(&[k]));
             // `SELECT @@version` and the like read no table.
             let connection = chunk.starts_with(&["SELECT"]) && !chunk.has_word("FROM")
-                || rules.is_oracle() && chunk.fingerprint().ends_with("from dual");
+                || rules.is_oracle() && reads_only_dual(&chunk);
             if wanted && !connection && !internal(&chunk.names()) {
                 // The types of the values can decide whether an index is used.
                 let typed = if params.is_empty() {
@@ -109,10 +109,26 @@ pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
     found
 }
 
+/// `SELECT 1 FROM dual`, which drivers send to see if the server is there.
+fn reads_only_dual(chunk: &Chunk) -> bool {
+    let text = chunk.fingerprint();
+    let froms = text.split(' ').filter(|w| *w == "from").count();
+    chunk.starts_with(&["SELECT"]) && froms == 1 && text.ends_with("from dual")
+}
+
 /// Starts of names in the dictionary of Oracle. `user_` alone would also match
 /// tables of an application.
 const ORACLE_SYSTEM: &[&str] = &[
-    "all_",
+    "all_tab",
+    "all_ind",
+    "all_cons",
+    "all_objects",
+    "all_users",
+    "all_sequences",
+    "all_views",
+    "all_synonyms",
+    "all_mviews",
+    "all_triggers",
     "dba_",
     "v$",
     "gv$",

@@ -145,6 +145,12 @@ pub struct Table {
 }
 
 impl Index {
+    /// Whether a constant is part of the key, which keeps every row in the index.
+    pub fn has_constant(&self) -> bool {
+        let constant = |c: char| c.is_ascii_digit() || c == '\'';
+        self.seek.iter().any(|s| s.key.starts_with(constant))
+    }
+
     /// What sets this index apart, apart from its name.
     pub fn describe(&self) -> String {
         let parts: Vec<&str> = self.seek.iter().map(|p| p.label.as_str()).collect();
@@ -194,6 +200,8 @@ pub struct View {
     pub separate: bool,
     /// The schema it is in, where the dump says so.
     pub schema: Option<String>,
+    /// WITH READ ONLY.
+    pub read_only: bool,
     /// Columns that the view itself gives a default.
     pub defaults: BTreeSet<String>,
     /// Kinds of writes that a trigger or a rule carries out, in upper case.
@@ -462,12 +470,15 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
                 ColumnOption::NotNull => nullable = false,
                 ColumnOption::Default(_) => has_default = true,
                 ColumnOption::Generated {
-                    generation_expr, ..
+                    generation_expr,
+                    generated_as,
+                    ..
                 } => {
                     has_default = true;
                     identity =
                         generation_expr.is_none() && (rules.is_sqlserver() || rules.is_oracle());
-                    generated = !identity;
+                    let always = matches!(generated_as, ast::GeneratedAs::Always);
+                    generated = !identity || (rules.is_oracle() && always);
                 }
                 ColumnOption::DialectSpecific(tokens) => {
                     let auto = |t: &Token| {
@@ -744,7 +755,8 @@ pub fn classify(data_type: &str, collation: String) -> TypeClass {
         "decimal" | "numeric" | "dec" | "number" => TypeClass::Decimal,
         "bit" => TypeClass::Integer,
         "nchar" | "nvarchar" | "ntext" | "char" | "varchar" | "character" | "tinytext" | "text"
-        | "mediumtext" | "longtext" | "enum" | "nclob" | "clob" => TypeClass::String(collation),
+        | "mediumtext" | "longtext" | "enum" => TypeClass::String(collation),
+        "nclob" | "clob" => TypeClass::Named("clob".into()),
         "date" | "datetime" | "datetimeoffset" | "smalldatetime" | "year" | "uuid" | "inet"
         | "uniqueidentifier" => TypeClass::Named(head),
         "timestamp" | "timestamptz" | "time" | "timetz" => {

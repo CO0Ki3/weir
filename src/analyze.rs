@@ -382,7 +382,7 @@ impl Reporter<'_> {
         let what = match with {
             Other::Number(_) | Other::Boolean => "a number",
             Other::WideText => "nvarchar",
-            Other::Timestamp => "a timestamp",
+            Other::Timestamp | Other::ZonedTimestamp => "a timestamp",
             Other::Column(TypeClass::Named(n)) if n.starts_with("timestamp") => "a timestamp",
             Other::Column(TypeClass::Integer | TypeClass::Decimal) => "a number",
             Other::Column(TypeClass::String(c)) if c.starts_with(WIDE) => "nvarchar",
@@ -409,6 +409,11 @@ impl Reporter<'_> {
                     self.conversion(right, left);
                 }
                 Expr::InList { arg, list } => list.iter().for_each(|e| self.conversion(arg, e)),
+                Expr::InQuery { arg, query } => {
+                    if let Some(first) = access::first_output(query) {
+                        self.conversion(arg, first);
+                    }
+                }
                 _ => {}
             }
         }
@@ -687,15 +692,20 @@ impl Reporter<'_> {
         };
         let mut loose = BTreeSet::new();
         // Oracle leaves out of ORDER BY what WHERE compares with a value.
+        let fixes = |column: &Expr, value: &Expr| match value.columns().is_empty() {
+            true => column.as_column().cloned(),
+            false => None,
+        };
         let direct = |e: &&Expr| match e {
             Expr::Compare {
                 op: CompareOp::Eq,
                 left,
                 right,
-            } if right.columns().is_empty() => left.as_column().cloned(),
+            } => fixes(left, right).or_else(|| fixes(right, left)),
+            Expr::InList { arg, list } if list.len() == 1 => fixes(arg, &list[0]),
             _ => None,
         };
-        let settled = match rules.is_oracle() {
+        let settled = match rules.is_oracle() && !grouping.has_totals() {
             true => {
                 let own = match &**input {
                     Op::Filter { predicate, .. } => predicate.conjuncts(),

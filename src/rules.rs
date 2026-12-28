@@ -28,6 +28,8 @@ pub enum Other<'a> {
     WideText,
     /// `TIMESTAMP '...'` of Oracle, which is finer than its DATE.
     Timestamp,
+    /// `systimestamp` of Oracle, which has a time zone too.
+    ZonedTimestamp,
 }
 
 #[derive(Debug)]
@@ -278,7 +280,7 @@ pub fn postgres_compares(own: &TypeClass, other: Other) -> bool {
         Other::Column(c) => family(c).is_none_or(|other| own == other),
         Other::Number(_) => own == "number",
         Other::Boolean => own == "boolean",
-        Other::Text | Other::WideText | Other::Timestamp => true,
+        Other::Text | Other::WideText | Other::Timestamp | Other::ZonedTimestamp => true,
     }
 }
 
@@ -436,7 +438,8 @@ pub static ORACLE: Rules = Rules {
     scan_locks: None,
     required_column: "the column is NOT NULL without a default, so Oracle rejects this",
     skips_generated: false,
-    compares: |_, _| true,
+    // ORA-22848
+    compares: |own, _| !matches!(own, TypeClass::Named(n) if n == "clob"),
     index_serves: oracle_index_serves,
 };
 
@@ -448,7 +451,7 @@ fn oracle_index_serves(own: &TypeClass, other: Other) -> bool {
         |c: &TypeClass| matches!(c, TypeClass::Named(n) if n.starts_with("timestamp"));
     match own {
         TypeClass::String(own) => match other {
-            Other::Number(_) | Other::Timestamp => false,
+            Other::Number(_) | Other::Timestamp | Other::ZonedTimestamp => false,
             Other::WideText => wide(own),
             Other::Column(TypeClass::String(other)) => wide(own) || !wide(other),
             Other::Column(TypeClass::Other) => true,
@@ -456,8 +459,14 @@ fn oracle_index_serves(own: &TypeClass, other: Other) -> bool {
             Other::Boolean | Other::Text => true,
         },
         TypeClass::Named(name) if name == "date" => match other {
-            Other::Timestamp => false,
+            Other::Timestamp | Other::ZonedTimestamp => false,
             Other::Column(other) => !is_timestamp(other),
+            _ => true,
+        },
+        // One with a time zone keeps its index in UTC.
+        TypeClass::Named(name) if name == "timestamp" => match other {
+            Other::ZonedTimestamp => false,
+            Other::Column(TypeClass::Named(other)) => other != "timestamptz",
             _ => true,
         },
         _ => true,
