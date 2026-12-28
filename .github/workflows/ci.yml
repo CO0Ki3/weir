@@ -31,6 +31,9 @@ jobs:
           - script: fuzz_postgres.py
             server: --name weir-pg -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17
             ready: docker exec weir-pg psql -U postgres -h 127.0.0.1 -c "select 1"
+          - script: fuzz_sqlserver.py
+            server: --name weir-mssql -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=Weir_test_1 mcr.microsoft.com/mssql/server:2022-latest
+            ready: docker exec weir-mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Weir_test_1 -Q "select 1"
     steps:
       - uses: actions/checkout@v4
       - run: docker run -d --rm ${{ matrix.server }}

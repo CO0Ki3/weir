@@ -2,7 +2,7 @@ name: Weir
 description: Finds SQL queries that a pull request makes slower
 inputs:
   database:
-    description: mysql, mariadb or postgresql
+    description: mysql, mariadb, postgresql or sqlserver
     default: mysql
   before-schema:
     description: Schema of the base commit, from mysqldump --no-data or pg_dump --schema-only

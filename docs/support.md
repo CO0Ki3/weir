@@ -22,7 +22,7 @@ Only verified combinations are listed as supported.
 | - | MySQL 8 | `mysqldump` | general log | Verified on 8.4 |
 | 1 | PostgreSQL 15 or later | `pg_dump` | JSON log | Verified on 17 |
 | 2 | MariaDB | `mariadb-dump` | general log | Verified on 11.4 |
-| 3 | SQL Server | undecided | Extended Events | #19 |
+| 3 | SQL Server 2017 or later | `scripts/mssql-schema.sql` | Extended Events | Verified on 2022 |
 | 4 | SQLite | `sqlite_schema` | undecided, it has no log | #18 |
 | Later | Oracle | | | |
 
@@ -76,6 +76,11 @@ Measured on MySQL 8.4 and PostgreSQL 17:
 MariaDB 11.4 behaves like MySQL except in these points: a `UNION` reads every row
 before `LIMIT` applies, a column that is not grouped is accepted by default, and
 `date(c)` and `year(c)` can use an index on `c`.
+
+SQL Server 2022 differs again. It knows that `ORDER BY id, s` needs no sort by `s`,
+stops early for `GROUP BY` without aggregates, never accepts a column that is not
+grouped, allows one NULL in a unique index, and does not use an index on a
+`varchar` column for an `nvarchar` value.
 
 An answer for one is often wrong for the other, so these rules are kept in one
 place per database, and each has to be confirmed on a real server.

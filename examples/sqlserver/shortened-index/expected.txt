@@ -1,0 +1,12 @@
+schema changes
+  index orders.idx_user_created (user_id, created_at) was dropped
+  index orders.idx_user (user_id) was added
+
+query.sql:2 got worse
+  select top (20) [id] from [orders] where [user_id] = 7 order by [created_at] desc
+  index orders.idx_user_created (user_id, created_at) was dropped
+  index orders.idx_user (user_id) was added
++ warning[limit-not-bounding]: LIMIT 20 does not bound the rows read
+  - all matching rows are sorted by `orders.created_at` first: no index gives it
+
+1 queries compared, 1 got worse

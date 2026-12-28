@@ -203,7 +203,10 @@ fn a_table_reached_through_a_join_is_not_a_full_scan() {
 
 #[test]
 fn comparing_text_with_a_number_loses_the_index() {
-    assert_eq!(codes("select id from users where email = 5"), ["full-scan"]);
+    assert_eq!(
+        codes("select id from users where email = 5"),
+        ["full-scan", "converted-column"]
+    );
     assert!(codes("select id from users where email = '5'").is_empty());
 }
 

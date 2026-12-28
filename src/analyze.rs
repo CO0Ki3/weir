@@ -2,12 +2,12 @@
 //! everything reported here follows from the shape of the query.
 
 use crate::access;
-use crate::catalog::{Catalog, Index, Method, Table};
+use crate::catalog::{Catalog, Index, Method, Table, TypeClass};
 use crate::facts::{Columns, Context, Facts, simplify_joins};
 use crate::lower::ROW;
 use crate::plan::*;
 use crate::print;
-use crate::rules::{Other, Rules, postgres_compares};
+use crate::rules::{Other, Rules, WIDE, postgres_compares};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -337,7 +337,46 @@ impl Reporter<'_> {
         }
     }
 
+    /// A column that has to be converted to be compared, which rules out its
+    /// index. PostgreSQL rejects most of these instead.
+    fn conversion(&mut self, column: &Expr, other: &Expr) {
+        let Some(c) = column.as_column() else { return };
+        let (Some(own), Some(with)) = (self.cx.class(c), access::type_of(other, &self.cx)) else {
+            return;
+        };
+        if (self.cx.catalog.rules.index_serves)(own, with) {
+            return;
+        }
+        let what = match with {
+            Other::Number(_) | Other::Boolean => "a number",
+            Other::WideText => "nvarchar",
+            Other::Column(TypeClass::String(c)) if c.starts_with(WIDE) => "nvarchar",
+            // Whether two collations compare at all depends on more than this.
+            Other::Column(TypeClass::String(_)) => return,
+            _ => "another type",
+        };
+        let message = format!(
+            "`{}` is converted to {what} before it is compared",
+            self.show(column)
+        );
+        let notes = vec![
+            format!("an index on it cannot look up `{}`", self.show(other)),
+            "compare it with a value of its own type".into(),
+        ];
+        self.add(Severity::Warning, "converted-column", message, notes);
+    }
+
     fn expr(&mut self, expr: &Expr, filters: bool) {
+        if filters && !self.cx.catalog.rules.is_postgres() {
+            match expr {
+                Expr::Compare { left, right, .. } => {
+                    self.conversion(left, right);
+                    self.conversion(right, left);
+                }
+                Expr::InList { arg, list } => list.iter().for_each(|e| self.conversion(arg, e)),
+                _ => {}
+            }
+        }
         if self.cx.catalog.rules.is_postgres() {
             match expr {
                 Expr::Compare { left, right, .. } => self.types(left, right),

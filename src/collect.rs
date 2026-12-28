@@ -3,7 +3,7 @@
 //! server, so the language and the ORM do not matter.
 
 use crate::lower::split_statements;
-use crate::rules::Rules;
+use crate::rules::{Engine, Rules};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Tables that migration tools keep for themselves.
@@ -45,16 +45,32 @@ pub struct Collected {
     pub unreadable: usize,
 }
 
+/// A statement as the log has it.
+struct Logged {
+    sql: String,
+    /// Declared types, such as `@p0 nvarchar(4000), @p1 int`.
+    params: String,
+}
+
+impl From<String> for Logged {
+    fn from(sql: String) -> Self {
+        Logged {
+            sql,
+            params: String::new(),
+        }
+    }
+}
+
 pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
-    let read = if rules.is_postgres() {
-        postgres_statements
-    } else {
-        statements
+    let read = match rules.engine {
+        Engine::PostgreSql => postgres_statements,
+        Engine::SqlServer => sqlserver_statements,
+        Engine::MySql | Engine::MariaDb => statements,
     };
     let internal = |names: &[String]| is_internal(names, rules);
     let mut found = Collected::default();
     let mut distinct: BTreeMap<String, (BTreeSet<String>, String)> = BTreeMap::new();
-    for sql in logs.iter().flat_map(|log| read(log)) {
+    for Logged { sql, params } in logs.iter().flat_map(|log| read(log)) {
         let Ok(chunks) = split_statements(&sql, rules) else {
             found.unreadable += 1;
             continue;
@@ -65,9 +81,15 @@ pub fn collect(logs: &[String], rules: &'static Rules) -> Collected {
             // `SELECT @@version` and the like read no table.
             let connection = chunk.starts_with(&["SELECT"]) && !chunk.has_word("FROM");
             if wanted && !connection && !internal(&chunk.names()) {
+                // The types of the values can decide whether an index is used.
+                let typed = if params.is_empty() {
+                    String::new()
+                } else {
+                    format!("-- params: {params}\n")
+                };
                 let entry = distinct
-                    .entry(chunk.fingerprint())
-                    .or_insert_with(|| (BTreeSet::new(), chunk.untagged()));
+                    .entry(chunk.fingerprint() + &typed)
+                    .or_insert_with(|| (BTreeSet::new(), typed + &chunk.untagged()));
                 entry.0.extend(chunk.origins());
             }
         }
@@ -95,8 +117,8 @@ fn is_internal(names: &[String], rules: &Rules) -> bool {
 }
 
 /// Statements in a JSON log, which has one entry per line.
-fn postgres_statements(log: &str) -> Vec<String> {
-    let mut found = vec![];
+fn postgres_statements(log: &str) -> Vec<Logged> {
+    let mut found: Vec<Logged> = vec![];
     for line in log.lines() {
         let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -104,15 +126,102 @@ fn postgres_statements(log: &str) -> Vec<String> {
         let text = |key: &str| entry.get(key).and_then(|v| v.as_str()).unwrap_or_default();
         let message = text("message");
         if let Some(sql) = message.strip_prefix("statement: ") {
-            found.push(sql.to_string());
+            found.push(sql.to_string().into());
         } else if let Some((_, sql)) = message
             .strip_prefix("execute ")
             .and_then(|m| m.split_once(": "))
         {
-            found.push(with_patterns(sql, text("detail")));
+            found.push(with_patterns(sql, text("detail")).into());
         }
     }
     found
+}
+
+/// Statements in the output of `scripts/mssql-log-read.sql`. Drivers pass a
+/// query with parameters to a procedure, as text.
+fn sqlserver_statements(log: &str) -> Vec<Logged> {
+    let mut found = vec![];
+    for line in log.lines() {
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let text = entry
+            .get("sql")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let lower = text.to_lowercase();
+        let call = |name: &str| lower.find(name).map(|at| literals(&text[at..], 2));
+        let declares = |s: &&String| s.trim_start().starts_with('@');
+        if let Some(parts) = call("sp_executesql") {
+            // The query, then the types of its parameters.
+            let Some(sql) = parts.first() else { continue };
+            let params = parts.get(1).filter(declares).cloned().unwrap_or_default();
+            found.push(Logged {
+                sql: with_values(sql, text),
+                params,
+            });
+        } else if let Some(parts) = call("sp_prepexec").or_else(|| call("sp_prepare")) {
+            // The other way round, and the types can be missing.
+            let params = parts.first().filter(declares).cloned();
+            let sql = parts.get(usize::from(params.is_some()));
+            found.extend(sql.cloned().map(|sql| Logged {
+                sql,
+                params: params.unwrap_or_default(),
+            }));
+        } else {
+            found.push(text.to_string().into());
+        }
+    }
+    found
+}
+
+/// The first quoted values in a call, without their quotes.
+fn literals(text: &str, count: usize) -> Vec<String> {
+    let mut found = vec![];
+    let mut rest = text;
+    while found.len() < count {
+        let Some(start) = rest.find('\'') else { break };
+        let mut value = String::new();
+        let mut chars = rest[start + 1..].char_indices().peekable();
+        let mut end = rest.len();
+        while let Some((i, c)) = chars.next() {
+            if c != '\'' {
+                value.push(c);
+            } else if chars.next_if(|(_, c)| *c == '\'').is_some() {
+                value.push('\'');
+            } else {
+                end = start + 1 + i + 1;
+                break;
+            }
+        }
+        found.push(value);
+        rest = &rest[end..];
+    }
+    found
+}
+
+/// Puts the values of `LIKE @p0` in place, as `with_patterns` does.
+fn with_values(sql: &str, call: &str) -> String {
+    let mut out = String::new();
+    let mut words = sql.split_inclusive(char::is_whitespace);
+    let mut before = "";
+    for word in &mut words {
+        let name = word.trim().trim_end_matches([')', ';', ',']);
+        let value = (before.eq_ignore_ascii_case("like") && name.starts_with('@'))
+            .then(|| {
+                let at = call.rfind(&format!("{name}="))?;
+                literals(&call[at..], 1).pop()
+            })
+            .flatten();
+        match value {
+            Some(value) => {
+                out.push_str(&word.replacen(name, &format!("N'{}'", value.replace('\'', "''")), 1));
+            }
+            None => out.push_str(word),
+        }
+        before = word.trim();
+    }
+    out
 }
 
 /// Puts the values of `LIKE $1` in place, because whether a pattern starts with
@@ -154,7 +263,7 @@ fn parameter<'a>(detail: &'a str, name: &str) -> Option<&'a str> {
 
 /// Statements in a general log. An entry is `time<TAB>id command<TAB>text`, and
 /// the text may go on over several lines.
-fn statements(log: &str) -> Vec<String> {
+fn statements(log: &str) -> Vec<Logged> {
     let mut found: Vec<String> = vec![];
     let mut open = false;
     for line in log.lines() {
@@ -173,7 +282,7 @@ fn statements(log: &str) -> Vec<String> {
             None => {}
         }
     }
-    found
+    found.into_iter().map(Logged::from).collect()
 }
 
 /// Splits an entry into command and text. MySQL writes `2026-12-28T01:00:00Z` in

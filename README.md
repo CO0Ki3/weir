@@ -5,8 +5,8 @@ Finds slow SQL queries before they are deployed.
 A weir is a low dam that measures how much water flows over it. This one reads
 the queries an application sends to its database.
 
-It reads the schema of a MySQL, MariaDB or PostgreSQL database and the statements
-sent to it and reports problems that follow
+It reads the schema of a MySQL, MariaDB, PostgreSQL or SQL Server database and the
+statements sent to it and reports problems that follow
 from the shape of the query. It uses no row counts and needs no database.
 
 ## Comparing two schemas
@@ -30,7 +30,9 @@ queries.sql:2 got worse
 
 A schema file holds `CREATE TABLE` statements or the output of
 `mysqldump --no-data`. `--database mariadb` takes that of `mariadb-dump --no-data`,
-and `--database postgresql` that of `pg_dump --schema-only`. Without query files only the schemas are compared.
+and `--database postgresql` that of `pg_dump --schema-only`. SQL Server has no such
+tool, so for `--database sqlserver` run `scripts/mssql-schema.sql`, which writes the
+schema in a form that Weir reads. Without query files only the schemas are compared.
 
 Only problems that the new schema adds are listed, so existing ones do not block
 anyone. The exit code is 1 if a query got worse, 0 if none did, and 2 on errors.
@@ -58,7 +60,9 @@ weir collect general.log > queries.sql
 Turn on the log of the server that the tests use, and this extracts every distinct
 statement from it. For MySQL and MariaDB that is the general log. For PostgreSQL 15 or later it
 is the JSON log with `log_statement = all`, read with `--database postgresql`.
-This works for any language and ORM. It misses
+For SQL Server, `scripts/mssql-log-start.sql` and `scripts/mssql-log-read.sql`
+record what arrives, including the types of parameters. This works for any language
+and ORM. It misses
 queries that no test runs.
 
 A log does not say which code sent a query, but many libraries can add that as a
@@ -99,7 +103,7 @@ For PostgreSQL, `scripts/example-app.sh` shows the same steps.
 ```yaml
 - uses: CO0Ki3/weir@master
   with:
-    database: mysql  # or mariadb, postgresql
+    database: mysql  # or mariadb, postgresql, sqlserver
     before-schema: base.sql
     after-schema: branch.sql
     before-log: base.log
@@ -155,6 +159,7 @@ its expected output.
 | `missing-value` | `INSERT` that leaves out a required column or has the wrong number of values |
 | `generated-column` | A write that gives a value to a generated column |
 | `missing-index` | An index hint or `ON CONFLICT` refers to an index that does not exist |
+| `converted-column` | A comparison with another type that keeps the index of the column from being used |
 | `type-mismatch` | PostgreSQL has no operator between the types compared |
 | `redundant-aggregate` | `GROUP BY` or `DISTINCT` where every group has one row |
 | `arbitrary-value` | A selected column that `GROUP BY` does not determine |

@@ -7,3 +7,7 @@ query loc("query.sql:2") {
 warning[full-scan]: no index can narrow the read of `products`
   - no index narrows the first read by: products.sku
 
+warning[converted-column]: `products.sku` is converted to a number before it is compared
+  - an index on it cannot look up `1234`
+  - compare it with a value of its own type
+

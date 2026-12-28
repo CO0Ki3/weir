@@ -2,7 +2,7 @@ use weir::catalog::Catalog;
 use weir::collect::collect;
 use weir::diff::{Match, find};
 use weir::lower::lower_script;
-use weir::rules::{MARIADB, MYSQL, POSTGRESQL};
+use weir::rules::{MARIADB, MYSQL, POSTGRESQL, SQLSERVER};
 
 const LOG: &str = "/usr/sbin/mysqld, Version: 8.4.13 (MySQL Community Server - GPL). started with:
 Tcp port: 3306  Unix socket: /var/run/mysqld/mysqld.sock
@@ -163,4 +163,27 @@ fn places_in_the_code_are_kept() {
     let lowered = lower_script(&queries.join(";\n"), "q.sql", &Catalog::default()).unwrap();
     assert_eq!(lowered[0].origins, ["a.rb:1", "b.rb:2"]);
     assert!(lowered[1].origins.is_empty());
+}
+
+#[test]
+fn sqlserver_log() {
+    let log = r#"
+{"sql":"SET QUOTED_IDENTIFIER ON"}
+{"sql":"select top 3 id from t where a = 3;\n"}
+{"sql":"exec sp_executesql N'select id from t where s = @p0 and a = @p1 \/*it''s*\/',N'@p0 nvarchar(4000),@p1 decimal(10,2)',@p0=N'x',@p1=5"}
+{"sql":"exec sp_executesql N'select id from t where s like @p0',N'@p0 nvarchar(4000)',@p0=N'%it''s'"}
+{"sql":"exec sp_executesql N'SET NOCOUNT ON;\nINSERT INTO t (a) VALUES (@p0);',N'@p0 int',@p0=1"}
+{"sql":"declare @p1 int\nset @p1=1\nexec sp_prepexec @p1 output,N'@P0 nvarchar(4000)',N'select id from t where s = @P0',N'x'\nselect @p1"}
+{"sql":"select name from sys.tables"}
+"#;
+    assert_eq!(
+        collect(&[log.to_string()], &SQLSERVER).queries,
+        [
+            "-- params: @p0 int\nINSERT INTO t (a) VALUES (@p0)",
+            "-- params: @p0 nvarchar(4000),@p1 decimal(10,2)\nselect id from t where s = @p0 and a = @p1 /*it's*/",
+            "-- params: @P0 nvarchar(4000)\nselect id from t where s = @P0",
+            "-- params: @p0 nvarchar(4000)\nselect id from t where s like N'%it''s'",
+            "select top 3 id from t where a = 3",
+        ]
+    );
 }

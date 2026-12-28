@@ -1,0 +1,9 @@
+query loc("query.sql:2") {
+  %0 = scan @orders as orders
+  %1 = filter %0, orders.status = 'REFUNDED'
+  %2 = project %1, [orders.id]
+}
+
+warning[full-scan]: no index can narrow the read of `orders`
+  - no index narrows the first read by: orders.status
+
