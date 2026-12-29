@@ -185,6 +185,29 @@ impl<'a> Migrations<'a> {
         self.schema.rules
     }
 
+    /// Takes the name of a table and returns its key in the schema.
+    fn table_name(&self, words: &mut Words) -> Option<String> {
+        let (schema, name) = words.path()?;
+        let key = self.schema.table_key(schema.as_deref(), &name);
+        // What stands in front of a name is never a database in PostgreSQL.
+        let other = |k: &String| {
+            let found = self.schema.table(k).and_then(|t| t.schema.as_ref());
+            self.rules().is_postgres()
+                && schema.is_some()
+                && found.is_some()
+                && found != schema.as_ref()
+        };
+        if key.as_ref().is_some_and(other) {
+            return Some(format!("{}.{name}", schema.unwrap_or_default()));
+        }
+        Some(key.unwrap_or_else(|| match schema {
+            Some(schema) if !self.schema.schemas_with(&name).is_empty() => {
+                format!("{schema}.{name}")
+            }
+            _ => name,
+        }))
+    }
+
     /// Whether a table can hold rows and have users.
     fn in_use(&self, table: &str) -> bool {
         !self.fresh.contains(table)
@@ -215,7 +238,7 @@ impl<'a> Migrations<'a> {
             if words.eat_any(&["TEMPORARY TABLE", "TEMP TABLE", "UNLOGGED TABLE", "TABLE"]) {
                 words.eat("IF NOT EXISTS");
                 // If the schema has it, this ran before, and it can have rows by now.
-                if let Some(name) = words.name()
+                if let Some(name) = self.table_name(&mut words)
                     && self.schema.table(&name).is_none()
                 {
                     self.fresh.insert(name);
@@ -227,7 +250,7 @@ impl<'a> Migrations<'a> {
         if words.eat("DROP TABLE") {
             words.eat("IF EXISTS");
             for mut part in words.parts() {
-                if let Some(name) = part.name() {
+                if let Some(name) = self.table_name(&mut part) {
                     self.schema.remove(&name);
                     self.fresh.remove(&name);
                 }
@@ -244,7 +267,7 @@ impl<'a> Migrations<'a> {
         }
         if words.eat("RENAME TABLE") {
             for mut part in words.parts() {
-                let from = part.name();
+                let from = self.table_name(&mut part);
                 part.eat("TO");
                 if let (Some(from), Some(to)) = (from, part.name()) {
                     self.rename(&from, &to);
@@ -255,12 +278,13 @@ impl<'a> Migrations<'a> {
         if words.eat_any(&["ALTER TABLE", "ALTER ONLINE TABLE", "ALTER IGNORE TABLE"]) {
             words.eat("IF EXISTS");
             words.eat("ONLY");
-            let Some(table) = words.name() else {
+            let Some(table) = self.table_name(&mut words) else {
                 return vec![];
             };
             words.eat_sign(&Token::Mul);
             if words.eat("ATTACH PARTITION") {
-                return words.name().map_or(vec![], |t| self.attach(&t));
+                let child = self.table_name(&mut words);
+                return child.map_or(vec![], |t| self.attach(&t));
             }
             return self.alter(&table, &words);
         }
@@ -273,7 +297,10 @@ impl<'a> Migrations<'a> {
         if words.eat("OPTIMIZE") {
             words.eat_any(&["NO_WRITE_TO_BINLOG", "LOCAL"]);
             words.eat("TABLE");
-            let tables = words.parts().into_iter().filter_map(|mut p| p.name());
+            let tables = words
+                .parts()
+                .into_iter()
+                .filter_map(|mut p| self.table_name(&mut p));
             let rebuilt = |t: String| {
                 let effects = vec![effect(Level::Rebuild, COPIED, "OPTIMIZE TABLE rebuilds it")];
                 self.report(&t, effects)
@@ -286,7 +313,7 @@ impl<'a> Migrations<'a> {
     /// A write to every row, as when a new column is filled.
     fn write(&self, tokens: &[Token], mut words: Words) -> Vec<Diagnostic> {
         words.eat("ONLY");
-        let Some(table) = words.name() else {
+        let Some(table) = self.table_name(&mut words) else {
             return vec![];
         };
         let narrowed = ["WHERE", "LIMIT", "JOIN", "FROM", "USING"];
@@ -337,12 +364,9 @@ impl<'a> Migrations<'a> {
             if !index && !words.eat("TABLE") || options || words.eat("CONCURRENTLY") {
                 return vec![];
             }
-            let Some(name) = words.name() else {
-                return vec![];
-            };
             let table = match index {
-                true => self.table_of_index(&name),
-                false => Some(name),
+                true => words.name().and_then(|n| self.table_of_index(&n)),
+                false => self.table_name(&mut words),
             };
             let why = "REINDEX without CONCURRENTLY";
             let effect = effect(Level::Read, INDEXED, why).advice("use REINDEX CONCURRENTLY");
@@ -362,8 +386,7 @@ impl<'a> Migrations<'a> {
         words.eat_any(&["FREEZE", "VERBOSE", "ANALYZE"]);
         let effect = effect(Level::Nothing, REWRITTEN, "the whole table is written anew")
             .advice("pg_repack does this while the table is in use");
-        words
-            .name()
+        self.table_name(&mut words)
             .map_or(vec![], |t| self.report(&t, vec![effect]))
     }
 
@@ -446,13 +469,16 @@ impl<'a> Migrations<'a> {
     }
 
     fn rename(&mut self, from: &str, to: &str) {
+        let mut key = to.to_string();
         if let Some(table) = self.schema.remove(from) {
-            self.schema.insert(to.to_string(), table);
+            let schema = table.schema.clone();
+            self.schema.place(to, table);
+            key = self.schema.table_key(schema.as_deref(), to).unwrap_or(key);
         }
         if self.fresh.remove(from) {
-            self.fresh.insert(to.to_string());
+            self.fresh.insert(key);
         } else {
-            self.fresh.remove(to);
+            self.fresh.remove(&key);
         }
     }
 
@@ -478,7 +504,7 @@ impl<'a> Migrations<'a> {
         };
         // That of a partitioned table alone holds nothing yet.
         let only = words.eat("ONLY");
-        let Some(table) = words.name() else {
+        let Some(table) = self.table_name(&mut words) else {
             return vec![];
         };
         if maybe
@@ -1355,7 +1381,7 @@ impl<'a> Migrations<'a> {
         if words.eat("FOREIGN KEY") {
             words.group();
             words.eat("REFERENCES");
-            let parent = words.name();
+            let parent = self.table_name(&mut words);
             if !valid {
                 return vec![];
             }

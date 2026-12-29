@@ -6,7 +6,7 @@ use crate::catalog::{
     Catalog, Index, IndexPart, Method, SeekPart, Table, plain_column, read_foreign_key, read_table,
 };
 use crate::chunk::{Chunk, split_definitions};
-use crate::lower::{self, last_name, lower_expression};
+use crate::lower::{self, last_name, lower_expression, schema_of};
 use crate::print;
 use crate::rules::{POSTGRESQL, Rules};
 use sqlparser::ast::{self, AlterColumnOperation, AlterTableOperation, Statement, TableConstraint};
@@ -120,10 +120,24 @@ fn note(chunk: &Chunk, catalog: &mut Catalog) {
         && chunk.has_word("BEFORE")
         && chunk.has_word("INSERT")
         && chunk.has_word("TRIGGER")
-        && let Some(table) = after("ON").and_then(|t| catalog.table_mut(&t))
+        && let Some(table) = table_after(chunk, "ON", catalog)
     {
         table.filled_by_trigger = true;
     }
+}
+
+/// The table whose name follows a word.
+fn table_after<'a>(chunk: &Chunk, word: &str, catalog: &'a mut Catalog) -> Option<&'a mut Table> {
+    let (schema, name) = chunk.path_after(word)?;
+    let key = catalog.table_key(schema.as_deref(), &name)?;
+    catalog.table_mut(&key)
+}
+
+/// The key of a table that a statement names, or the name itself if there is none.
+fn key_of(name: &ast::ObjectName, catalog: &Catalog) -> String {
+    let last = last_name(name);
+    let key = catalog.table_key(schema_of(name).as_deref(), &last);
+    key.unwrap_or(last)
 }
 
 /// Notes that something else happens in place of a write. The kinds of writes
@@ -140,7 +154,7 @@ fn redirect(chunk: &Chunk, word: &str, catalog: &mut Catalog) {
         let view = catalog.views.get_mut(&key);
         view.into_iter()
             .for_each(|v| v.redirected.extend(kinds.clone()));
-    } else if let Some(table) = catalog.table_mut(&name) {
+    } else if let Some(table) = table_after(chunk, word, catalog) {
         table.filled_by_trigger |= kinds.iter().any(|k| k == "INSERT");
     }
 }
@@ -210,9 +224,7 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
             return Ok(());
         }
         if chunk.alters(&["INHERIT"]) {
-            let parent = chunk
-                .name_after("INHERIT")
-                .and_then(|t| catalog.table_mut(&t));
+            let parent = table_after(&chunk, "INHERIT", catalog);
             parent.into_iter().for_each(|t| t.inherited = true);
             return Ok(());
         }
@@ -234,7 +246,8 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
             table.partitioned = partitioned;
             // A dump lists only what the child adds.
             for parent in create.inherits.iter().flatten() {
-                if let Some(parent) = catalog.table_mut(&last_name(parent)) {
+                let parent = key_of(parent, catalog);
+                if let Some(parent) = catalog.table_mut(&parent) {
                     parent.inherited = true;
                     let own: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
                     let more = parent.columns.iter().filter(|c| !own.contains(&c.name));
@@ -252,13 +265,13 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
                     .replace(['"', '[', ']'], "");
                 c.has_default |= catalog.defaulting.contains(&domain);
             }
-            if catalog.insert(name.clone(), table).is_some() {
+            if !catalog.place(&name, table) {
                 return Err(format!("table `{name}` is defined twice"));
             }
             Ok(())
         }
         Statement::CreateIndex(create) => {
-            let name = last_name(&create.table_name);
+            let name = key_of(&create.table_name, catalog);
             let mut index = read_index(&create, &name, catalog);
             index.clustered = clustered;
             // The first index of a view of SQL Server makes it keep its rows.
@@ -271,7 +284,7 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
             Ok(())
         }
         Statement::AlterTable(alter) => {
-            let name = last_name(&alter.name);
+            let name = key_of(&alter.name, catalog);
             for operation in &alter.operations {
                 let table = catalog
                     .table_mut(&name)

@@ -28,13 +28,16 @@ struct Item {
     name: String,
     /// The definition without the name: `varchar(20) not null`, or `(a, b) using btree`.
     text: Vec<Token>,
+    /// The table that a foreign key refers to.
+    target: Option<String>,
     /// Made by MySQL for a foreign key, and gone when another index serves it.
     implied: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Table {
-    /// The last part of the name, in lower case.
+    /// The last part of the name, in lower case. A schema other than the default
+    /// one stands in front of it.
     name: String,
     /// The whole name as written.
     path: Vec<Token>,
@@ -65,6 +68,8 @@ pub struct Replay {
     after: Vec<String>,
     /// Temporary tables, which are gone in the end.
     temporary: Vec<String>,
+    /// The schema or database that names without one belong to.
+    current: Option<String>,
     /// Whether the constraints read now belong to one CREATE TABLE.
     creating: bool,
 }
@@ -173,6 +178,7 @@ impl Replay {
             before: vec![],
             after: vec![],
             temporary: vec![],
+            current: None,
             creating: false,
         })
     }
@@ -211,6 +217,75 @@ impl Replay {
         table.ok_or(format!("table `{name}` is not known at this point"))
     }
 
+    /// How a table is called here.
+    fn key(&self, path: (Option<String>, String)) -> String {
+        let (schema, name) = path;
+        match schema.or(self.current.clone()) {
+            Some(schema) if !self.rules.is_postgres() || schema != "public" => {
+                format!("{schema}.{name}")
+            }
+            _ => name,
+        }
+    }
+
+    /// Takes the name of a table or a view that should be there.
+    fn known(&self, words: &mut Words) -> Option<String> {
+        let (schema, name) = words.path()?;
+        let bare = schema.is_none();
+        let key = self.key((schema, name.clone()));
+        let there = |k: &String| self.has(k) || self.views.iter().any(|v| v.0 == *k);
+        if there(&key) {
+            return Some(key);
+        }
+        // The database of MySQL is often left out, and a role can bring a search path.
+        if (bare || self.rules.is_mysql()) && there(&name) {
+            return Some(name);
+        }
+        if bare {
+            let end = format!(".{name}");
+            let names = self.tables.iter().map(|t| &t.name);
+            let mut found = names
+                .chain(self.views.iter().map(|v| &v.0))
+                .filter(|n| n.ends_with(&end));
+            if let (Some(only), None) = (found.next(), found.next()) {
+                return Some(only.clone());
+            }
+        }
+        Some(key)
+    }
+
+    /// The table that a foreign key refers to.
+    fn target(&self, tokens: &[Token]) -> Option<String> {
+        let at = tokens.iter().position(|t| is(t, "REFERENCES"))?;
+        self.known(&mut Words {
+            left: &tokens[at + 1..],
+        })
+    }
+
+    /// Follows `SET search_path` and `USE`.
+    fn enter(&mut self, words: &Words) {
+        let mut words = words.clone();
+        if words.eat("USE") {
+            self.current = words.name();
+            return;
+        }
+        words.eat("SET");
+        words.eat_any(&["SESSION", "LOCAL"]);
+        if !self.rules.is_postgres() || !words.eat("SEARCH_PATH") {
+            return;
+        }
+        if !words.eat("TO") {
+            words.eat_sign(&Token::Eq);
+        }
+        let first = words.left.iter().find_map(|t| match t {
+            Token::Word(w) => Some(w.value.to_lowercase()),
+            Token::SingleQuotedString(s) => Some(s.to_lowercase()),
+            _ => None,
+        });
+        self.current = first
+            .filter(|f| f != "public" && f != "default" && !f.starts_with('$') && !f.is_empty());
+    }
+
     fn has(&self, name: &str) -> bool {
         self.tables.iter().any(|t| t.name == name)
     }
@@ -238,6 +313,7 @@ impl Replay {
                 false => Ok(()),
             };
         }
+        self.enter(&words);
         if IGNORED.iter().any(|w| words.clone().eat(w)) {
             return Ok(());
         }
@@ -246,7 +322,7 @@ impl Replay {
         }
         if words.eat("RENAME TABLE") {
             for mut part in words.parts() {
-                let from = part.name().ok_or("no name")?;
+                let from = self.known(&mut part).ok_or("no name")?;
                 part.eat("TO");
                 self.rename(&from, part.left)?;
             }
@@ -282,7 +358,7 @@ impl Replay {
             }
             let maybe = words.eat("IF EXISTS");
             words.eat("ONLY");
-            let name = words.name().ok_or("no name")?;
+            let name = self.known(&mut words).ok_or("no name")?;
             words.eat_sign(&Token::Mul);
             if self.temporary.contains(&name) || maybe && !self.has(&name) {
                 return Ok(());
@@ -298,7 +374,7 @@ impl Replay {
     /// `None` if this kind of object is not known.
     fn create(&mut self, chunk: &Chunk, mut words: Words) -> Option<Result<(), String>> {
         if chunk.is_create_view() {
-            let name = chunk.name_after("VIEW")?;
+            let name = self.key(chunk.path_after("VIEW")?);
             self.views.retain(|v| v.0 != name);
             self.views.push((name, chunk.text()));
             return Some(Ok(()));
@@ -334,8 +410,13 @@ impl Replay {
     fn create_table(&mut self, mut words: Words, temporary: bool) -> Result<(), String> {
         let maybe = words.eat("IF NOT EXISTS");
         let start = words.left;
-        let name = words.name().ok_or("no name")?;
-        let path = start[..start.len() - words.left.len()].to_vec();
+        let (schema, last) = words.path().ok_or("no name")?;
+        let bare = schema.is_none();
+        let name = self.key((schema, last));
+        let mut path = start[..start.len() - words.left.len()].to_vec();
+        if bare && let Some(schema) = &self.current {
+            path.splice(0..0, [self.quoted(schema), Token::Period]);
+        }
         if temporary {
             self.temporary.push(name);
             return Ok(());
@@ -362,7 +443,7 @@ impl Replay {
         if let Some(left) = copied {
             let mut from = Words { left };
             from.eat("LIKE");
-            let from = from.name().ok_or("no name")?;
+            let from = self.known(&mut from).ok_or("no name")?;
             let from = self.table(&from)?.clone();
             // Foreign keys stay behind, but not the indexes made for them, which
             // still give way to others.
@@ -408,12 +489,21 @@ impl Replay {
         for part in parts.iter().filter(|p| is_constraint(p)) {
             self.add_constraint(name, part.clone())?;
         }
+        // A table can refer to itself before its primary key is written.
+        self.creating = false;
+        let keys = self.table(name)?.items.clone();
+        for (i, mut item) in keys.into_iter().enumerate() {
+            if item.kind == Kind::Foreign {
+                self.complete_reference(name, &mut item)?;
+                self.table(name)?.items[i] = item;
+            }
+        }
         Ok(())
     }
 
     /// A partition has what its parent has.
     fn partition(&mut self, mut table: Table, mut words: Words) -> Result<(), String> {
-        let parent = words.name().ok_or("no name")?;
+        let parent = self.known(&mut words).ok_or("no name")?;
         let from = self.table(&parent)?.clone();
         let at = words.position(&["PARTITION"]);
         table.tail = at.map_or(vec![], |i| words.left[i..].to_vec());
@@ -449,7 +539,7 @@ impl Replay {
         if words.eat("TABLE") {
             let maybe = words.eat("IF EXISTS");
             for mut part in words.parts() {
-                let name = part.name()?;
+                let name = self.known(&mut part)?;
                 if self.temporary.contains(&name) && !self.has(&name) {
                     continue;
                 }
@@ -465,9 +555,7 @@ impl Replay {
                 });
                 // CASCADE of PostgreSQL. Elsewhere such keys prevent the DROP.
                 for table in &mut self.tables {
-                    table.items.retain(|i| {
-                        i.kind != Kind::Foreign || referenced(&i.text).as_deref() != Some(&name)
-                    });
+                    table.items.retain(|i| i.target.as_ref() != Some(&name));
                 }
             }
             return Some(Ok(()));
@@ -475,7 +563,7 @@ impl Replay {
         if words.eat_any(&["VIEW", "MATERIALIZED VIEW"]) {
             words.eat("IF EXISTS");
             for mut part in words.parts() {
-                let name = part.name()?;
+                let name = self.known(&mut part)?;
                 self.views.retain(|v| v.0 != name);
                 if !self.has(&name) {
                     self.indexes.retain(|i| i.table != name);
@@ -489,7 +577,7 @@ impl Replay {
             for mut part in words.parts() {
                 let name = part.name()?;
                 if part.eat("ON") {
-                    let table = part.name()?;
+                    let table = self.known(&mut part)?;
                     if let Err(e) = self.drop_item(
                         &table,
                         &name,
@@ -516,44 +604,46 @@ impl Replay {
             .then_some(Ok(()))
     }
 
-    fn rename(&mut self, from: &str, to: &[Token]) -> Result<(), String> {
+    fn rename(&mut self, from: &str, to: &[Token]) -> Result<String, String> {
         let mut words = Words { left: to };
-        let name = words.name().ok_or("no new name")?;
+        let (schema, last) = words.path().ok_or("no new name")?;
         let mut path = to[..to.len() - words.left.len()].to_vec();
+        self.table(from)?;
+        // Without a schema, the table stays where it is.
+        let name = match (&schema, from.rsplit_once('.')) {
+            (None, Some((old, _))) => format!("{old}.{last}"),
+            (None, None) => last,
+            _ => {
+                let schema = schema.clone();
+                self.key((schema, last))
+            }
+        };
         let table = self.table(from)?;
-        // PostgreSQL keeps the schema, which the new name must not have.
         if path.len() == 1 && table.path.len() == 3 {
-            let mut whole = table.path[..2].to_vec();
-            whole.append(&mut path);
-            path = whole;
+            path.splice(0..0, table.path[..2].iter().cloned());
         }
-        (table.name, table.path) = (name.clone(), path);
+        (table.name, table.path) = (name.clone(), path.clone());
         for index in self.indexes.iter_mut().filter(|i| i.table == from) {
             index.table = name.clone();
         }
-        let last = to
-            .iter()
-            .rev()
-            .find(|t| matches!(t, Token::Word(_)))
-            .cloned();
-        let last = last.ok_or("no new name")?;
         for table in &mut self.tables {
             if table.parent.as_deref() == Some(from) {
                 table.parent = Some(name.clone());
             }
-            for item in table.items.iter_mut().filter(|i| i.kind == Kind::Foreign) {
-                if referenced(&item.text).as_deref() == Some(from)
+            for item in table.items.iter_mut() {
+                if item.target.as_deref() == Some(from)
                     && let Some(at) = item.text.iter().position(|t| is(t, "REFERENCES"))
                 {
-                    let mut end = at + 1;
-                    while item.text.get(end + 1) == Some(&Token::Period) {
+                    let mut end = at + 2;
+                    while item.text.get(end) == Some(&Token::Period) {
                         end += 2;
                     }
-                    item.text[end] = last.clone();
+                    item.text.splice(at + 1..end, path.iter().cloned());
+                    item.target = Some(name.clone());
                 }
             }
         }
-        Ok(())
+        Ok(name)
     }
 
     fn rename_index(&mut self, old: &str, new: &str) {
@@ -589,7 +679,7 @@ impl Replay {
             return Err("this form of CREATE INDEX is not understood".into());
         }
         words.eat("ONLY");
-        let table = words.name().ok_or("no table")?;
+        let table = self.known(&mut words).ok_or("no table")?;
         if self.temporary.contains(&table) {
             return Ok(());
         }
@@ -662,6 +752,7 @@ impl Replay {
                 kind,
                 name,
                 text: body,
+                target: None,
                 implied: false,
             },
         )?;
@@ -701,6 +792,7 @@ impl Replay {
                 kind: Kind::Column,
                 name,
                 text: definition,
+                target: None,
                 implied: false,
             },
         );
@@ -731,6 +823,7 @@ impl Replay {
                 kind,
                 name,
                 text,
+                target: None,
                 implied: false,
             });
         };
@@ -979,6 +1072,7 @@ impl Replay {
                     kind,
                     name: name.unwrap_or(index.name),
                     text,
+                    target: None,
                     implied: false,
                 },
             );
@@ -1013,6 +1107,7 @@ impl Replay {
                 kind,
                 name: name.unwrap_or_default(),
                 text,
+                target: None,
                 implied: false,
             },
         )
@@ -1023,6 +1118,7 @@ impl Replay {
         let postgres = self.rules.is_postgres();
         if item.kind == Kind::Foreign {
             self.complete_reference(table, &mut item)?;
+            item.target = self.target(&item.text);
         }
         if item.kind == Kind::Primary && !postgres {
             item.name = "primary".into();
@@ -1030,7 +1126,7 @@ impl Replay {
         if self.creating && postgres && matches!(item.kind, Kind::Primary | Kind::Unique) {
             // PostgreSQL makes one index of two equal keys, and prefers a name that was given.
             let made_up = [
-                &[table.to_string()][..],
+                &[last_part(table).to_string()][..],
                 &columns_of(&item.text),
                 &["key".into()],
             ];
@@ -1058,7 +1154,7 @@ impl Replay {
         }
         if item.name.is_empty() {
             item.name = match (postgres, item.kind) {
-                (true, Kind::Primary) => self.free_name(format!("{table}_pkey")),
+                (true, Kind::Primary) => self.free_name(format!("{}_pkey", last_part(table))),
                 (true, kind) => {
                     let mut columns = match kind {
                         Kind::Check => self.columns_in(table, &item.text),
@@ -1073,7 +1169,7 @@ impl Replay {
                         Kind::Check => "check",
                         _ => "excl",
                     };
-                    let parts: Vec<String> = [table.to_string()]
+                    let parts: Vec<String> = [last_part(table).to_string()]
                         .into_iter()
                         .chain(columns)
                         .chain([end.into()])
@@ -1136,8 +1232,8 @@ impl Replay {
         let mut words = Words {
             left: &item.text[at + 1..],
         };
-        let target = words.name().ok_or("no table")?;
-        if words.left.first() == Some(&Token::LParen) {
+        let target = self.known(&mut words).ok_or("no table")?;
+        if words.left.first() == Some(&Token::LParen) || self.creating && target == table {
             return Ok(());
         }
         let place = item.text.len() - words.left.len();
@@ -1199,7 +1295,7 @@ impl Replay {
     }
 
     fn index_name(&self, table: &str, tokens: &[Token]) -> String {
-        let parts: Vec<String> = [table.to_string()]
+        let parts: Vec<String> = [last_part(table).to_string()]
             .into_iter()
             .chain(columns_of(tokens))
             .chain(["idx".into()])
@@ -1209,7 +1305,7 @@ impl Replay {
 
     /// Names such as `orders_ibfk_1`, one above the highest.
     fn numbered(&self, table: &str, kind: &str) -> String {
-        let start = format!("{table}_{kind}");
+        let start = format!("{}_{kind}", last_part(table));
         let items = self.tables.iter().flat_map(|t| &t.items);
         let numbers = items.filter_map(|i| i.name.strip_prefix(&start)?.parse::<u32>().ok());
         format!("{start}{}", numbers.max().unwrap_or(0) + 1)
@@ -1275,7 +1371,7 @@ impl Replay {
                 table.items.remove(at);
             }
             // A name that MySQL made up is not passed on.
-            let made_up = key.starts_with(&format!("{name}_ibfk_"));
+            let made_up = key.starts_with(&format!("{}_ibfk_", last_part(name)));
             let first = if made_up { columns[0].clone() } else { key };
             let taken = |n: &String| {
                 table.items.iter().any(|i| {
@@ -1294,6 +1390,7 @@ impl Replay {
                 kind: Kind::Index,
                 name: index,
                 text: text[..end].to_vec(),
+                target: None,
                 implied: true,
             });
         }
@@ -1376,10 +1473,11 @@ impl Replay {
         }
         for other in &mut self.tables {
             for item in other.items.iter_mut().filter(|i| i.kind == Kind::Foreign) {
-                if referenced(&item.text).as_deref() == Some(table)
+                if item.target.as_deref() == Some(table)
                     && let Some(at) = item.text.iter().position(|t| is(t, "REFERENCES"))
                 {
-                    change(&mut item.text[at + 2..]);
+                    let open = item.text[at..].iter().position(|t| *t == Token::LParen);
+                    change(&mut item.text[at + open.unwrap_or(0)..]);
                 }
             }
         }
@@ -1500,16 +1598,22 @@ impl Replay {
             };
         }
         if words.eat("RENAME") {
-            if words.eat_any(&["INDEX", "KEY", "CONSTRAINT"]) {
+            let constraint = words.eat("CONSTRAINT");
+            if constraint || words.eat_any(&["INDEX", "KEY"]) {
                 let old = words.name().ok_or("no name")?;
                 words.eat("TO");
                 let new = words.name().ok_or("no name")?;
                 let items = &mut self.table(&name)?.items;
                 let item = items
                     .iter_mut()
-                    .find(|i| i.kind != Kind::Column && i.name == old);
-                item.ok_or(format!("`{old}` is not known at this point on `{name}`"))?
-                    .name = new;
+                    .filter(|i| i.kind != Kind::Column)
+                    // A foreign key of MySQL and its index can have the same name.
+                    .filter(|i| constraint || !matches!(i.kind, Kind::Foreign | Kind::Check))
+                    .find(|i| i.name == old);
+                let item = item.ok_or(format!("`{old}` is not known at this point on `{name}`"))?;
+                item.name = new;
+                // It belongs to the user from now on.
+                item.implied = false;
                 return Ok(true);
             }
             let column = words.eat("COLUMN");
@@ -1523,8 +1627,7 @@ impl Replay {
                 return Ok(true);
             }
             words.eat_any(&["TO", "AS"]);
-            self.rename(&name, words.left)?;
-            *table = words.name().ok_or("no name")?;
+            *table = self.rename(&name, words.left)?;
             return Ok(true);
         }
         match postgres {
@@ -1885,8 +1988,14 @@ impl Replay {
                 "SET",
             ]));
         }
+        if words.eat("SET SCHEMA") {
+            let schema = words.left.first().cloned().ok_or("no schema")?;
+            let last = self.table(table)?.path.last().cloned().ok_or("no name")?;
+            self.rename(table, &[schema, Token::Period, last])?;
+            return Ok(true);
+        }
         if words.eat("ATTACH PARTITION") {
-            let child = words.name().ok_or("no partition")?;
+            let child = self.known(&mut words).ok_or("no partition")?;
             self.table(&child)?.parent = Some(table.to_string());
             // Indexes and keys that the child lacks are made.
             let from = self.table(table)?.clone();
@@ -1931,7 +2040,7 @@ impl Replay {
             return Ok(true);
         }
         if words.eat("DETACH PARTITION") {
-            let child = words.name().ok_or("no partition")?;
+            let child = self.known(&mut words).ok_or("no partition")?;
             self.table(&child)?.parent = None;
             return Ok(true);
         }
@@ -2008,7 +2117,7 @@ impl Replay {
                 .iter()
                 .filter(materialized)
                 .find(|v| v.0 == index.table);
-            let Some(path) = path.or(view.map(|v| spell(&self.quoted(&v.0)))) else {
+            let Some(path) = path.or(view.map(|v| self.view_path(&v.0))) else {
                 continue;
             };
             let unique = if index.unique { "UNIQUE " } else { "" };
@@ -2020,6 +2129,11 @@ impl Replay {
         }
         self.after.iter().for_each(|a| add(a.clone()));
         out
+    }
+
+    fn view_path(&self, name: &str) -> String {
+        let parts = name.split('.').map(|p| spell(&self.quoted(p)));
+        parts.collect::<Vec<_>>().join(".")
     }
 
     /// An index can hold the start of a text. That goes with the type of the column.
@@ -2235,13 +2349,9 @@ fn is_constraint(words: &Words) -> bool {
     starts.iter().any(|s| words.eat(s))
 }
 
-/// The table behind REFERENCES.
-fn referenced(tokens: &[Token]) -> Option<String> {
-    let at = tokens.iter().position(|t| is(t, "REFERENCES"))?;
-    Words {
-        left: &tokens[at + 1..],
-    }
-    .name()
+/// The name of a table without its schema.
+fn last_part(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
 }
 
 /// The columns in the first parentheses. Expressions are left out.

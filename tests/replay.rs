@@ -201,3 +201,10 @@ fn one_statement_has_an_order_of_its_own() {
     .unwrap();
     assert!(shown(&found, "t").starts_with("b int; a date; id int!; c int"));
 }
+
+#[test]
+fn a_table_can_refer_to_itself_early() {
+    let sql = "create table t (id int not null, up int references t, primary key (id));";
+    let found = replay(&POSTGRESQL, &[sql]).unwrap();
+    assert_eq!(found.table("t").unwrap().foreign_keys[0].references, ["id"]);
+}

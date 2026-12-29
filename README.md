@@ -43,6 +43,12 @@ schema in a form that Weir reads. `--database sqlite` takes the output of
 `sqlite3 app.db .schema`, and `--database oracle` that of `scripts/oracle-schema.sql`
 in SQL*Plus. Without query files only the schemas are compared.
 
+Tables of the same name in several schemas go by both names, as in `stock.items`, except
+in the default schema. A query has to name the schema then, because Weir does not know
+the search path of its session or the current database. If it does not, the query is
+reported as not understood. For MySQL, `mysqldump --databases sales stock` writes several
+databases into one file.
+
 ### Without a database
 
 For MySQL, MariaDB and PostgreSQL, a schema can also be a folder of SQL migrations, as
@@ -401,7 +407,6 @@ Query files and the JSON output are described in [docs/queries.md](docs/queries.
 
 - Schemas given as migrations of SQL Server, SQLite and Oracle, or in a form other than
   SQL. Run them against an empty database and dump the result.
-- Two databases that share a table name.
 - The extra cost of a lookup that has to try every partition.
 - Migrations of SQL Server, SQLite and Oracle.
 

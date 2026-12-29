@@ -45,15 +45,22 @@ impl<'a> Words<'a> {
 
     /// The last part of the name that comes next.
     pub fn name(&mut self) -> Option<String> {
-        let mut name = None;
+        self.path().map(|(_, name)| name)
+    }
+
+    /// The name that comes next, and the schema in front of it.
+    pub fn path(&mut self) -> Option<(Option<String>, String)> {
+        let mut schema = None;
+        let mut name: Option<String> = None;
         while let Some((Token::Word(w), rest)) = self.left.split_first() {
+            schema = name.take();
             name = Some(w.value.to_lowercase());
             self.left = rest;
             if !self.eat_sign(&Token::Period) {
                 break;
             }
         }
-        name
+        name.map(|n| (schema, n))
     }
 
     /// What is inside the parentheses that come next.

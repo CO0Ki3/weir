@@ -24,6 +24,8 @@ pub struct Relation {
     pub shared: bool,
     /// Indexes named in `USE`, `FORCE` or `IGNORE INDEX`.
     pub index_hints: Vec<String>,
+    /// As written in front of a table without an alias.
+    pub schema: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]

@@ -58,6 +58,8 @@ impl Column {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKey {
     pub columns: Vec<String>,
+    /// As written. `table` is the key in the catalog.
+    pub schema: Option<String>,
     pub table: String,
     pub references: Vec<String>,
 }
@@ -285,7 +287,115 @@ impl Catalog {
         }
     }
 
-    /// Names are matched without case and without the database qualifier.
+    /// The schema that a name without one means first.
+    fn default_schema(&self) -> Option<&'static str> {
+        match self.rules.engine {
+            Engine::PostgreSql => Some("public"),
+            Engine::SqlServer => Some("dbo"),
+            _ => None,
+        }
+    }
+
+    fn is_default(&self, schema: Option<&str>) -> bool {
+        schema.is_none_or(|s| self.default_schema() == Some(s))
+    }
+
+    /// Adds a table under its last name. If several schemas have one of that name,
+    /// only that of the default schema keeps it, and the others go by both parts.
+    /// False if the table is there already.
+    pub fn place(&mut self, name: &str, table: Table) -> bool {
+        let full = |t: &Table| format!("{}.{name}", t.schema.as_deref().unwrap_or_default());
+        let default = self.is_default(table.schema.as_deref());
+        let key = match self.tables.get(name) {
+            Some(old) if old.schema == table.schema || old.schema.is_none() && default => {
+                return false;
+            }
+            Some(old) if !self.is_default(old.schema.as_deref()) => {
+                let key = full(old);
+                let old = self.tables.remove(name).expect("just found");
+                self.tables.insert(key, old);
+                if default {
+                    name.to_string()
+                } else {
+                    full(&table)
+                }
+            }
+            Some(_) if default => return false,
+            None if default || self.schemas_with(name).is_empty() => name.to_string(),
+            _ => full(&table),
+        };
+        self.tables.insert(key, table).is_none()
+    }
+
+    /// The schemas of the tables with this name, if they need them to be told apart.
+    pub fn schemas_with(&self, name: &str) -> Vec<&str> {
+        let tables = self.tables.iter().filter_map(|(key, table)| {
+            let schema = table.schema.as_deref()?;
+            let rest = key.strip_prefix(schema)?.strip_prefix('.')?;
+            (rest == name).then_some(schema)
+        });
+        tables.collect()
+    }
+
+    /// The key of the table that a name means. A schema that is not in the dump does
+    /// not count, since two test databases often have different names.
+    pub fn table_key(&self, schema: Option<&str>, name: &str) -> Option<String> {
+        if let Some(schema) = schema {
+            let full = format!("{schema}.{name}");
+            if self.tables.contains_key(&full) {
+                return Some(full);
+            }
+        }
+        let table = self.tables.get(name)?;
+        let same = schema.is_none() || table.schema.as_deref() == schema;
+        let other = self.schemas_with(name).is_empty() || table.schema.is_none();
+        (same || other).then(|| name.to_string())
+    }
+
+    /// Lets foreign keys name their tables like everything else.
+    fn settle(&mut self) {
+        let shell = self.clone();
+        for table in self.tables.values_mut() {
+            for key in &mut table.foreign_keys {
+                let schema = key.schema.as_deref().or(table.schema.as_deref());
+                if let Some(found) = shell.table_key(schema, &key.table) {
+                    key.table = found;
+                }
+            }
+        }
+    }
+
+    /// Names tables alike in two versions of a schema, of which one can have a
+    /// second table of the same name.
+    pub fn align(&mut self, other: &mut Catalog) {
+        let shared = |c: &Catalog| -> BTreeSet<String> {
+            let keys = c.tables.iter().filter_map(|(key, t)| {
+                let rest = key.strip_prefix(t.schema.as_deref()?)?.strip_prefix('.')?;
+                Some(rest.to_string())
+            });
+            keys.collect()
+        };
+        let names: BTreeSet<String> = shared(self).union(&shared(other)).cloned().collect();
+        for name in names {
+            self.qualify(&name);
+            other.qualify(&name);
+        }
+    }
+
+    fn qualify(&mut self, name: &str) {
+        let schema = self.tables.get(name).and_then(|t| t.schema.clone());
+        let Some(schema) = schema.filter(|s| !self.is_default(Some(s))) else {
+            return;
+        };
+        let full = format!("{schema}.{name}");
+        let table = self.tables.remove(name).expect("just found");
+        self.tables.insert(full.clone(), table);
+        let keys = self.tables.values_mut().flat_map(|t| &mut t.foreign_keys);
+        keys.filter(|k| k.table == name)
+            .for_each(|k| k.table = full.clone());
+    }
+
+    /// Names are matched without case. See `table_key` for the schema.
     pub fn table(&self, name: &str) -> Option<&Table> {
         self.tables.get(name)
     }
@@ -366,22 +476,26 @@ impl Catalog {
 
     /// Reads the schema in the form that the tools of a database write it.
     pub fn read(sql: &str, rules: &'static Rules) -> Result<Catalog, String> {
-        match rules.engine {
+        let mut catalog = match rules.engine {
             Engine::MySql | Engine::MariaDb => Catalog::parse_mysql(sql, rules),
             Engine::PostgreSql | Engine::SqlServer | Engine::Sqlite | Engine::Oracle => {
                 Catalog::parse_definitions(sql, rules)
             }
-        }
+        }?;
+        catalog.settle();
+        Ok(catalog)
     }
 
     pub fn parse(sql: &str) -> Result<Catalog, String> {
-        Catalog::parse_mysql(sql, &rules::MYSQL)
+        Catalog::read(sql, &rules::MYSQL)
     }
 
     /// Reads `CREATE TABLE` statements, or a whole `mysqldump --no-data`.
     fn parse_mysql(sql: &str, rules: &'static Rules) -> Result<Catalog, String> {
         let mut catalog = Catalog::new(rules);
         let (sql, filled) = without_routines(sql);
+        // Of a dump with several databases
+        let mut database: Option<String> = None;
         for mut chunk in split_statements(&sql, rules)? {
             let at = chunk.line;
             // mysqldump writes a placeholder for each view first. The last one counts.
@@ -391,9 +505,12 @@ impl Catalog {
                 }
                 continue;
             }
+            if chunk.starts_with(&["USE"]) {
+                database = chunk.name_after("USE");
+                continue;
+            }
             // Session settings do not change any table.
             if chunk.starts_with(&["SET"])
-                || chunk.starts_with(&["USE"])
                 || chunk.starts_with(&["LOCK"])
                 || chunk.starts_with(&["UNLOCK"])
                 // Sequences of MariaDB
@@ -422,7 +539,8 @@ impl Catalog {
                         .into_iter()
                         .partition(|i| invisible.contains(&i.name.to_lowercase()));
                     (table.invisible, table.indexes) = (hidden, usable);
-                    if catalog.tables.insert(name.clone(), table).is_some() {
+                    table.schema = table.schema.or(database.clone());
+                    if !catalog.place(&name, table) {
                         return Err(format!("line {at}: table `{name}` is defined twice"));
                     }
                 }
@@ -431,7 +549,10 @@ impl Catalog {
                     names,
                     ..
                 }) => names.iter().for_each(|n| {
-                    catalog.tables.remove(&last_name(n));
+                    let schema = schema_of(n).or(database.clone());
+                    if let Some(key) = catalog.table_key(schema.as_deref(), &last_name(n)) {
+                        catalog.tables.remove(&key);
+                    }
                 }),
                 // Anything skipped here could change the schema, so refuse it.
                 Ok(other) => {
@@ -763,6 +884,7 @@ pub fn read_foreign_key(key: &ast::ForeignKeyConstraint) -> ForeignKey {
     let list = |names: &[ast::Ident]| names.iter().map(|n| n.value.to_lowercase()).collect();
     ForeignKey {
         columns: list(&key.columns),
+        schema: schema_of(&key.foreign_table),
         table: last_name(&key.foreign_table),
         references: list(&key.referred_columns),
     }

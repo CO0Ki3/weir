@@ -501,10 +501,15 @@ impl Lower<'_> {
         } else {
             WriteKind::Insert
         };
+        if self.view_key(name).is_none()
+            && let Some(reason) = self.ambiguous(name)
+        {
+            return unknown_op(&reason, insert);
+        }
         let behind = self.behind(name, WriteKind::Insert);
         let table = match &behind {
             Behind::Table { table, .. } => table.clone(),
-            _ => named_table.clone(),
+            _ => self.table_name(name),
         };
         let mut names: Vec<String> = insert.columns.iter().map(last_name).collect();
         let mut width = None;
@@ -546,7 +551,7 @@ impl Lower<'_> {
             None => Op::Values { values: vec![] },
         };
         self.scopes.push(vec![]);
-        let rel = self.relation(table.clone(), Some(table.clone()));
+        let rel = self.relation(named_table.clone(), Some(table.clone()));
         // Columns that the statement can name.
         let mut visible = self.columns_of(&table);
         let mut supplied = vec![];
@@ -1612,6 +1617,34 @@ impl Lower<'_> {
         op
     }
 
+    /// The key of a table, or its name if the schema does not have it.
+    fn table_name(&self, name: &ast::ObjectName) -> String {
+        let (schema, last) = (schema_of(name), last_name(name));
+        let found = self.catalog.table_key(schema.as_deref(), &last);
+        found.unwrap_or_else(|| match schema {
+            // Not the one of another schema
+            Some(schema) if !self.catalog.schemas_with(&last).is_empty() => {
+                format!("{schema}.{last}")
+            }
+            _ => last,
+        })
+    }
+
+    /// Why it cannot be told which table is meant.
+    fn ambiguous(&self, name: &ast::ObjectName) -> Option<String> {
+        let last = last_name(name);
+        if schema_of(name).is_some() || self.catalog.table(&last).is_some() {
+            return None;
+        }
+        let schemas = self.catalog.schemas_with(&last);
+        (!schemas.is_empty()).then(|| {
+            format!(
+                "`{last}` is a table in several schemas: {}",
+                schemas.join(", ")
+            )
+        })
+    }
+
     fn view_key(&self, name: &ast::ObjectName) -> Option<String> {
         self.catalog
             .view_key(schema_of(name).as_deref(), &last_name(name))
@@ -1953,9 +1986,23 @@ impl Lower<'_> {
                 }
                 self.ignored
                     .extend(index_directives.iter().map(|d| d.to_string()));
-                let table = last_name(name);
+                let last = last_name(name);
+                let schema = schema_of(name);
+                if let Some(reason) = self.ambiguous(name) {
+                    let alias = alias.as_ref().map(|a| a.name.value.to_lowercase());
+                    let rel = self.relation(alias.unwrap_or(last), None);
+                    return Op::Unknown {
+                        reason,
+                        sql: name.to_string(),
+                        rel: Some(rel),
+                    };
+                }
+                let table = self.table_name(name);
                 let alias = alias.as_ref().map(|a| a.name.value.to_lowercase());
-                let rel = self.relation(alias.unwrap_or_else(|| table.clone()), Some(table));
+                // Without an alias, columns can name the schema as well.
+                let own = schema.filter(|_| alias.is_none());
+                let rel = self.relation(alias.unwrap_or(last), Some(table));
+                self.relations[rel.0].schema = own;
                 self.relations[rel.0].index_hints = index_directives
                     .iter()
                     .filter_map(|d| match d {
@@ -2161,6 +2208,7 @@ impl Lower<'_> {
             origins: vec![],
             shared: false,
             index_hints: vec![],
+            schema: None,
         });
         self.scopes
             .last_mut()
@@ -2325,11 +2373,26 @@ impl Lower<'_> {
     }
 
     fn column(&self, qualifier: Option<&str>, name: &str, sql: &dyn ToString) -> Expr {
+        self.column_of(None, qualifier, name, sql)
+    }
+
+    fn column_of(
+        &self,
+        schema: Option<&str>,
+        qualifier: Option<&str>,
+        name: &str,
+        sql: &dyn ToString,
+    ) -> Expr {
         let name = name.to_lowercase();
         let qualifier = qualifier.map(str::to_lowercase);
         for scope in self.scopes.iter().rev() {
             let mut matches = scope.iter().filter(|(alias, rel)| match &qualifier {
-                Some(q) => alias == q,
+                Some(q) => {
+                    // `sales.items.id`, next to an `items` of another schema
+                    let own = self.relations[rel.0].schema.as_deref();
+                    let other = own.is_some() && schema.is_some() && own != schema;
+                    alias == q && !other
+                }
                 None => {
                     self.has_column(*rel, &name) && !self.hidden.contains(&(*rel, name.clone()))
                 }
@@ -2432,7 +2495,13 @@ impl Lower<'_> {
             E::Identifier(ident) => self.column(None, &ident.value, expr),
             E::CompoundIdentifier(parts) if parts.len() >= 2 => {
                 let n = parts.len();
-                self.column(Some(&parts[n - 2].value), &parts[n - 1].value, expr)
+                let schema = n.checked_sub(3).map(|i| parts[i].value.to_lowercase());
+                self.column_of(
+                    schema.as_deref(),
+                    Some(&parts[n - 2].value),
+                    &parts[n - 1].value,
+                    expr,
+                )
             }
             E::Nested(inner) => self.expr(inner),
             E::Value(v) => literal(&v.value),

@@ -593,8 +593,9 @@ fn one_line(sql: &str) -> String {
 
 fn compare(args: Args) -> Result<ExitCode, String> {
     let rules = args.database.unwrap_or(&MYSQL);
-    let before = load(args.before.clone(), "--before", rules)?;
-    let after = load(args.after.clone(), "--after", rules)?;
+    let mut before = load(args.before.clone(), "--before", rules)?;
+    let mut after = load(args.after.clone(), "--after", rules)?;
+    before.align(&mut after);
     let ignores = ignores(&args, &after)?;
     let mut suggester = Suggester::new(&after);
     let schema = diff::schema_changes(&before, &after);
