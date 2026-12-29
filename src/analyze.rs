@@ -65,6 +65,7 @@ pub const CODES: &[&str] = &[
     "redundant-aggregate",
     "repeated-query",
     "type-mismatch",
+    "unclear-script",
     "unindexable-pattern",
     "wrapped-column",
     "writes-every-row",

@@ -475,3 +475,129 @@ fn batches_of_t_sql_hold_several_changes() {
     let expected = ["blocks-table", "blocks-writes", "blocks-table"];
     assert_eq!(sqlserver(&script.join("\n")), expected, "{script:?}");
 }
+
+fn followed(schema: &str, rules: &'static Rules, sql: &str) -> Vec<weir::migration::Finding> {
+    let ignores = Ignores::default();
+    let mut migrations = Migrations::new(schema, rules, &ignores).unwrap();
+    assert!(Migrations::has_scripts(sql), "{sql}");
+    migrations.follow(schema).unwrap();
+    migrations.read(sql, "m.sql").unwrap()
+}
+
+/// A script says the same as the statements that it runs.
+#[test]
+fn scripts_are_checked_inside() {
+    let codes = |found: &[weir::migration::Finding]| -> Vec<&'static str> {
+        let problems = found.iter().flat_map(|f| &f.problems);
+        problems.map(|d| d.code).collect()
+    };
+    for sql in [
+        "create index i on t (a)",
+        "alter table t alter column a type bigint",
+        "alter table t add constraint c check (a > 0)",
+        "alter table t add column x int",
+        "alter table t add constraint f foreign key (a) references p (id)",
+    ] {
+        let plain = postgres(sql);
+        let quoted = sql.replace('\'', "''");
+        for script in [
+            format!("do $$ begin {sql}; end $$;"),
+            format!(
+                "do $$ begin if exists (select 1 from information_schema.tables where table_name = 't') then execute '{quoted}'; end if; end $$;"
+            ),
+            format!(
+                "create function f() returns void as $f$ begin {sql}; end $f$ language plpgsql; select f();"
+            ),
+        ] {
+            let found = followed(T, &POSTGRESQL, &script);
+            assert_eq!(codes(&found), plain, "{script}");
+            assert!(found.iter().all(|f| f.loc.line == 1), "{script}");
+        }
+    }
+    for sql in [
+        "alter table t modify a bigint",
+        "alter table t add index i (a)",
+        "alter table t drop primary key, add primary key (id, d)",
+    ] {
+        let plain = mysql(sql);
+        for script in [
+            format!(
+                "set @s = if((select count(*) from information_schema.tables where table_name = 't') = 1, '{sql}', 'select 1');\nprepare s from @s;\nexecute s;"
+            ),
+            format!(
+                "DELIMITER //\ncreate procedure p() begin {sql}; end//\nDELIMITER ;\ncall p();"
+            ),
+        ] {
+            let found = followed(T, &MYSQL, &script);
+            assert_eq!(codes(&found), plain, "{script}");
+            let last = script.lines().count() as u64;
+            assert!(found.iter().all(|f| f.loc.line == last), "{script}");
+        }
+    }
+}
+
+#[test]
+fn scripts_that_do_nothing_or_too_much() {
+    let ask = |c: &str| {
+        format!(
+            "do $$ begin if not exists (select 1 from information_schema.columns where table_name = 't' and column_name = '{c}') then alter table t alter column a type bigint; end if; end $$;"
+        )
+    };
+    // The condition does not hold.
+    assert!(followed(T, &POSTGRESQL, &ask("a")).is_empty());
+    assert_eq!(followed(T, &POSTGRESQL, &ask("zz")).len(), 1);
+    // A table that the script makes has no users.
+    let new = "do $$ begin create table n (id int, a int); create index i on n (a); end $$;";
+    assert!(followed(T, &POSTGRESQL, new).is_empty());
+    let rows =
+        "do $$ begin if (select count(*) from p) > 0 then create index i on t (a); end if; end $$;";
+    let found = followed(T, &POSTGRESQL, rows);
+    assert!(
+        found[0].problems[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("only a server can tell"))
+    );
+    let unclear = "do $$ declare r record; begin for r in select x from p loop execute r.x; end loop; end $$;";
+    let found = followed(T, &POSTGRESQL, unclear);
+    assert_eq!(found[0].problems[0].code, "unclear-script");
+    // What comes after it is still checked.
+    let more = format!("{unclear}\ncreate index i on t (a);");
+    assert_eq!(followed(T, &POSTGRESQL, &more).len(), 2);
+}
+
+#[test]
+fn the_same_problem_is_written_once() {
+    let folder = std::env::temp_dir().join(format!("weir-same-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("schema.sql"), T).unwrap();
+    let run = |sql: &str, more: &[&str]| {
+        std::fs::write(folder.join("m.sql"), sql).unwrap();
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_weir"));
+        command.args([
+            "migration",
+            "--database",
+            "postgresql",
+            "--schema",
+            "schema.sql",
+            "m.sql",
+        ]);
+        let output = command.args(more).current_dir(&folder).output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let four = "create index i on t (a);\ncreate index j on t (d);\ncreate index k on p (id);\ncreate index l on t (s);\n";
+    let text = run(four, &[]);
+    let all = run(four, &["--json"]);
+    let two = run("create index i on t (a);\ncreate index j on t (d);\n", &[]);
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(text.matches("warning[").count(), 1, "{text}");
+    assert!(
+        text.contains(
+            "- the same for 3 more statements:\n      `t` on lines 2, 4\n      `p` on line 3\n"
+        ),
+        "{text}"
+    );
+    assert!(text.ends_with("4 statements get in the way of others\n"));
+    assert_eq!(all.matches("\"blocks-writes\"").count(), 4);
+    assert_eq!(two.matches("warning[").count(), 2);
+}

@@ -295,6 +295,7 @@ impl Replay {
         if !self.changes(&tokens) {
             return Ok(());
         }
+        self.inside = true;
         let outer = std::mem::take(&mut self.variables);
         let done = self.run(&tokens);
         self.variables = outer;
@@ -818,7 +819,7 @@ impl Replay {
     }
 
     /// Reads the definition of a procedure or a trigger. False if it is something else.
-    pub(super) fn routine(&mut self, sql: &str) -> bool {
+    pub fn routine(&mut self, sql: &str) -> bool {
         let tokens = Tokenizer::new(self.rules.dialect, sql)
             .with_unescape(false)
             .tokenize();
@@ -985,6 +986,7 @@ impl Replay {
             std::mem::take(&mut self.hidden),
             std::mem::take(&mut self.catching),
         );
+        self.inside = true;
         self.depth += 1;
         let done = self.run(&procedure.body);
         self.depth -= 1;
@@ -1033,6 +1035,7 @@ impl Replay {
             let name = words.name().ok_or(NOT_KNOWN)?;
             let sql = self.statements.get(&name).cloned().flatten();
             let sql = sql.ok_or(format!("{NOT_KNOWN}: EXECUTE {name}"))?;
+            self.inside = true;
             self.read(&sql)?;
             return Ok(true);
         }

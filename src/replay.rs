@@ -4,7 +4,9 @@
 //! could change a table and is not understood is an error: a guessed schema would
 //! give wrong reports. `scripts/fuzz_replay.py` compares the result with real servers.
 
-use crate::chunk::{Chunk, delimited, spell, split_definitions, without_routines};
+use crate::chunk::{
+    Chunk, delimited, spell, split_definitions, without_commands, without_routines,
+};
 use crate::liquibase::Known;
 use crate::rules::{Engine, Rules};
 use crate::words::{Words, is, is_name};
@@ -118,6 +120,9 @@ pub struct Replay {
     unknown: BTreeMap<String, String>,
     /// The line of the statement that runs.
     line: u64,
+    /// Whether a script runs, and what it ran so far.
+    inside: bool,
+    ran: Vec<String>,
     /// How many calls are open.
     depth: usize,
     pub guesses: Vec<u64>,
@@ -316,15 +321,26 @@ impl Replay {
             assumed: Cell::new(false),
             unknown: BTreeMap::new(),
             line: 0,
+            inside: false,
+            ran: vec![],
             depth: 0,
             guesses: vec![],
         })
     }
 
+    /// Reads one statement. Returns what it runs if it is a script, such as a `DO` block,
+    /// and whether that depends on what only a server can tell.
+    pub fn follow(&mut self, sql: &str) -> Result<(Vec<String>, bool), String> {
+        self.ran.clear();
+        self.guesses.clear();
+        self.chunks(sql, 0)?;
+        Ok((std::mem::take(&mut self.ran), !self.guesses.is_empty()))
+    }
+
     pub fn read(&mut self, sql: &str) -> Result<(), String> {
         let sql = crate::migration::without_undo(sql);
         if !self.rules.is_mysql() {
-            return self.chunks(&sql, 0);
+            return self.chunks(&without_commands(&sql), 0);
         }
         // The reader of dumps finds these again.
         for table in without_routines(&sql).1 {
@@ -370,8 +386,15 @@ impl Replay {
                 }
             }
             self.line = line;
-            self.statement(&chunk)
-                .map_err(|e| format!("line {line}: {e}"))?;
+            // What a script runs comes back here.
+            let inside = self.inside;
+            let before = self.ran.len();
+            let done = self.statement(&chunk);
+            self.inside = inside;
+            done.map_err(|e| format!("line {line}: {e}"))?;
+            if inside && self.ran.len() == before {
+                self.ran.push(chunk.text());
+            }
             if std::mem::take(&mut self.guessed) | self.assumed.take() {
                 self.guesses.push(line);
             }

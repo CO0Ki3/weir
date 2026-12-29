@@ -5,7 +5,7 @@
 use crate::catalog::{
     Catalog, Index, IndexPart, Method, SeekPart, Table, plain_column, read_foreign_key, read_table,
 };
-use crate::chunk::{Chunk, split_definitions};
+use crate::chunk::{Chunk, split_definitions, without_commands};
 use crate::lower::{self, last_name, lower_expression, schema_of};
 use crate::print;
 use crate::rules::{POSTGRESQL, Rules};
@@ -72,12 +72,7 @@ impl Catalog {
 
     pub fn parse_definitions(dump: &str, rules: &'static Rules) -> Result<Catalog, String> {
         let mut catalog = Catalog::new(rules);
-        // Commands for psql, such as `\restrict`. Blank lines keep the count.
-        let sql: Vec<&str> = dump
-            .lines()
-            .map(|l| if l.starts_with('\\') { "" } else { l })
-            .collect();
-        for chunk in split_definitions(&sql.join("\n"), rules)? {
+        for chunk in split_definitions(&without_commands(dump), rules)? {
             let at = chunk.line;
             read(chunk, &mut catalog).map_err(|e| format!("line {at}: {e}"))?;
         }

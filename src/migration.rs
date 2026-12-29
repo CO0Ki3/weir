@@ -5,10 +5,13 @@
 
 use crate::analyze::{Diagnostic, Severity};
 use crate::catalog::{Catalog, Column, Index, Table, TypeClass, read_table};
-use crate::chunk::{Chunk, spell, split_definitions, without_routines};
+use crate::chunk::{
+    Chunk, delimited, spell, split_definitions, without_commands, without_routines,
+};
 use crate::ignore::Ignores;
 use crate::liquibase::Known;
 use crate::plan::Loc;
+use crate::replay::Replay;
 use crate::rules::{Engine, Rules};
 use crate::suggest;
 use crate::words::{Words, is, is_name};
@@ -78,8 +81,16 @@ pub struct Migrations<'a> {
     checks_keys: bool,
     /// Whether writes go on while a table is copied, as in MariaDB from 11.2 on.
     copies_online: bool,
+    /// The same schema, to follow what scripts do inside, once there are some.
+    replay: Option<Replay>,
     /// How often each statement has run before.
     known: HashMap<String, usize>,
+}
+
+/// Whether a statement can run others.
+fn is_script(chunk: &Chunk) -> bool {
+    let starts = ["DO", "CALL", "EXECUTE", "SELECT"];
+    starts.iter().any(|w| chunk.starts_with(&[w]))
 }
 
 /// The text without names of databases, which differ between two test runs.
@@ -146,6 +157,7 @@ impl<'a> Migrations<'a> {
             fresh: BTreeSet::new(),
             checks_keys: true,
             copies_online: copies_online(dump, rules),
+            replay: None,
             known: HashMap::new(),
         })
     }
@@ -158,18 +170,63 @@ impl<'a> Migrations<'a> {
         Ok(())
     }
 
+    /// Whether one of these texts has scripts that decide what to do, such as `DO` blocks.
+    pub fn has_scripts(sql: &str) -> bool {
+        let sql = sql.to_lowercase();
+        let signs = [
+            "do $",
+            "do '",
+            "do language",
+            "procedure",
+            "function",
+            "prepare ",
+            "execute",
+        ];
+        signs.iter().any(|w| sql.contains(w))
+    }
+
+    /// Checks what scripts do inside as well. `dump` is the schema before the migrations.
+    pub fn follow(&mut self, dump: &str) -> Result<(), String> {
+        let mut replay = Replay::new(self.schema.rules)?;
+        replay.read(dump)?;
+        self.replay = Some(replay);
+        Ok(())
+    }
+
     /// Reads the next migration and returns its statements that are a problem.
     pub fn read(&mut self, sql: &str, file: &str) -> Result<Vec<Finding>, String> {
         let mut found = vec![];
         let mut sql = without_undo(sql);
-        if self.schema.rules.is_mysql() {
+        if self.schema.rules.is_postgres() {
+            sql = without_commands(&sql);
+        } else if self.schema.rules.is_mysql() && self.replay.is_none() {
             sql = without_routines(&sql).0;
+        } else if self.schema.rules.is_mysql() {
+            for (line, part, whole) in delimited(&sql) {
+                let replay = self.replay.as_mut().filter(|_| whole);
+                if !replay.is_some_and(|r| r.routine(&part)) {
+                    self.chunks(&part, line as u64, file, &mut found)?;
+                }
+            }
+            return Ok(found);
         } else if self.schema.rules.is_oracle() {
             sql = without_blocks(&sql);
         } else if self.schema.rules.is_sqlserver() {
             sql = with_semicolons(&sql);
         }
-        for chunk in split_definitions(&sql, self.schema.rules)? {
+        self.chunks(&sql, 0, file, &mut found)?;
+        Ok(found)
+    }
+
+    /// `before` is the number of lines in front of these statements.
+    fn chunks(
+        &mut self,
+        sql: &str,
+        before: u64,
+        file: &str,
+        found: &mut Vec<Finding>,
+    ) -> Result<(), String> {
+        for chunk in split_definitions(sql, self.schema.rules)? {
             if chunk.starts_with(&["SET"]) {
                 // A setting holds each time.
             } else if let Some(count) = self.known.get_mut(&plain_text(&chunk))
@@ -178,22 +235,65 @@ impl<'a> Migrations<'a> {
                 *count -= 1;
                 continue;
             }
-            let mut problems = self.statement(&chunk);
-            if problems.is_empty() {
+            let loc = Loc {
+                file: file.to_string(),
+                line: chunk.line + before,
+            };
+            let problems = self.statement(&chunk);
+            self.keep(&chunk, &loc, problems, found);
+            let Some(replay) = &mut self.replay else {
                 continue;
+            };
+            match replay.follow(&chunk.text()) {
+                Ok((ran, guessed)) => {
+                    for sql in ran {
+                        for inner in split_definitions(&sql, self.schema.rules)? {
+                            let mut problems = self.statement(&inner);
+                            for problem in problems.iter_mut().filter(|_| guessed) {
+                                let note = "it depends on what only a server can tell";
+                                problem.notes.push(note.into());
+                            }
+                            self.keep(&inner, &loc, problems, found);
+                        }
+                    }
+                }
+                Err(e) if is_script(&chunk) => {
+                    let why = e.strip_prefix("line 1: ").unwrap_or(&e).to_string();
+                    let unclear = Diagnostic {
+                        severity: Severity::Unknown,
+                        code: "unclear-script",
+                        message: "what this script does to tables is not checked".into(),
+                        notes: vec![why],
+                        tables: BTreeSet::new(),
+                        ignored: None,
+                        suggestion: None,
+                    };
+                    self.keep(&chunk, &loc, vec![unclear], found);
+                }
+                // Others were checked already.
+                Err(_) => {}
             }
-            self.ignores
-                .mark_text(None, &chunk.fingerprint(), &mut problems);
-            found.push(Finding {
-                loc: Loc {
-                    file: file.to_string(),
-                    line: chunk.line,
-                },
-                sql: chunk.without_heading(),
-                problems,
-            });
         }
-        Ok(found)
+        Ok(())
+    }
+
+    fn keep(
+        &self,
+        chunk: &Chunk,
+        loc: &Loc,
+        mut problems: Vec<Diagnostic>,
+        found: &mut Vec<Finding>,
+    ) {
+        if problems.is_empty() {
+            return;
+        }
+        self.ignores
+            .mark_text(None, &chunk.fingerprint(), &mut problems);
+        found.push(Finding {
+            loc: loc.clone(),
+            sql: chunk.without_heading(),
+            problems,
+        });
     }
 
     fn rules(&self) -> &'static Rules {
@@ -1884,6 +1984,10 @@ impl Migrations<'_> {
 }
 
 impl Known for Migrations<'_> {
+    fn answer(&self, sql: &str) -> Option<String> {
+        self.replay.as_ref()?.answer(sql)
+    }
+
     fn has_table(&self, name: &str) -> bool {
         self.called(name).next().is_some() || self.fresh.contains(&name.to_lowercase())
     }

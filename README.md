@@ -179,8 +179,13 @@ file for `--known`.
 
 Not found: a statement that waits for a long transaction and makes all others wait
 behind it, which `lock_timeout` and `lock_wait_timeout` keep short; an index of Oracle
-that answers a new condition without reading the table; what a transaction
-with several statements holds until its end; and changes inside of procedures.
+that answers a new condition without reading the table; and what a transaction
+with several statements holds until its end.
+
+What `DO` blocks, prepared statements and procedures do inside is checked on MySQL,
+MariaDB and PostgreSQL, on the line of the block or the call. If that is not clear, the
+report says `unclear-script`. The same problem of three or more statements in one file is
+written once, with the lines of the others. `--json` has all of them.
 
 ## Collecting queries
 
@@ -424,6 +429,7 @@ Ignored problems do not fail the check, and stay in the report with their reason
 | `blocks-writes` | Only from `migration`: nobody can write to a table while all its rows are worked through |
 | `blocks-table` | The same, and nobody can read it either |
 | `rebuilds-table` | A migration writes the whole table anew, while others go on |
+| `unclear-script` | A `DO` block or a call in a migration that Weir cannot follow, so what it does is not checked |
 | `fails-on-rows` | A migration that only works on an empty table |
 | `writes-every-row` | A migration that updates or deletes all rows in one transaction |
 | `not-understood` | Input the tool could not represent |

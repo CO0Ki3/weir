@@ -48,6 +48,13 @@ pub fn terminated(sql: &str) -> String {
     format!("{sql}{};", if comment { "\n" } else { "" })
 }
 
+/// Takes out commands for psql, such as `\restrict`. Blank lines keep the count.
+pub fn without_commands(sql: &str) -> String {
+    let lines = sql.lines();
+    let lines = lines.map(|l| if l.starts_with('\\') { "" } else { l });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// The parts of a script for `mysql`, each with its first line. What stands between two
 /// DELIMITER lines is split where its own delimiter is, and marked.
 pub fn delimited(sql: &str) -> Vec<(usize, String, bool)> {

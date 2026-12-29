@@ -8,8 +8,16 @@ use weir::replay::Replay;
 use weir::rules::{MYSQL, Rules};
 use weir::suggest::Suggester;
 use weir::{
-    analyze, breaks, catalog::Catalog, changelog, collect::Collector, diff, ignore::Ignores, lower,
-    map, map::Map, migration::Migrations, mybatis, print, redundant,
+    analyze, breaks,
+    catalog::Catalog,
+    changelog,
+    collect::Collector,
+    diff,
+    ignore::Ignores,
+    lower, map,
+    map::Map,
+    migration::{Finding, Migrations},
+    mybatis, print, redundant,
 };
 
 const USAGE: &str = "\
@@ -490,6 +498,16 @@ fn migrate_after(args: Args, history: &mut History) -> Result<ExitCode, String> 
             ));
         }
     }
+    if rules.is_mysql() || rules.is_postgres() {
+        let mut scripts = false;
+        for file in &files {
+            scripts |= changelog::is_changelog(file)
+                || Migrations::has_scripts(&read(&file.display().to_string())?);
+        }
+        if scripts && let Err(e) = migrations.follow(&dump) {
+            eprintln!("{path}: {e}, so what scripts do inside is not checked");
+        }
+    }
     let mut found = vec![];
     for file in &files {
         let name = file.display().to_string();
@@ -531,17 +549,67 @@ fn migrate_after(args: Args, history: &mut History) -> Result<ExitCode, String> 
         print_json(&found)?;
         return Ok(code);
     }
-    for f in &found {
-        println!("{}:{}", f.loc.file, f.loc.line);
-        println!("  {}", one_line(&f.sql));
-        f.problems.iter().for_each(|d| print!("{d}"));
-        println!();
-    }
+    print_findings(&found);
     match count {
         1 => println!("1 statement gets in the way of others"),
         n => println!("{n} statements get in the way of others"),
     }
     Ok(code)
+}
+
+/// The same problem of many statements in one file is written once.
+fn print_findings(found: &[Finding]) {
+    // Without the names of tables
+    let kind = |f: &Finding| {
+        let problems = f.problems.iter().map(|d| {
+            let message = d.message.split('`').step_by(2).collect::<String>();
+            (d.code, message, d.notes.clone(), d.ignored.clone())
+        });
+        (f.loc.file.clone(), problems.collect::<Vec<_>>())
+    };
+    let mut groups: Vec<(_, Vec<&Finding>)> = vec![];
+    for f in found {
+        let own = kind(f);
+        match groups.iter_mut().find(|(k, _)| *k == own) {
+            Some((_, same)) => same.push(f),
+            None => groups.push((own, vec![f])),
+        }
+    }
+    for (_, same) in groups {
+        // Two are easier to read on their own.
+        let (shown, rest) = same.split_at(if same.len() > 2 { 1 } else { same.len() });
+        for f in shown {
+            println!("{}:{}", f.loc.file, f.loc.line);
+            println!("  {}", one_line(&f.sql));
+            f.problems.iter().for_each(|d| print!("{d}"));
+            if !rest.is_empty() {
+                println!("  - the same for {} more statements:", rest.len());
+            }
+            for (table, lines) in by_table(rest) {
+                let word = if lines.contains(',') { "lines" } else { "line" };
+                println!("      {table} on {word} {lines}");
+            }
+            println!();
+        }
+    }
+}
+
+/// Tables with the lines of their statements, both in the order of the file.
+fn by_table(found: &[&Finding]) -> Vec<(String, String)> {
+    let mut tables: Vec<(String, Vec<String>)> = vec![];
+    for f in found {
+        let names = f.problems.iter().flat_map(|d| &d.tables);
+        let names: BTreeSet<String> = names.map(|t| format!("`{t}`")).collect();
+        let name = names.into_iter().collect::<Vec<_>>().join(" and ");
+        let line = f.loc.line.to_string();
+        match tables.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, lines)) if lines.contains(&line) => {}
+            Some((_, lines)) => lines.push(line),
+            None => tables.push((name, vec![line])),
+        }
+    }
+    let tables = tables.into_iter();
+    tables.map(|(n, lines)| (n, lines.join(", "))).collect()
 }
 
 fn lower_all(files: &[String], catalog: &Catalog) -> Result<Vec<Statement>, String> {
