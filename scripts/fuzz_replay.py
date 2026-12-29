@@ -149,7 +149,9 @@ def step():
         text = change(table)
         if rng.random() < 0.15 and "rename" not in text:
             more = change(table)
-            text += f", {more}" if "rename" not in more else ""
+            # The type that MySQL picks for a text depends on both.
+            sizes = "convert" in text + more and re.search(r"modify|change|text", text + more)
+            text += f", {more}" if "rename" not in more and not sizes else ""
         return f"alter table {table} {text}"
     index = pick(["i1", "i2", "i3"])
     if chance < 0.84:
@@ -223,7 +225,7 @@ def plain(value):
         return {k: plain(v) for k, v in value.items()}
     if isinstance(value, list):
         items = [plain(v) for v in value]
-        if items and isinstance(items[0], dict) and "data_type" not in items[0]:
+        if items and isinstance(items[0], dict) and "nullable" not in items[0]:
             items.sort(key=lambda v: json.dumps(v, sort_keys=True))
         return items
     return same_prefix(value) if isinstance(value, str) else value

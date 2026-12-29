@@ -65,6 +65,8 @@ pub struct Replay {
     after: Vec<String>,
     /// Temporary tables, which are gone in the end.
     temporary: Vec<String>,
+    /// Whether the constraints read now belong to one CREATE TABLE.
+    creating: bool,
 }
 
 fn word(text: &str) -> Token {
@@ -171,6 +173,7 @@ impl Replay {
             before: vec![],
             after: vec![],
             temporary: vec![],
+            creating: false,
         })
     }
 
@@ -361,13 +364,13 @@ impl Replay {
             from.eat("LIKE");
             let from = from.name().ok_or("no name")?;
             let from = self.table(&from)?.clone();
-            // Foreign keys stay behind, but not the indexes made for them.
+            // Foreign keys stay behind, but not the indexes made for them, which
+            // still give way to others.
             table.items = from
                 .items
                 .into_iter()
                 .filter(|i| i.kind != Kind::Foreign)
                 .collect();
-            table.items.iter_mut().for_each(|i| i.implied = false);
             table.tail = from.tail;
             self.tables.push(table);
             return Ok(());
@@ -388,14 +391,23 @@ impl Replay {
         table.tail = words.left.to_vec();
         self.tables.push(table);
         let parts = inside.parts();
+        self.creating = true;
+        let done = self.fill(&name, &parts);
+        self.creating = false;
+        done?;
+        self.imply_indexes(&name, &[]);
+        Ok(())
+    }
+
+    /// Reads what stands between the parentheses of CREATE TABLE.
+    fn fill(&mut self, name: &str, parts: &[Words]) -> Result<(), String> {
         // A key can stand in front of its columns.
         for part in parts.iter().filter(|p| !is_constraint(p)) {
-            self.add_column(&name, part.clone())?;
+            self.add_column(name, part.clone())?;
         }
         for part in parts.iter().filter(|p| is_constraint(p)) {
-            self.add_constraint(&name, part.clone())?;
+            self.add_constraint(name, part.clone())?;
         }
-        self.imply_indexes(&name);
         Ok(())
     }
 
@@ -643,6 +655,7 @@ impl Replay {
         if let Some(special) = special {
             body.insert(0, word(special));
         }
+        let before = self.index_names(&table);
         self.push(
             &table,
             Item {
@@ -652,7 +665,7 @@ impl Replay {
                 implied: false,
             },
         )?;
-        self.imply_indexes(&table);
+        self.imply_indexes(&table, &before);
         Ok(())
     }
 
@@ -1014,6 +1027,35 @@ impl Replay {
         if item.kind == Kind::Primary && !postgres {
             item.name = "primary".into();
         }
+        if self.creating && postgres && matches!(item.kind, Kind::Primary | Kind::Unique) {
+            // PostgreSQL makes one index of two equal keys, and prefers a name that was given.
+            let made_up = [
+                &[table.to_string()][..],
+                &columns_of(&item.text),
+                &["key".into()],
+            ];
+            let made_up = made_up.concat().join("_");
+            let items = &mut self.table(table)?.items;
+            let same = |i: &Item| {
+                matches!(i.kind, Kind::Primary | Kind::Unique)
+                    && columns_of(&i.text) == columns_of(&item.text)
+                    && i.text.first() == item.text.first()
+            };
+            if let Some(at) = items.iter().position(same) {
+                let old = items[at].clone();
+                if item.kind == Kind::Unique && old.kind == Kind::Primary || old.kind == item.kind {
+                    if old.name == made_up && !item.name.is_empty() {
+                        items[at].name = item.name;
+                    }
+                    return Ok(());
+                }
+                // The primary key takes the place of the other.
+                items.remove(at);
+                if item.name.is_empty() && old.name != made_up {
+                    item.name = old.name;
+                }
+            }
+        }
         if item.name.is_empty() {
             item.name = match (postgres, item.kind) {
                 (true, Kind::Primary) => self.free_name(format!("{table}_pkey")),
@@ -1061,9 +1103,12 @@ impl Replay {
         }
         let items = &mut self.table(table)?.items;
         let same = |i: &Item| i.kind != Kind::Column && i.name == item.name;
-        let keys = [Kind::Foreign, Kind::Check];
-        let clash =
-            |i: &Item| same(i) && (postgres || keys.contains(&i.kind) == keys.contains(&item.kind));
+        // Foreign keys and conditions have names of their own in MySQL.
+        let space = |k: Kind| match k {
+            Kind::Foreign | Kind::Check => k,
+            _ => Kind::Index,
+        };
+        let clash = |i: &Item| same(i) && (postgres || space(i.kind) == space(item.kind));
         if items.iter().any(|i| clash(i) && !i.implied) {
             return Err(format!("`{}` is there already on `{table}`", item.name));
         }
@@ -1172,16 +1217,31 @@ impl Replay {
 
     /// MySQL makes an index for a foreign key that has none, and drops it once
     /// another one serves.
-    fn imply_indexes(&mut self, name: &str) {
+    /// `before` names the indexes that were there already.
+    fn imply_indexes(&mut self, name: &str, before: &[String]) {
+        let maria = self.rules.engine == Engine::MariaDb;
         if self.rules.is_postgres() {
             return;
         }
         let Ok(table) = self.table(name) else {
             return;
         };
+        let texts: Vec<String> = table
+            .items
+            .iter()
+            .filter(|i| i.kind == Kind::Column && is_long(&i.text))
+            .map(|i| i.name.clone())
+            .collect();
         let serves = |i: &Item, columns: &[String]| {
+            // MariaDB keeps only a hash of a unique key with a text.
+            let hashed = maria
+                && i.kind == Kind::Unique
+                && whole_columns(&i.text, true)
+                    .iter()
+                    .any(|c| texts.contains(c));
             matches!(i.kind, Kind::Primary | Kind::Unique | Kind::Index)
-                && whole_columns(&i.text)
+                && !hashed
+                && whole_columns(&i.text, maria)
                     .get(..columns.len())
                     .is_some_and(|c| c == columns)
         };
@@ -1197,15 +1257,22 @@ impl Replay {
             if table
                 .items
                 .iter()
-                .any(|i| !i.implied && serves(i, &columns))
+                .any(|i| !i.implied && !before.contains(&i.name) && serves(i, &columns))
             {
                 table.items.retain(|i| !(i.implied && i.name == old.name));
             }
         }
         for (key, text) in keys {
             let columns = columns_of(&text);
-            if table.items.iter().any(|i| serves(i, &columns)) {
-                continue;
+            if let Some(at) = table.items.iter().position(|i| serves(i, &columns)) {
+                // An index made for an earlier key gives way to that of a new one.
+                let new = !before.contains(&format!("foreign key {key}"));
+                let given = |i: &Item| !i.implied && serves(i, &columns);
+                let longer = columns_of(&table.items[at].text).len() > columns.len();
+                if !new || longer || table.items.iter().any(given) {
+                    continue;
+                }
+                table.items.remove(at);
             }
             // A name that MySQL made up is not passed on.
             let made_up = key.starts_with(&format!("{name}_ibfk_"));
@@ -1230,6 +1297,17 @@ impl Replay {
                 implied: true,
             });
         }
+    }
+
+    /// Names of the indexes and foreign keys of a table.
+    fn index_names(&self, table: &str) -> Vec<String> {
+        let tables = self.tables.iter().filter(|t| t.name == table);
+        let names = tables.flat_map(|t| &t.items).filter_map(|i| match i.kind {
+            Kind::Foreign => Some(format!("foreign key {}", i.name)),
+            Kind::Primary | Kind::Unique | Kind::Index if !i.implied => Some(i.name.clone()),
+            _ => None,
+        });
+        names.collect()
     }
 
     fn drop_item(&mut self, table: &str, name: &str, kinds: &[Kind]) -> Result<(), String> {
@@ -1316,11 +1394,10 @@ impl Replay {
     fn alter(&mut self, name: &str, words: &Words) -> Result<(), String> {
         self.table(name)?;
         let mut name = name.to_string();
-        let parts = words.parts();
-        // What goes makes room for what comes, whatever the order.
-        let drops = |p: &Words| p.clone().eat("DROP");
-        let (first, rest): (Vec<_>, Vec<_>) = parts.into_iter().partition(drops);
-        for part in first.into_iter().chain(rest) {
+        let before = self.index_names(&name);
+        let mut parts = words.parts();
+        parts.sort_by_key(|p| pass(p, self.rules.is_postgres()));
+        for part in parts {
             let shown: String = part.text().chars().take(60).collect();
             let children: Vec<String> = match changes_column(&part) {
                 true => self.partitions_of(&name),
@@ -1336,7 +1413,7 @@ impl Replay {
                 ));
             }
         }
-        self.imply_indexes(&name);
+        self.imply_indexes(&name, &before);
         Ok(())
     }
 
@@ -1958,17 +2035,7 @@ impl Replay {
                 .and_then(|n| items.iter().find(|i| i.kind == Kind::Column && i.name == n));
             let mut new = part.left.to_vec();
             if let Some(column) = column {
-                let long = [
-                    "TEXT",
-                    "TINYTEXT",
-                    "MEDIUMTEXT",
-                    "LONGTEXT",
-                    "BLOB",
-                    "TINYBLOB",
-                    "MEDIUMBLOB",
-                    "LONGBLOB",
-                ];
-                let long = long.iter().any(|t| is(&column.text[0], t));
+                let long = is_long(&column.text);
                 let short = ["CHAR", "VARCHAR", "BINARY", "VARBINARY"]
                     .iter()
                     .any(|t| is(&column.text[0], t));
@@ -2066,6 +2133,52 @@ fn show_width(tokens: &mut Vec<Token>) {
     tokens.splice(1..1, shown);
 }
 
+/// Servers do not follow the order in a statement: what goes makes room for what
+/// comes, and a new column is there before its default changes.
+fn pass(words: &Words, postgres: bool) -> u8 {
+    let mut words = words.clone();
+    if words.eat("DROP") {
+        return 0;
+    }
+    if words.eat("ADD") {
+        return if is_constraint(&words) { 5 } else { 3 };
+    }
+    if !words.eat("ALTER") {
+        // The character set of the table counts for the columns that come along.
+        let sets = ["DEFAULT", "CHARACTER", "CHARSET", "COLLATE", "CONVERT"];
+        if words.eat_any(&sets) {
+            return 1;
+        }
+        // Columns that get a place get it in the order of the statement.
+        let moves = words.position(&["FIRST", "AFTER"]).is_some();
+        return if moves { 3 } else { 2 };
+    }
+    words.eat("COLUMN");
+    words.name();
+    match postgres {
+        true if words.eat("DROP") => 0,
+        true if words.eat_any(&["TYPE", "SET DATA TYPE"]) => 1,
+        _ => 4,
+    }
+}
+
+/// Whether a column is of a type that an index holds only the start of.
+fn is_long(tokens: &[Token]) -> bool {
+    let types = [
+        "TEXT",
+        "TINYTEXT",
+        "MEDIUMTEXT",
+        "LONGTEXT",
+        "BLOB",
+        "TINYBLOB",
+        "MEDIUMBLOB",
+        "LONGBLOB",
+    ];
+    types
+        .iter()
+        .any(|t| tokens.first().is_some_and(|f| is(f, t)))
+}
+
 /// Whether a change concerns a column or a key, which partitions share.
 fn changes_column(words: &Words) -> bool {
     let mut words = words.clone();
@@ -2144,12 +2257,14 @@ fn columns_of(tokens: &[Token]) -> Vec<String> {
 }
 
 /// Leading columns that are in the index as a whole.
-fn whole_columns(tokens: &[Token]) -> Vec<String> {
+/// Those in descending order serve a foreign key only in MariaDB.
+fn whole_columns(tokens: &[Token], descending: bool) -> Vec<String> {
     let group = Words { left: tokens }.group();
     let parts = group.map_or(vec![], |g| g.parts());
     let plain = parts.into_iter().map_while(|mut p| {
         let name = p.name()?;
-        (p.left.first() != Some(&Token::LParen)).then_some(name)
+        let whole = p.left.first() != Some(&Token::LParen);
+        (whole && (descending || !p.has("DESC"))).then_some(name)
     });
     plain.collect()
 }

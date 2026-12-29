@@ -53,6 +53,20 @@ fn mysql_makes_indexes_for_foreign_keys() {
     // One that serves as well takes its place.
     let found = replay(&MYSQL, &[tables, "alter table t add index own (p, q)"]).unwrap();
     assert!(shown(&found, "t").ends_with("unique primary(id); own(p, q)"));
+    // It stays if an old one only happens to serve later.
+    let change = "alter table t add index own (q, p); alter table t drop column q";
+    let found = replay(&MYSQL, &[tables, change]).unwrap();
+    assert!(shown(&found, "t").ends_with("f(p); own(p)"));
+}
+
+#[test]
+fn equal_keys_of_postgresql_become_one() {
+    let sql = "create table t (id int primary key, a int unique, b int unique, unique (a), constraint k unique (b), unique (id));";
+    let found = replay(&POSTGRESQL, &[sql]).unwrap();
+    assert!(
+        shown(&found, "t")
+            .ends_with("b integer; unique t_pkey(id); unique t_a_key(a); unique k(b)")
+    );
 }
 
 #[test]
@@ -163,4 +177,27 @@ fn what_is_not_understood_is_an_error() {
         assert!(found.starts_with(wanted), "{found}");
     }
     assert!(Replay::new(&SQLITE).is_err());
+}
+
+#[test]
+fn one_statement_has_an_order_of_its_own() {
+    let table = "create table t (id int primary key, a int, b int);";
+    let wanted = "id integer!; b integer; a text!; unique t_pkey(id)";
+    let change =
+        "alter table t alter a drop default, alter a set not null, add a text, drop column a;";
+    // The last DROP finds the old column, since the new one comes after it.
+    let found = replay(&POSTGRESQL, &[table, change]).unwrap();
+    assert_eq!(shown(&found, "t"), wanted);
+    let change = "alter table t alter c set default 1, add c int";
+    let found = replay(&MYSQL, &[table, change]).unwrap();
+    assert!(found.table("t").unwrap().column("c").unwrap().has_default);
+    let found = replay(
+        &MYSQL,
+        &[
+            table,
+            "alter table t add a date first, change a c int, modify b int first",
+        ],
+    )
+    .unwrap();
+    assert!(shown(&found, "t").starts_with("b int; a date; id int!; c int"));
 }
