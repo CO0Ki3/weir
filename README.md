@@ -177,9 +177,18 @@ the migrations as well, and those that only the branch ran are new. By hand, tha
 `weir collect --migrations branch.log > new.sql`, and the same for the other side in a
 file for `--known`.
 
-Not found: a statement that waits for a long transaction and makes all others wait
-behind it, which `lock_timeout` and `lock_wait_timeout` keep short; an index of Oracle
-that answers a new condition without reading the table; and what a transaction
+Even a quick change waits for each open transaction that has read the table, and all later
+queries wait behind it. If a file for MySQL, MariaDB or PostgreSQL sets no `lock_timeout`
+or `lock_wait_timeout`, the report has one note about that, `waits-for-lock`. If the limit
+comes with the connection, say so once in `weir.toml`:
+
+```toml
+[[ignore]]
+problems = ["waits-for-lock"]
+reason = "the role of the migrations has a lock_timeout"
+```
+
+Not found: an index of Oracle that answers a new condition without reading the table; and what a transaction
 with several statements holds until its end.
 
 What `DO` blocks, prepared statements and procedures do inside is checked on MySQL,
@@ -438,6 +447,7 @@ Ignored problems do not fail the check, and stay in the report with their reason
 | `blocks-writes` | Only from `migration`: nobody can write to a table while all its rows are worked through |
 | `blocks-table` | The same, and nobody can read it either |
 | `rebuilds-table` | A migration writes the whole table anew, while others go on |
+| `waits-for-lock` | A change in a migration that waits for open transactions without a limit, while all queries on the table wait behind it |
 | `unclear-script` | A `DO` block or a call in a migration that Weir cannot follow, so what it does is not checked |
 | `fails-on-rows` | A migration that only works on an empty table |
 | `writes-every-row` | A migration that updates or deletes all rows in one transaction |

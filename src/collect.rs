@@ -205,6 +205,12 @@ const CHANGES: &[&[&str]] = &[
     &["CLUSTER"],
     &["VACUUM"],
     &["SET", "FOREIGN_KEY_CHECKS"],
+    // How long a change waits for others
+    &["SET", "LOCK_TIMEOUT"],
+    &["SET", "LOCAL", "LOCK_TIMEOUT"],
+    &["SET", "SESSION", "LOCK_TIMEOUT"],
+    &["SET", "LOCK_WAIT_TIMEOUT"],
+    &["SET", "SESSION", "LOCK_WAIT_TIMEOUT"],
 ];
 
 /// Whether a text may change the schema, from its first word.

@@ -67,6 +67,7 @@ pub const CODES: &[&str] = &[
     "type-mismatch",
     "unclear-script",
     "unindexable-pattern",
+    "waits-for-lock",
     "wrapped-column",
     "writes-every-row",
 ];

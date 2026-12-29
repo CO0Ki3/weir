@@ -83,8 +83,31 @@ pub struct Migrations<'a> {
     copies_online: bool,
     /// The same schema, to follow what scripts do inside, once there are some.
     replay: Option<Replay>,
+    /// Statements that wait for everyone who uses their table, without a limit.
+    waiting: Vec<Finding>,
+    /// The file that is read, and whether it has set a limit.
+    limited: (String, bool),
     /// How often each statement has run before.
     known: HashMap<String, usize>,
+}
+
+/// Whether a statement sets the time to wait for a lock, and if so whether it is limited.
+fn limit_in(tokens: &[Token], name: &str) -> Option<bool> {
+    let mut words = Words { left: tokens };
+    let sets = words.eat_any(&["SET", "RESET", "SELECT", "ALTER ROLE", "ALTER DATABASE"]);
+    let text = words.text().to_lowercase();
+    let after = text.split(name).nth(1).filter(|_| sets)?;
+    let value = after.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '-');
+    let value = value.strip_prefix("to ").unwrap_or(value);
+    let digits: String = value
+        .trim_start_matches('\'')
+        .trim()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    // Zero is no limit in PostgreSQL. A variable can be anything, so it counts as one.
+    let none = value.is_empty() || value.starts_with("default") || digits.parse() == Ok(0);
+    Some(!none)
 }
 
 /// Whether a statement can run others.
@@ -158,6 +181,8 @@ impl<'a> Migrations<'a> {
             checks_keys: true,
             copies_online: copies_online(dump, rules),
             replay: None,
+            waiting: vec![],
+            limited: (String::new(), false),
             known: HashMap::new(),
         })
     }
@@ -239,6 +264,7 @@ impl<'a> Migrations<'a> {
                 file: file.to_string(),
                 line: chunk.line + before,
             };
+            self.note_wait(&chunk, &loc);
             let problems = self.statement(&chunk);
             self.keep(&chunk, &loc, problems, found);
             let Some(replay) = &mut self.replay else {
@@ -248,6 +274,7 @@ impl<'a> Migrations<'a> {
                 Ok((ran, guessed)) => {
                     for sql in ran {
                         for inner in split_definitions(&sql, self.schema.rules)? {
+                            self.note_wait(&inner, &loc);
                             let mut problems = self.statement(&inner);
                             for problem in problems.iter_mut().filter(|_| guessed) {
                                 let note = "it depends on what only a server can tell";
@@ -275,6 +302,161 @@ impl<'a> Migrations<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The first statement that can make all queries on its table wait, if nothing limits
+    /// that. A limit can also come with the connection, so this is only worth one note.
+    pub fn waiting(&self) -> Option<Finding> {
+        let mut open = self
+            .waiting
+            .iter()
+            .filter(|f| f.problems[0].ignored.is_none());
+        let mut first = open.next().or(self.waiting.first())?.clone();
+        let more = open.count();
+        if more > 0 {
+            let note = match more {
+                1 => "one more statement here waits like this".to_string(),
+                n => format!("{n} more statements here wait like this"),
+            };
+            first.problems[0].notes.push(note);
+        }
+        Some(first)
+    }
+
+    fn note_wait(&mut self, chunk: &Chunk, loc: &Loc) {
+        if self.limited.0 != loc.file {
+            self.limited = (loc.file.clone(), false);
+        }
+        let postgres = self.rules().is_postgres();
+        if !postgres && !self.rules().is_mysql() {
+            return;
+        }
+        let name = if postgres {
+            "lock_timeout"
+        } else {
+            "lock_wait_timeout"
+        };
+        let tokens = chunk.code();
+        if let Some(limit) = limit_in(&tokens, name) {
+            self.limited.1 = limit;
+            return;
+        }
+        let own = ["NOWAIT", "WAIT"];
+        let own = tokens.iter().any(|t| own.iter().any(|w| is(t, w)));
+        let Some(table) = self
+            .stops_readers(&tokens)
+            .filter(|_| !self.limited.1 && !own)
+        else {
+            return;
+        };
+        // What is new or not known has no users yet.
+        if self.fresh.contains(&table) || self.schema.table(&table).is_none() {
+            return;
+        }
+        let set = match postgres {
+            true => "put SET lock_timeout = '5s' in front of it, and run it again if it gives up",
+            false => {
+                "put SET SESSION lock_wait_timeout = 5 in front of it, and run it again if it gives up"
+            }
+        };
+        let mut problems = vec![Diagnostic {
+            severity: Severity::Info,
+            code: "waits-for-lock",
+            message: format!("queries on `{table}` can pile up behind this"),
+            notes: vec![
+                format!(
+                    "it waits for every open transaction that has read `{table}`, and all later queries wait behind it"
+                ),
+                set.into(),
+            ],
+            tables: BTreeSet::from([table]),
+            ignored: None,
+            suggestion: None,
+        }];
+        // MariaDB gives up after a day.
+        if self.rules().engine == Engine::MySql {
+            problems[0].notes.insert(
+                1,
+                "it only gives up after a year if nobody changed that".into(),
+            );
+        }
+        self.ignores
+            .mark_text(None, &chunk.fingerprint(), &mut problems);
+        self.waiting.push(Finding {
+            loc: loc.clone(),
+            sql: chunk.without_heading(),
+            problems,
+        });
+    }
+
+    /// The table that nobody can read while the statement waits for its turn. Measured with
+    /// an open transaction that had read the table.
+    fn stops_readers(&self, tokens: &[Token]) -> Option<String> {
+        let postgres = self.rules().is_postgres();
+        let mut words = Words { left: tokens };
+        if words.eat("DROP INDEX") {
+            if words.eat("CONCURRENTLY") {
+                return None;
+            }
+            words.eat("IF EXISTS");
+            let (schema, index) = words.path()?;
+            return match words.eat("ON") {
+                true => self.table_name(&mut words),
+                false => self.table_of_index(schema.as_deref(), &index),
+            };
+        }
+        if words.eat("TRUNCATE") {
+            words.eat("TABLE");
+            words.eat("ONLY");
+            return self.table_name(&mut words);
+        }
+        if !postgres {
+            let mut index = words.clone();
+            if index.eat("CREATE") {
+                index.eat_any(&["UNIQUE", "FULLTEXT", "SPATIAL"]);
+                let trigger = index.has("TRIGGER");
+                if !trigger && !index.eat("INDEX") {
+                    return None;
+                }
+                let at = index.position(&["ON"])?;
+                index.left = &index.left[at + 1..];
+                return self.table_name(&mut index);
+            }
+            if words.eat("RENAME TABLE") {
+                return self.table_name(&mut words);
+            }
+        }
+        if !words.eat("ALTER") {
+            return None;
+        }
+        words.eat_any(&["ONLINE", "IGNORE"]);
+        if !words.eat("TABLE") {
+            return None;
+        }
+        words.eat("IF EXISTS");
+        words.eat("ONLY");
+        let table = self.table_name(&mut words)?;
+        words.eat_sign(&Token::Mul);
+        // These have a weaker lock, which readers do not notice.
+        let quiet = |part: &Words| {
+            let mut part = part.clone();
+            if part.eat_any(&[
+                "VALIDATE",
+                "RESET",
+                "ATTACH",
+                "CLUSTER ON",
+                "ENABLE TRIGGER",
+                "DISABLE TRIGGER",
+            ]) {
+                return true;
+            }
+            if part.left.len() > 1 && is(&part.left[0], "SET") && part.left[1] == Token::LParen {
+                return true;
+            }
+            part.eat("ADD") && part.has_all("FOREIGN KEY") || part.has_all("SET STATISTICS")
+        };
+        let parts = words.parts();
+        (!postgres || !parts.iter().all(quiet)).then_some(table)
     }
 
     fn keep(

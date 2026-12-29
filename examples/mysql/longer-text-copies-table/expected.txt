@@ -5,4 +5,12 @@ warning[blocks-writes]: `products` cannot be written to while it is copied
   - a length of up to 63 would need no copy, since its values take at most 255 bytes
   - gh-ost or pt-online-schema-change can do this while the table is written to
 
+migration.sql:2
+  ALTER TABLE `products` MODIFY `name` varchar(60) NOT NULL
+info[waits-for-lock]: queries on `products` can pile up behind this
+  - it waits for every open transaction that has read `products`, and all later queries wait behind it
+  - it only gives up after a year if nobody changed that
+  - put SET SESSION lock_wait_timeout = 5 in front of it, and run it again if it gives up
+  - 2 more statements here wait like this
+
 1 statement gets in the way of others

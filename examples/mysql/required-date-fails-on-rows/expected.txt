@@ -5,5 +5,9 @@ warning[fails-on-rows]: `orders.paid_at` is NOT NULL without a default
 info[rebuilds-table]: `orders` is rebuilt, which takes time and disk space
   - `paid_at` is looked at in every row
   - reads and writes go on, but replicas can fall behind
+info[waits-for-lock]: queries on `orders` can pile up behind this
+  - it waits for every open transaction that has read `orders`, and all later queries wait behind it
+  - it only gives up after a year if nobody changed that
+  - put SET SESSION lock_wait_timeout = 5 in front of it, and run it again if it gives up
 
 1 statement gets in the way of others

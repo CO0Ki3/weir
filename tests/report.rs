@@ -101,7 +101,12 @@ fn new_migrations_are_marked() {
     let (text, code) = report("folder", &old, &new, "db");
     assert_eq!(code, 0, "{text}");
     let found = marks(&text);
-    assert_eq!(found.len(), 2, "{text}");
+    // The note about waiting comes last.
+    assert_eq!(found.len(), 3, "{text}");
+    assert!(
+        found[2].starts_with("::notice file=db/V3__c%2C d.sql,line=2::waits-for-lock: "),
+        "{text}"
+    );
     assert!(
         found[0].starts_with(
             "::warning file=db/V2__b.sql,line=3::blocks-writes: `t` cannot be written to"

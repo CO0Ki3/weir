@@ -601,3 +601,115 @@ fn the_same_problem_is_written_once() {
     assert_eq!(all.matches("\"blocks-writes\"").count(), 4);
     assert_eq!(two.matches("warning[").count(), 2);
 }
+
+/// The line of the note about waiting, and how many more statements it is for.
+fn waits(rules: &'static Rules, sql: &str) -> Option<(u64, usize)> {
+    let ignores = Ignores::default();
+    let mut migrations = Migrations::new(T, rules, &ignores).unwrap();
+    migrations.read(sql, "m.sql").unwrap();
+    let found = migrations.waiting()?;
+    assert_eq!(found.problems[0].code, "waits-for-lock");
+    let last = found.problems[0].notes.last().unwrap();
+    let more = last
+        .contains("more statement")
+        .then(|| last.split(' ').next().unwrap());
+    let more = more.map_or(0, |n| n.parse().unwrap_or(1));
+    Some((found.loc.line, more))
+}
+
+/// Measured with an open transaction that had read the table: whether a plain SELECT waits
+/// behind the change.
+#[test]
+fn queries_wait_behind_these() {
+    for sql in [
+        "alter table t add x int",
+        "alter table t rename column a to z",
+        "truncate table t",
+        "alter table t rename to n",
+        "alter table t alter column a set default 1",
+    ] {
+        assert_eq!(waits(&POSTGRESQL, sql), Some((1, 0)), "{sql}");
+        assert_eq!(waits(&MYSQL, sql), Some((1, 0)), "{sql}");
+        assert_eq!(waits(&MARIADB, sql), Some((1, 0)), "{sql}");
+    }
+    for sql in [
+        "create index i on t (a)",
+        "alter table t add constraint f foreign key (a) references p (id)",
+        "create trigger g before insert on t for each row set new.a = 1",
+    ] {
+        assert_eq!(waits(&MYSQL, sql), Some((1, 0)), "{sql}");
+        assert_eq!(waits(&POSTGRESQL, sql), None, "{sql}");
+    }
+    for sql in [
+        "create index concurrently i on t (a)",
+        "alter table t validate constraint c",
+        "alter table t alter column a set statistics 100",
+        "alter table t set (fillfactor = 90)",
+        "create view v as select id from t",
+        "create table n (id int); alter table n add x int",
+    ] {
+        assert_eq!(waits(&POSTGRESQL, sql), None, "{sql}");
+    }
+    let index = "create index i on t (a);\ndrop index";
+    assert_eq!(waits(&POSTGRESQL, &format!("{index} i")), Some((2, 0)));
+    assert_eq!(waits(&POSTGRESQL, &format!("{index} concurrently i")), None);
+}
+
+#[test]
+fn a_limit_ends_the_waiting() {
+    let change = "alter table t add x int;\nalter table t add y int;\nalter table p add x int;";
+    assert_eq!(waits(&POSTGRESQL, change), Some((1, 2)));
+    for limit in [
+        "set lock_timeout = '5s'",
+        "set local lock_timeout to 2000",
+        "select set_config('lock_timeout', '3s', true)",
+    ] {
+        assert_eq!(
+            waits(&POSTGRESQL, &format!("{limit};\n{change}")),
+            None,
+            "{limit}"
+        );
+    }
+    for limit in [
+        "set session lock_wait_timeout = 5",
+        "set @@session.lock_wait_timeout = 5",
+        "set lock_wait_timeout = @own",
+    ] {
+        assert_eq!(
+            waits(&MYSQL, &format!("{limit};\n{change}")),
+            None,
+            "{limit}"
+        );
+    }
+    // These take it back.
+    for none in [
+        "set lock_timeout = 0",
+        "reset lock_timeout",
+        "set lock_timeout to default",
+    ] {
+        let sql = format!(
+            "set lock_timeout = '5s';\nalter table t add x int;\n{none};\nalter table t add y int;"
+        );
+        assert_eq!(waits(&POSTGRESQL, &sql), Some((4, 0)), "{none}");
+    }
+    assert_eq!(waits(&MARIADB, "alter table t nowait add x int"), None);
+}
+
+#[test]
+fn a_limit_elsewhere_can_be_noted() {
+    let ignores = Ignores::read(
+        "[[ignore]]\nproblems = [\"waits-for-lock\"]\nreason = \"set for the role\"",
+        &POSTGRESQL,
+    )
+    .unwrap();
+    let mut migrations = Migrations::new(T, &POSTGRESQL, &ignores).unwrap();
+    migrations.read("alter table t add x int", "m.sql").unwrap();
+    let found = migrations.waiting().unwrap();
+    assert_eq!(
+        found.problems[0].ignored.as_deref(),
+        Some("set for the role")
+    );
+    // Other problems need more than that.
+    let all = "[[ignore]]\nproblems = [\"waits-for-lock\", \"blocks-table\"]\nreason = \"x\"";
+    assert!(Ignores::read(all, &POSTGRESQL).is_err());
+}

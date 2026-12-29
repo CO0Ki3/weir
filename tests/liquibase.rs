@@ -656,7 +656,11 @@ fn a_key_can_take_an_index_that_is_there() {
         &[("log.xml", &more)],
         &["--database", "postgresql"],
     );
-    assert!(places.is_empty() && said.is_empty(), "{places:?} {said}");
+    // It only waits for its turn.
+    assert!(
+        places == ["log.xml:4"] && said.is_empty(),
+        "{places:?} {said}"
+    );
 }
 
 #[test]

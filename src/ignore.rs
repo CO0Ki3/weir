@@ -110,7 +110,10 @@ impl Entry {
         if self.query.as_ref().is_some_and(|q| q.trim().is_empty()) {
             return Err("`query` is empty".into());
         }
-        if self.tables.is_empty() && self.query.is_none() && self.sql.is_none() {
+        // A limit for the connection is the same for all tables.
+        let everywhere = self.problems.iter().all(|p| p == "waits-for-lock");
+        let none = self.tables.is_empty() && self.query.is_none() && self.sql.is_none();
+        if none && !everywhere {
             return Err("it needs `tables`, `query` or `sql`".into());
         }
         for table in &mut self.tables {

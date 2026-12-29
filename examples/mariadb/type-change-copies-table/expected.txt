@@ -3,5 +3,8 @@ migration.sql:1
 warning[blocks-writes]: `orders` cannot be written to while it is copied
   - `total` changes from int(11) to bigint
   - gh-ost or pt-online-schema-change can do this while the table is written to
+info[waits-for-lock]: queries on `orders` can pile up behind this
+  - it waits for every open transaction that has read `orders`, and all later queries wait behind it
+  - put SET SESSION lock_wait_timeout = 5 in front of it, and run it again if it gives up
 
 1 statement gets in the way of others

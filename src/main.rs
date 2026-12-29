@@ -573,6 +573,16 @@ fn migrate_after(args: Args, history: &mut History) -> Result<ExitCode, String> 
             }
         }
     }
+    if let Some(waits) = migrations.waiting() {
+        // It can have other problems, too.
+        let same = |f: &&mut Finding| {
+            (&f.loc.file, f.loc.line, &f.sql) == (&waits.loc.file, waits.loc.line, &waits.sql)
+        };
+        match found.iter_mut().find(same) {
+            Some(own) => own.problems.extend(waits.problems),
+            None => found.push(waits),
+        }
+    }
     let blocks =
         |d: &analyze::Diagnostic| d.severity == analyze::Severity::Warning && d.ignored.is_none();
     let count = found
