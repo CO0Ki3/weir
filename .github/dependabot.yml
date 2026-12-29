@@ -29,7 +29,7 @@ updates:
     directories: ["/examples/apps/*"]
     patterns: ["*"]
     multi-ecosystem-group: apps
-    # Prisma 8 is another ORM: it has no client to generate, and MySQL is a preview.
+    # Prisma 8 is another ORM with an example of its own, and 7 is still in use.
     ignore:
       - dependency-name: prisma
         update-types: ["version-update:semver-major"]

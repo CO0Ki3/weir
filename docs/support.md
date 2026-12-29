@@ -37,7 +37,8 @@ SQL, such as MongoDB, are out of scope: the analysis depends on relational plans
 | Hibernate with Liquibase | Yes | Yes | Yes | | | Yes |
 | MyBatis with Flyway | Yes | | Yes | | | |
 | Drizzle | Yes | | Yes | | | |
-| Prisma | Yes | Yes | Yes | | | |
+| Prisma 7 | Yes | Yes | Yes | | | |
+| Prisma 8 | | | Yes | | | |
 | TypeORM | Yes | | Yes | | | |
 | SQLAlchemy with Alembic | Yes | Yes | Yes | | Yes | Yes |
 | Django | Yes | Yes | Yes | | | |

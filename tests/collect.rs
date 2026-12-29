@@ -187,3 +187,23 @@ fn sqlserver_log() {
         ]
     );
 }
+
+#[test]
+fn prisma_8_keeps_records_in_its_own_schema() {
+    let line = |sql: &str| {
+        let message = serde_json::Value::from(format!("statement: {sql}"));
+        format!("{{\"session_id\": \"1\", \"message\": {message}}}\n")
+    };
+    let log: String = [
+        r#"SELECT "signatures"."core_hash" FROM "prisma"."signatures" WHERE "signatures"."space" = $1"#,
+        r#"INSERT INTO "prisma"."ledger" ("space") VALUES ($1)"#,
+        r#"SELECT "table" FROM unnest($1::text[]) AS t("table") WHERE to_regclass("table") IS NULL"#,
+        r#"SELECT "ledger"."id" FROM "public"."ledger" WHERE "ledger"."id" = $1"#,
+    ]
+    .iter()
+    .map(|s| line(s))
+    .collect();
+    let found = collect(&[log], &POSTGRESQL).queries;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains(r#""public"."ledger""#));
+}

@@ -1,6 +1,10 @@
 /target
 target/
 node_modules/
+# Written by Prisma 8
+examples/apps/prisma8/**/contract.d.ts
+examples/apps/prisma8/*/contract.json
+examples/apps/prisma8/*/migrations/app/refs/
 __pycache__/
 vendor/
 bin/

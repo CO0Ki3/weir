@@ -52,7 +52,7 @@ databases into one file.
 ### Without a database
 
 For MySQL, MariaDB and PostgreSQL, a schema can also be a folder of SQL migrations, as
-Flyway, Prisma, Drizzle, goose and others keep them. Weir works out what they lead to:
+Flyway, Prisma 7, Drizzle, goose and others keep them. Weir works out what they lead to:
 
 ```
 mkdir base && git archive main db/migration | tar -x -C base
@@ -261,7 +261,7 @@ the SQL of your tests, including the values that the log shows in it. Set `comme
 leave it out.
 
 `.github/workflows/ci.yml` runs the applications in `examples/apps` this way.
-They use Hibernate with Liquibase, MyBatis with Flyway, Drizzle, Prisma, TypeORM, SQLAlchemy with
+They use Hibernate with Liquibase, MyBatis with Flyway, Drizzle, Prisma 7 and 8, TypeORM, SQLAlchemy with
 Alembic, Django, EF Core, Active Record, Eloquent, and GORM with goose.
 
 ## Mapping a database

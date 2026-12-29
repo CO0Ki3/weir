@@ -34,6 +34,9 @@ const BOOKKEEPING: &[&str] = &[
     "goose_db_version",
 ];
 
+/// Tables that Prisma 8 keeps in a schema of its own. Their names are ordinary words.
+const PRISMA: &[&str] = &["signatures", "config", "ledger", "contract"];
+
 /// Databases and schemas that belong to the server.
 const SYSTEM: &[&str] = &["information_schema", "performance_schema", "mysql", "sys"];
 const POSTGRES_SYSTEM: &[&str] = &[
@@ -41,6 +44,7 @@ const POSTGRES_SYSTEM: &[&str] = &[
     "pg_catalog",
     "current_schema",
     "current_database",
+    "to_regclass",
 ];
 
 #[derive(Debug, Default)]
@@ -551,6 +555,10 @@ const ORACLE_SYSTEM: &[&str] = &[
 fn is_internal(names: &[String], rules: &Rules) -> bool {
     let postgres = rules.is_postgres();
     let system = if postgres { POSTGRES_SYSTEM } else { SYSTEM };
+    let prisma = |w: &[String]| w[0] == "prisma" && PRISMA.contains(&w[1].as_str());
+    if names.windows(2).any(prisma) {
+        return true;
+    }
     names.iter().any(|n| {
         BOOKKEEPING.contains(&n.as_str())
             || system.contains(&n.as_str())
