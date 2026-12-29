@@ -53,10 +53,26 @@ or an old one runs more often. Any error exits with 2.";
 /// Long chains of AND and OR nest deeply, so the work gets a roomy stack.
 const STACK: usize = 256 * 1024 * 1024;
 
+/// Whether a panic only says that nobody reads the output any more, as in
+/// `weir check ... | head`.
+fn is_closed_pipe(message: Option<&str>) -> bool {
+    message.is_some_and(|m| m.starts_with("failed printing to stdout") && m.contains("ipe"))
+}
+
 fn main() -> ExitCode {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !is_closed_pipe(info.payload_as_str()) {
+            report(info);
+        }
+    }));
     let worker = std::thread::Builder::new().stack_size(STACK).spawn(run);
     let result = match worker.map(|w| w.join()) {
         Ok(Ok(result)) => result,
+        // What a shell reports for a program that SIGPIPE ends.
+        Ok(Err(e)) if is_closed_pipe(e.downcast_ref::<String>().map(|s| s.as_str())) => {
+            return ExitCode::from(141);
+        }
         Ok(Err(_)) => Err("internal error, please report the query".into()),
         Err(e) => Err(e.to_string()),
     };
