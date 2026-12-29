@@ -1,7 +1,7 @@
 //! The statements of a script as tokens: how to split them, what they are called,
 //! what makes two of them the same, and how to rewrite what the parser does not know.
 
-use crate::catalog::{TypeClass, View, classify};
+use crate::catalog::{Partitioning, TypeClass, View, classify};
 use crate::lower::{GROUPING_SETS, NEGATED};
 use crate::origin;
 use crate::plan::Runs;
@@ -250,17 +250,47 @@ impl Chunk {
     }
 
     /// Removes a trailing `PARTITION BY`, which the parser does not know.
-    pub fn cut_partitions(&mut self) -> bool {
+    pub fn cut_partitions(&mut self) -> Option<Partitioning> {
         let depths = self.depths();
         let words: Vec<(usize, String)> = self.words().collect();
-        let start = words
+        let at = words
             .windows(2)
-            .find(|w| w[0].1 == "PARTITION" && w[1].1 == "BY" && depths[w[0].0] == 0)
-            .map(|w| w[0].0);
-        if let Some(start) = start {
-            self.tokens.truncate(start);
-        }
-        start.is_some()
+            .position(|w| w[0].1 == "PARTITION" && w[1].1 == "BY" && depths[w[0].0] == 0)?;
+        let start = words[at].0;
+        let rest = &words[at + 2..];
+        // `RANGE COLUMNS (a, b) (PARTITION p0 VALUES ..., PARTITION p1 ...)`
+        let open = (start..self.tokens.len()).find(|i| self.tokens[*i].token == Token::LParen);
+        let close = open.and_then(|open| {
+            let closes = |i: &usize| self.tokens[*i].token == Token::RParen && depths[*i] == 1;
+            (open..self.tokens.len()).find(closes)
+        });
+        let inside = open.zip(close).map_or(0..0, |(open, close)| open..close);
+        let names = self.tokens[inside.clone()]
+            .iter()
+            .filter_map(|t| match &t.token {
+                Token::Word(w) => Some(w.value.to_lowercase()),
+                _ => None,
+            });
+        let listed = rest
+            .iter()
+            .filter(|(i, w)| w == "PARTITION" && depths[*i] == 1 && *i > inside.end);
+        let number = self.tokens.iter().skip_while(
+            |t| !matches!(&t.token, Token::Word(w) if w.value.eq_ignore_ascii_case("partitions")),
+        );
+        let number = number.skip(1).find_map(|t| match &t.token {
+            Token::Number(n, _) => n.parse().ok(),
+            _ => None,
+        });
+        let found = Partitioning {
+            key: rest.iter().take(2).any(|(_, w)| w == "KEY"),
+            words: names.collect(),
+            count: match listed.count() {
+                0 => number.unwrap_or(0),
+                listed => listed,
+            },
+        };
+        self.tokens.truncate(start);
+        Some(found)
     }
 
     pub fn has_words(&self, wanted: &[&str]) -> bool {

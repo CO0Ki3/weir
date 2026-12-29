@@ -68,7 +68,11 @@ fn invisible_index_is_not_used_but_stays_unique() {
         ["redundant-aggregate"]
     );
     let visible = Catalog::parse(&DUMP.replace("INVISIBLE", "VISIBLE")).unwrap();
-    assert!(codes(&visible, "select id from parent where day = 1").is_empty());
+    // Each partition has its own part of the index.
+    assert_eq!(
+        codes(&visible, "select id from parent where day = 1"),
+        ["every-partition"]
+    );
 }
 
 #[test]

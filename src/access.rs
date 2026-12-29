@@ -82,6 +82,11 @@ impl Kind {
         matches!(self, Kind::Prefix | Kind::Pattern)
     }
 
+    /// Leaves only a part of an index to read.
+    pub fn narrows(self) -> bool {
+        self.is_exact() || matches!(self, Kind::Range | Kind::Prefix)
+    }
+
     /// Leaves the next index column usable.
     fn is_exact(self) -> bool {
         matches!(self, Kind::One | Kind::Many | Kind::Found | Kind::Null)

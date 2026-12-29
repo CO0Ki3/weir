@@ -208,6 +208,11 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
     if chunk.starts_with(&["ALTER"]) {
         let table = chunk.starts_with(&["ALTER", "TABLE"])
             || chunk.starts_with(&["ALTER", "FOREIGN", "TABLE"]);
+        if chunk.alters(&["ATTACH", "PARTITION"])
+            && let Some(parent) = table_after(&chunk, "TABLE", catalog)
+        {
+            parent.partitions += 1;
+        }
         if !table || HARMLESS.iter().any(|w| chunk.alters(w)) {
             return Ok(());
         }
@@ -234,7 +239,7 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
         chunk.simplify_sqlite();
     }
     chunk.cut_definition();
-    let partitioned = chunk.cut_partitions();
+    let partitioning = chunk.cut_partitions();
     let clustered = chunk.cut_clustered();
     let reverse = chunk.cut_reverse();
     let chunk_is_primary = chunk.has_words(&["PRIMARY", "KEY"]);
@@ -243,7 +248,7 @@ fn read(mut chunk: Chunk, catalog: &mut Catalog) -> Result<(), String> {
         Statement::CreateTable(create) => {
             let name = last_name(&create.name);
             let mut table = read_table(&create, rules)?;
-            table.partitioned = partitioned;
+            table.divide(partitioning);
             // A dump lists only what the child adds.
             for parent in create.inherits.iter().flatten() {
                 let parent = key_of(parent, catalog);

@@ -1,0 +1,15 @@
+query loc("query.sql:2") {
+  %0 = scan @payments as payments
+  %1 = filter %0, payments.id = 7
+  %2 = project %1, [payments.amount]
+}
+
+warning[every-partition]: `payments` is looked up in each of its 4 partitions
+  - no condition on `paid_on`, which decides about the partition
+
+query loc("query.sql:5") {
+  %0 = scan @payments as payments
+  %1 = filter %0, payments.id = 7 and payments.paid_on = '2026-03-01'
+  %2 = project %1, [payments.amount]
+}
+

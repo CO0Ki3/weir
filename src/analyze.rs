@@ -48,6 +48,7 @@ pub const CODES: &[&str] = &[
     "breaks-running-version",
     "converted-column",
     "correlated-subquery",
+    "every-partition",
     "fails-on-rows",
     "full-scan",
     "generated-column",
@@ -991,9 +992,69 @@ impl Reporter<'_> {
         }
     }
 
+    /// Lookups that nothing keeps from going through all partitions.
+    fn every_partition(&mut self, op: &Op, block: &access::Block, scanned: &BTreeSet<RelId>) {
+        for rel in block.tables.iter().map(|t| t.rel) {
+            let Some(table) = self.cx.table(rel) else {
+                continue;
+            };
+            if table.partitions < 2 || table.partition_by.is_empty() || scanned.contains(&rel) {
+                continue;
+            }
+            // Any condition may tell some partitions apart, even one that no index serves.
+            let mut told = false;
+            op.walk(&mut |op| {
+                let condition = match op {
+                    Op::Filter { predicate, .. } => Some(predicate),
+                    Op::Join { on, .. } => on.as_ref(),
+                    _ => None,
+                };
+                let columns = condition.map(|c| c.columns()).unwrap_or_default();
+                told |= columns
+                    .iter()
+                    .any(|c| c.rel == rel && table.partition_by.contains(&c.name));
+            });
+            let starts = |s: &&access::Seek| {
+                let first = |i: &Index| i.seek.first().is_some_and(|p| p.key == s.column.name);
+                s.column.rel == rel && s.kind.narrows() && table.indexes.iter().any(first)
+            };
+            let seeks: Vec<_> = block.seeks.iter().filter(starts).collect();
+            if told || seeks.is_empty() {
+                continue;
+            }
+            let name = &self.cx.relations[rel.0].name;
+            let message = format!(
+                "`{name}` is looked up in each of its {} partitions",
+                table.partitions
+            );
+            let mut notes = vec![format!(
+                "no condition on {}, which decides about the partition",
+                table
+                    .partition_by
+                    .iter()
+                    .map(|c| format!("`{c}`"))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            )];
+            if seeks.iter().all(|s| !s.sources.is_empty()) {
+                notes.push("this repeats for every row that it is joined to".into());
+            }
+            self.add(
+                Severity::Warning,
+                "every-partition",
+                self.behind([rel]),
+                message,
+                notes,
+            );
+        }
+    }
+
     /// Reports them and returns their tables.
     fn full_scans(&mut self, op: &Op) -> BTreeSet<RelId> {
-        let scans = access::of_block(op, &self.cx).scans;
+        let block = access::of_block(op, &self.cx);
+        let every = block.scans.iter().flat_map(|s| s.rels.clone()).collect();
+        self.every_partition(op, &block, &every);
+        let scans = block.scans;
         let found = scans.iter().filter(|s| s.avoidable);
         let found = found.flat_map(|s| s.rels.clone()).collect();
         for scan in scans {

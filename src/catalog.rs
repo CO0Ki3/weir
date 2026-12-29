@@ -142,6 +142,10 @@ pub struct Table {
     /// Names of constraints without an index that is read.
     pub constraints: BTreeSet<String>,
     pub partitioned: bool,
+    /// The columns that decide about the partition, where they are known.
+    pub partition_by: Vec<String>,
+    /// How many partitions there are, or zero if that is not known.
+    pub partitions: usize,
     /// Stored in no order at all, which SQL Server allows.
     pub heap: bool,
     /// Other tables add their rows to it, beyond the reach of its keys.
@@ -201,9 +205,34 @@ impl Table {
         clustered.or_else(|| self.primary().filter(|_| !self.heap))
     }
 
+    /// Notes how the table is partitioned.
+    pub fn divide(&mut self, by: Option<Partitioning>) {
+        let Some(by) = by else {
+            return;
+        };
+        self.partitioned = true;
+        self.partitions = by.count;
+        let known = |w: &String| self.column(w).is_some();
+        self.partition_by = by.words.into_iter().filter(known).collect();
+        // `PARTITION BY KEY ()` means the primary key.
+        if by.key && self.partition_by.is_empty() {
+            let key = self.primary().into_iter().flat_map(|k| &k.parts);
+            self.partition_by = key.map(|p| p.column.clone()).collect();
+        }
+    }
+
     pub fn primary(&self) -> Option<&Index> {
         self.indexes.iter().find(|i| i.primary)
     }
+}
+
+/// What follows PARTITION BY.
+pub struct Partitioning {
+    /// Whether it is `KEY`, which can do without columns.
+    pub key: bool,
+    /// Words in the parentheses, among them the columns.
+    pub words: Vec<String>,
+    pub count: usize,
 }
 
 /// A query that the schema gives a name.
@@ -535,7 +564,7 @@ impl Catalog {
             if chunk.is_sequence() {
                 continue;
             }
-            let partitioned = chunk.cut_partitions();
+            let partitioning = chunk.cut_partitions();
             chunk.cut_versioning();
             let invisible = chunk.cut_invisible();
             match chunk.parse() {
@@ -543,7 +572,7 @@ impl Catalog {
                     let name = last_name(&create.name);
                     let mut table =
                         read_table(&create, rules).map_err(|e| format!("line {at}: {e}"))?;
-                    table.partitioned = partitioned;
+                    table.divide(partitioning);
                     let (hidden, usable) = std::mem::take(&mut table.indexes)
                         .into_iter()
                         .partition(|i| invisible.contains(&i.name.to_lowercase()));

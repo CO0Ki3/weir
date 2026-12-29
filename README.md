@@ -363,6 +363,7 @@ Ignored problems do not fail the check, and stay in the report with their reason
 |---|---|
 | `limit-not-bounding` | Grouping or sorting has to finish before `LIMIT` applies |
 | `full-scan` | No index narrows a table the query restricts |
+| `every-partition` | A lookup without a condition on what the table is partitioned by, so it repeats in each partition |
 | `index-lost` | Only from `diff`: an index the query could seek on is gone |
 | `breaks-running-version` | Only from `diff`: a query of the old version that the new schema rejects |
 | `missing-value` | `INSERT` that leaves out a required column or has the wrong number of values |
@@ -411,7 +412,7 @@ Query files and the JSON output are described in [docs/queries.md](docs/queries.
 
 - Schemas given as migrations of SQL Server, SQLite and Oracle, or in a form other than
   SQL. Run them against an empty database and dump the result.
-- The extra cost of a lookup that has to try every partition.
+- Partitions of SQL Server and Oracle, whose schema scripts leave them out.
 - Migrations of SQLite, which lets nobody else write during any of them.
 
 ## Tests

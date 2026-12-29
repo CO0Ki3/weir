@@ -2154,6 +2154,18 @@ impl Replay {
                 ));
             }
         }
+        for table in self.tables.iter().filter(|_| postgres) {
+            let parent = self
+                .tables
+                .iter()
+                .find(|t| Some(&t.name) == table.parent.as_ref());
+            if let Some(parent) = parent {
+                let (parent, child) = (text(&parent.path), text(&table.path));
+                add(format!(
+                    "ALTER TABLE {parent} ATTACH PARTITION {child} DEFAULT"
+                ));
+            }
+        }
         let materialized = |v: &&(String, String)| v.1.to_uppercase().contains("MATERIALIZED");
         self.views.iter().for_each(|v| add(v.1.clone()));
         for index in &self.indexes {

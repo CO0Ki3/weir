@@ -1,0 +1,17 @@
+schema changes
+  index events.events_pkey (id) was dropped
+  index events.events_pkey (id, created_on) was added
+  table events is now partitioned
+  table events_2025 was added
+  table events_2026 was added
+  table events_2027 was added
+
+query.sql:1 got worse
+  select id, created_on from events where user_id = $1
+  index events.events_pkey (id) was dropped
+  index events.events_pkey (id, created_on) was added
+  table events is now partitioned
++ warning[every-partition]: `events` is looked up in each of its 3 partitions
+  - no condition on `created_on`, which decides about the partition
+
+2 queries compared, 1 got worse
