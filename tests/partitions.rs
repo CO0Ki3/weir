@@ -73,7 +73,7 @@ fn partitions_of_migrations_are_counted() {
     replay.read(sql).unwrap();
     let query = "select id from o where u = 1";
     assert_eq!(
-        found(&replay.script(), &POSTGRESQL, query),
+        found(&replay.script().unwrap(), &POSTGRESQL, query),
         ["`o` is looked up in each of its 2 partitions"]
     );
 }

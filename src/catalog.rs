@@ -717,7 +717,11 @@ pub fn read_table(create: &ast::CreateTable, rules: &'static Rules) -> Result<Ta
                 }
             })
             .unwrap_or_else(|| default_collation.clone());
-        let data_type = def.data_type.to_string().to_lowercase();
+        let mut data_type = def.data_type.to_string().to_lowercase();
+        // `"char"` is another type than `char`.
+        if rules.is_postgres() && data_type != "\"char\"" {
+            data_type = data_type.replace('"', "").replace("public.", "");
+        }
         let wide = data_type.starts_with("nvarchar") || data_type.starts_with("nchar");
         let collation = if wide {
             format!("{WIDE}{collation}")

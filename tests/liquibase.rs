@@ -61,7 +61,7 @@ fn read(
     let mut history = History::default();
     let sets = changelog::read(&folder.0.join(file), rules, &contexts)?;
     follow(&sets, rules, &mut replay, &mut history)?;
-    Ok((Catalog::read(&replay.script(), rules)?, history.notes()))
+    Ok((Catalog::read(&replay.script()?, rules)?, history.notes()))
 }
 
 fn tables(files: &[(&str, &str)], rules: &'static Rules, contexts: &[&str]) -> Vec<String> {

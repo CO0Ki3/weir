@@ -78,6 +78,14 @@ jobs:
       - run: mvn -q -B -f examples/apps/hibernate-liquibase dependency:build-classpath -Dmdep.outputFile="$RUNNER_TEMP/classpath"
       - run: python3 scripts/fuzz_liquibase.py --classpath "$(cat "$RUNNER_TEMP/classpath")" --count 200 --seed 18
 
+  # Migrations of public projects, at fixed commits. Nothing of them is kept here.
+  projects:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build
+      - run: python3 scripts/projects.py
+
   # The whole path with real applications. The branch side shortens an index,
   # so the action has to fail.
   app:

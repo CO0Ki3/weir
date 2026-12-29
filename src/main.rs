@@ -295,7 +295,7 @@ fn schema_after(
         let mut replay = Replay::new(rules)?;
         let sets = changelog::read(Path::new(path), rules, contexts)?;
         follow(&sets, rules, &mut replay, history)?;
-        return Ok(replay.script());
+        return replay.script().map_err(|e| format!("{path}: {e}"));
     }
     if !Path::new(path).is_dir() {
         return read(path);
@@ -308,11 +308,11 @@ fn schema_after(
     let mut replay = Replay::new(rules)?;
     for file in files {
         let name = file.display().to_string();
-        replay
-            .read(&read(&name)?)
-            .map_err(|e| format!("{name}: {e}"))?;
+        let done = replay.read(&read(&name)?);
+        history.guess(&name, &mut replay);
+        done.map_err(|e| format!("{name}: {e}"))?;
     }
-    Ok(replay.script())
+    replay.script().map_err(|e| format!("{path}: {e}"))
 }
 
 fn load(

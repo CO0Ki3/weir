@@ -139,7 +139,7 @@ fn migrations_follow_the_search_path() {
         create table stock.items (id int primary key); alter table stock.items rename to things; alter table stock.things set schema sales;";
     let mut replay = Replay::new(&POSTGRESQL).unwrap();
     replay.read(sql).unwrap();
-    let catalog = Catalog::read(&replay.script(), &POSTGRESQL).unwrap();
+    let catalog = Catalog::read(&replay.script().unwrap(), &POSTGRESQL).unwrap();
     let found: Vec<String> = catalog
         .tables()
         .map(|(name, t)| {
@@ -203,7 +203,7 @@ fn names_of_indexes_belong_to_a_schema() {
         drop index stock.by_sku; alter index sales.items_id_idx rename to other;";
     let mut replay = Replay::new(&POSTGRESQL).unwrap();
     replay.read(sql).unwrap();
-    let catalog = Catalog::read(&replay.script(), &POSTGRESQL).unwrap();
+    let catalog = Catalog::read(&replay.script().unwrap(), &POSTGRESQL).unwrap();
     let names = |table: &str| {
         let indexes = &catalog.table(table).unwrap().indexes;
         let mut names: Vec<&str> = indexes.iter().map(|i| i.name.as_str()).collect();

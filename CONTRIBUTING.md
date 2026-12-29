@@ -29,6 +29,9 @@ docker run -d --rm --name weir-mysql -e MYSQL_ALLOW_EMPTY_PASSWORD=1 mysql:8.4
 python3 scripts/fuzz.py --count 1500
 ```
 
+`python3 scripts/projects.py` needs no server and shows whether the migrations of real
+projects are still read to the end.
+
 Run the one for the database whose rules you change. A new rule needs a fuzzer that can
 prove it wrong.
 

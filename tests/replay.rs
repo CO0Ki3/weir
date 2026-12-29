@@ -10,7 +10,7 @@ fn replay(rules: &'static Rules, files: &[&str]) -> Result<Catalog, String> {
     for file in files {
         replay.read(file)?;
     }
-    let script = replay.script();
+    let script = replay.script()?;
     Catalog::read(&script, rules).map_err(|e| format!("{e} in\n{script}"))
 }
 
@@ -160,7 +160,7 @@ fn what_is_not_understood_is_an_error() {
         ("alter table u add a int", "line 2: table `u` is not known"),
         ("alter table t drop column a", "line 2: `a` is not known"),
         (
-            "create table u as select 1 as a",
+            "create table u as select own(1) as a",
             "line 2: the columns of `u` are not known",
         ),
         (
@@ -168,7 +168,7 @@ fn what_is_not_understood_is_an_error() {
             "line 2: the value of `${id}` is only known",
         ),
         (
-            "do $$ begin alter table t add a int; end $$",
+            "do $$ declare r record; begin for r in select x from y loop execute r.x; end loop; end $$",
             "line 2: not understood",
         ),
     ];

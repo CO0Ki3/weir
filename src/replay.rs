@@ -4,12 +4,22 @@
 //! could change a table and is not understood is an error: a guessed schema would
 //! give wrong reports. `scripts/fuzz_replay.py` compares the result with real servers.
 
-use crate::chunk::{Chunk, spell, split_definitions, without_routines};
+use crate::chunk::{Chunk, delimited, spell, split_definitions, without_routines};
 use crate::liquibase::Known;
 use crate::rules::{Engine, Rules};
 use crate::words::{Words, is, is_name};
-use sqlparser::tokenizer::{Token, Word};
-use std::collections::HashSet;
+use sqlparser::tokenizer::{Token, Tokenizer, Word};
+use std::collections::{BTreeMap, HashSet};
+
+mod asked;
+mod blocks;
+mod made;
+mod views;
+
+use asked::Variables;
+use blocks::{Catch, Hidden, Procedure};
+use std::cell::Cell;
+use views::Reads;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -50,6 +60,15 @@ struct Table {
     parent: Option<String>,
 }
 
+/// Something else that a script makes, such as a type.
+#[derive(Debug, Clone)]
+struct Other {
+    /// `type`, also for a domain, `schema`, `sequence` or nothing
+    kind: &'static str,
+    name: String,
+    sql: String,
+}
+
 /// An index that has a statement of its own.
 #[derive(Debug, Clone)]
 struct Index {
@@ -60,13 +79,16 @@ struct Index {
     text: Vec<Token>,
 }
 
+#[derive(Clone)]
 pub struct Replay {
     rules: &'static Rules,
     tables: Vec<Table>,
     indexes: Vec<Index>,
     views: Vec<(String, String)>,
+    /// What each view reads.
+    reads: BTreeMap<String, Reads>,
     /// Types, functions and the like, and what comes after the tables.
-    before: Vec<String>,
+    before: Vec<Other>,
     after: Vec<String>,
     /// Temporary tables, which are gone in the end.
     temporary: Vec<String>,
@@ -76,6 +98,29 @@ pub struct Replay {
     current: Option<String>,
     /// Whether the constraints read now belong to one CREATE TABLE.
     creating: bool,
+    /// Variables of MySQL and of the block that runs. Without a value, only a server
+    /// knows it.
+    variables: Variables,
+    /// The texts of prepared statements.
+    statements: BTreeMap<String, Option<String>>,
+    /// The character set of the database, once a script changes it.
+    charset: Vec<Token>,
+    /// Whether the statement that runs did something under a condition that only a
+    /// server can tell, and the lines of those that did.
+    guessed: bool,
+    procedures: BTreeMap<String, Procedure>,
+    /// What to do about mistakes in the blocks that are open, the inner ones first.
+    catching: Vec<Catch>,
+    hidden: Vec<Hidden>,
+    /// Whether an answer about the schema was only assumed.
+    assumed: Cell<bool>,
+    /// Tables whose columns are not known, and why. Many are dropped again.
+    unknown: BTreeMap<String, String>,
+    /// The line of the statement that runs.
+    line: u64,
+    /// How many calls are open.
+    depth: usize,
+    pub guesses: Vec<u64>,
 }
 
 fn word(text: &str) -> Token {
@@ -166,9 +211,79 @@ const OTHERS: &[&str] = &[
     "INSTANCE",
 ];
 
+/// PostgreSQL keeps 63 bytes of a name and says nothing about the rest.
+fn cut_name(token: &mut Token) {
+    if let Token::Word(w) = token
+        && w.value.len() > 63
+    {
+        let end = (0..=63).rev().find(|i| w.value.is_char_boundary(*i));
+        w.value.truncate(end.unwrap_or(0));
+    }
+}
+
+/// How PostgreSQL calls a part of an index: `lower` for `(lower(name))`.
+fn name_of_part(part: &Words) -> String {
+    let mut inner = part.clone();
+    while let Some(group) = inner.clone().group() {
+        inner = group;
+    }
+    let expression = inner.left.len() != part.left.len();
+    let mut rest = inner.clone();
+    let name = rest.name();
+    let call = rest.group().is_some();
+    let whole = rest.left.is_empty() || rest.left[0] == Token::DoubleColon && !call;
+    let own = name.filter(|_| !expression || whole);
+    own.unwrap_or("expr".into())
+}
+
+/// A name such as `orders_user_id_idx`. The longer part gets shorter until it all fits.
+fn object_name(table: &str, middle: &str, label: &str) -> String {
+    let (mut first, mut second) = (table.to_string(), middle.to_string());
+    let rest = label.len() + 1 + usize::from(!middle.is_empty());
+    while first.len() + second.len() + rest > 63 {
+        match first.len() > second.len() {
+            true => first.pop(),
+            false => second.pop(),
+        };
+    }
+    match middle.is_empty() {
+        true => format!("{first}_{label}"),
+        false => format!("{first}_{second}_{label}"),
+    }
+}
+
+/// `SELECT ... INTO name FROM ...` as `name AS SELECT ... FROM ...`
+fn select_into(words: &Words) -> Option<Vec<Token>> {
+    if !words.clone().eat("SELECT") {
+        return None;
+    }
+    let at = words.position(&["INTO"])?;
+    let mut rest = Words {
+        left: &words.left[at + 1..],
+    };
+    if rest.eat_any(&["TEMPORARY", "TEMP"]) {
+        return None;
+    }
+    rest.eat("UNLOGGED");
+    rest.eat("TABLE");
+    let start = rest.left;
+    rest.path()?;
+    let mut tokens = start[..start.len() - rest.left.len()].to_vec();
+    tokens.push(word("AS"));
+    tokens.extend_from_slice(&words.left[..at]);
+    tokens.extend_from_slice(rest.left);
+    Some(tokens)
+}
+
 /// Whether a mistake says that the statement would fail, and not that it was not understood.
 pub fn is_conflict(error: &str) -> bool {
-    error.contains("is not known at this point") || error.contains("is there already")
+    let signs = [
+        "is not known at this point",
+        "is there already",
+        "the script stops itself here",
+        "is needed at this point",
+    ];
+    signs.iter().any(|s| error.contains(s))
 }
 
 impl Replay {
@@ -184,40 +299,82 @@ impl Replay {
             tables: vec![],
             indexes: vec![],
             views: vec![],
+            reads: BTreeMap::new(),
             before: vec![],
             after: vec![],
             temporary: vec![],
             used: HashSet::new(),
             current: None,
             creating: false,
+            variables: Variables::new(),
+            statements: BTreeMap::new(),
+            charset: vec![],
+            guessed: false,
+            procedures: BTreeMap::new(),
+            catching: vec![],
+            hidden: vec![],
+            assumed: Cell::new(false),
+            unknown: BTreeMap::new(),
+            line: 0,
+            depth: 0,
+            guesses: vec![],
         })
     }
 
     pub fn read(&mut self, sql: &str) -> Result<(), String> {
-        if let Some(at) = sql.find("${") {
-            let line = sql[..at].matches('\n').count() + 1;
-            let name: String = sql[at..]
-                .chars()
-                .take_while(|c| *c != '}' && *c != '\n')
-                .collect();
-            return Err(format!(
-                "line {line}: the value of `{name}}}` is only known to the migration tool, so give a dump instead"
-            ));
+        let sql = crate::migration::without_undo(sql);
+        if !self.rules.is_mysql() {
+            return self.chunks(&sql, 0);
         }
-        let mut sql = crate::migration::without_undo(sql);
-        if self.rules.is_mysql() {
-            let (rest, filled) = without_routines(&sql);
-            // The reader of dumps finds these again.
-            for table in filled {
-                self.after
-                    .push(format!("\nDELIMITER ;;\nCREATE TRIGGER t BEFORE INSERT ON {table} FOR EACH ROW BEGIN END;;\nDELIMITER ;\n"));
+        // The reader of dumps finds these again.
+        for table in without_routines(&sql).1 {
+            self.after
+                .push(format!("\nDELIMITER ;;\nCREATE TRIGGER t BEFORE INSERT ON {table} FOR EACH ROW BEGIN END;;\nDELIMITER ;\n"));
+        }
+        for (line, part, whole) in delimited(&sql) {
+            if !whole || !self.routine(&part) {
+                self.chunks(&part, line as u64)?;
             }
-            sql = rest;
         }
-        for chunk in split_definitions(&sql, self.rules)? {
-            let line = chunk.line;
+        Ok(())
+    }
+
+    /// `before` is the number of lines in front of these statements.
+    fn chunks(&mut self, sql: &str, before: u64) -> Result<(), String> {
+        let chunks = split_definitions(sql, self.rules)?;
+        // Those that are taken back, by name
+        let mut kept: Vec<(String, Replay)> = vec![];
+        let undoes =
+            self.rules.is_postgres() && chunks.iter().any(|c| c.starts_with(&["ROLLBACK"]));
+        for chunk in chunks {
+            let line = chunk.line + before;
+            if undoes {
+                let tokens = chunk.code();
+                let mut words = Words { left: &tokens };
+                if words.eat_any(&["BEGIN", "START TRANSACTION"]) {
+                    kept = vec![(String::new(), self.clone())];
+                } else if words.eat("SAVEPOINT") {
+                    kept.push((words.name().unwrap_or_default(), self.clone()));
+                } else if words.eat("ROLLBACK") {
+                    words.eat_any(&["WORK", "TRANSACTION"]);
+                    let to = words.eat("TO").then(|| {
+                        words.eat("SAVEPOINT");
+                        words.name().unwrap_or_default()
+                    });
+                    let to = to.unwrap_or_default();
+                    if let Some((_, state)) = kept.iter().rev().find(|(n, _)| *n == to) {
+                        let guesses = std::mem::take(&mut self.guesses);
+                        *self = state.clone();
+                        self.guesses = guesses;
+                    }
+                }
+            }
+            self.line = line;
             self.statement(&chunk)
                 .map_err(|e| format!("line {line}: {e}"))?;
+            if std::mem::take(&mut self.guessed) | self.assumed.take() {
+                self.guesses.push(line);
+            }
         }
         Ok(())
     }
@@ -301,8 +458,20 @@ impl Replay {
     }
 
     fn statement(&mut self, chunk: &Chunk) -> Result<(), String> {
-        let tokens = chunk.code();
+        let mut tokens = chunk.code();
+        if self.rules.is_postgres() {
+            tokens.iter_mut().for_each(cut_name);
+        }
         let mut words = Words { left: &tokens };
+        let ignored = IGNORED.iter().any(|w| words.clone().eat(w));
+        let whole = chunk.text();
+        if let Some(at) = whole.find("${").filter(|_| !ignored) {
+            let letters = whole[at..].chars();
+            let name: String = letters.take_while(|c| *c != '}' && *c != '\n').collect();
+            return Err(format!(
+                "the value of `{name}}}` is only known to the migration tool, so give a dump instead"
+            ));
+        }
         let unknown = || {
             let start: String = text(&tokens).chars().take(60).collect();
             Err(format!(
@@ -310,21 +479,31 @@ impl Replay {
             ))
         };
         if words.eat("DO") {
-            let body = text(words.left).to_uppercase();
-            let changes = [
-                "ALTER TABLE",
-                "CREATE TABLE",
-                "DROP TABLE",
-                "INDEX",
-                "EXECUTE",
-            ];
-            return match self.rules.is_postgres() && changes.iter().any(|w| body.contains(w)) {
-                true => unknown(),
+            return match self.rules.is_postgres() {
+                true => self.block(&words),
                 false => Ok(()),
             };
         }
+        if self.rules.is_mysql() && self.prepared(&words)? {
+            return Ok(());
+        }
+        if self.rules.is_postgres() {
+            if words.eat("CALL") {
+                return self.call(words);
+            }
+            if self.call_functions(&words)? {
+                return Ok(());
+            }
+            if let Some(tokens) = select_into(&words) {
+                return self.create_table(Words { left: &tokens }, false);
+            }
+            let mut made = words.clone();
+            if made.eat("CREATE") {
+                self.function(&made);
+            }
+        }
         self.enter(&words);
-        if IGNORED.iter().any(|w| words.clone().eat(w)) {
+        if ignored {
             return Ok(());
         }
         if words.eat("CREATE") {
@@ -342,6 +521,13 @@ impl Replay {
             return self.drop(words).unwrap_or_else(unknown);
         }
         if words.eat("ALTER") {
+            if self.rules.is_mysql() && words.clone().eat_any(&["DATABASE", "SCHEMA"]) {
+                let own = ["CHARACTER", "CHARSET", "COLLATE"];
+                if let Some(at) = words.position(&own) {
+                    self.charset = words.left[at..].to_vec();
+                }
+                return Ok(());
+            }
             if words.eat("INDEX") {
                 words.eat("IF EXISTS");
                 let (schema, old) = words.path().ok_or("no name")?;
@@ -349,6 +535,23 @@ impl Replay {
                     let new = words.name().ok_or("no name")?;
                     let home = self.home(schema, &old);
                     self.rename_index(&home, &old, &new);
+                }
+                return Ok(());
+            }
+            let mut kind = words.clone();
+            if self.rules.is_postgres()
+                && kind.eat_any(&["TYPE", "DOMAIN"])
+                && let Some(old) = kind.path()
+            {
+                let old = self.key(old);
+                if kind.eat("RENAME TO")
+                    && let Some(new) = kind.left.first()
+                {
+                    self.rename_type(&old, new);
+                } else if kind.eat("SET SCHEMA")
+                    && let Some(schema) = kind.name()
+                {
+                    self.move_type(&old, &schema);
                 }
                 return Ok(());
             }
@@ -394,8 +597,20 @@ impl Replay {
     fn create(&mut self, chunk: &Chunk, mut words: Words) -> Option<Result<(), String>> {
         if chunk.is_create_view() {
             let name = self.key(chunk.path_after("VIEW")?);
+            let replaces = words.has_all("OR REPLACE");
+            if self.views.iter().any(|v| v.0 == name) && !replaces {
+                return Some(match words.has_all("IF NOT EXISTS") {
+                    true => Ok(()),
+                    false => Err(format!("view `{name}` is there already")),
+                });
+            }
+            let sql = chunk.text();
+            if self.rules.is_postgres() {
+                let reads = self.read_view(&sql);
+                self.reads.insert(name.clone(), reads);
+            }
             self.views.retain(|v| v.0 != name);
-            self.views.push((name, chunk.text()));
+            self.views.push((name, sql));
             return Some(Ok(()));
         }
         words.eat("OR REPLACE");
@@ -420,10 +635,42 @@ impl Replay {
         if self.rules.is_postgres() {
             match trigger {
                 true => self.after.push(chunk.text()),
-                false => self.before.push(chunk.text()),
+                false => return Some(self.create_other(chunk, words)),
             }
         }
         Some(Ok(()))
+    }
+
+    fn create_other(&mut self, chunk: &Chunk, mut words: Words) -> Result<(), String> {
+        let kinds = [
+            ("TYPE", "type"),
+            ("DOMAIN", "type"),
+            ("SCHEMA", "schema"),
+            ("SEQUENCE", "sequence"),
+        ];
+        let kind = kinds.iter().find(|(w, _)| words.eat(w)).map_or("", |k| k.1);
+        let maybe = words.eat("IF NOT EXISTS");
+        let name = match kind {
+            "" => String::new(),
+            "schema" => words.name().unwrap_or_default(),
+            _ => words.path().map_or(String::new(), |p| self.key(p)),
+        };
+        if !kind.is_empty() && self.other(kind, &name) {
+            return match maybe {
+                true => Ok(()),
+                false => Err(format!("{kind} `{name}` is there already")),
+            };
+        }
+        self.before.push(Other {
+            kind,
+            name,
+            sql: chunk.text(),
+        });
+        Ok(())
+    }
+
+    fn other(&self, kind: &str, name: &str) -> bool {
+        self.before.iter().any(|b| b.kind == kind && b.name == name)
     }
 
     fn create_table(&mut self, mut words: Words, temporary: bool) -> Result<(), String> {
@@ -478,17 +725,28 @@ impl Replay {
         if words.eat("PARTITION OF") {
             return self.partition(table, words);
         }
-        let Some(inside) = words.group() else {
-            return Err(format!(
-                "the columns of `{name}` are not known, since a query makes them"
-            ));
+        let after_name = words.clone();
+        let inside = words.group();
+        let query = ["SELECT", "AS"].iter().any(|w| words.has(w));
+        let Some(inside) = inside.filter(|_| !query) else {
+            if let Some(columns) = self.made_by(&after_name) {
+                table.items = columns;
+                self.tables.push(table);
+                return Ok(());
+            }
+            let why = format!(
+                "line {}: the columns of `{name}` are not known, since a query makes them",
+                self.line
+            );
+            self.unknown.insert(name, why);
+            self.tables.push(table);
+            return Ok(());
         };
-        if inside.parts().iter().any(|p| p.clone().eat("LIKE")) || words.has("SELECT") {
-            return Err(format!(
-                "the columns of `{name}` are not known, since they come from elsewhere"
-            ));
-        }
         table.tail = words.left.to_vec();
+        let own = ["CHARSET", "CHARACTER SET", "COLLATE"];
+        if !own.iter().any(|w| words.has_all(w)) {
+            table.tail.extend(self.charset.iter().cloned());
+        }
         self.tables.push(table);
         let parts = inside.parts();
         self.creating = true;
@@ -501,12 +759,21 @@ impl Replay {
 
     /// Reads what stands between the parentheses of CREATE TABLE.
     fn fill(&mut self, name: &str, parts: &[Words]) -> Result<(), String> {
+        let postgres = self.rules.is_postgres();
         // A key can stand in front of its columns.
-        for part in parts.iter().filter(|p| !is_constraint(p)) {
-            self.add_column(name, part.clone())?;
+        let mut copied = vec![];
+        for part in parts.iter().filter(|p| !is_constraint(p, postgres)) {
+            let mut like = part.clone();
+            match self.rules.is_postgres() && like.eat("LIKE") {
+                true => copied.push(self.copy_columns(name, like)?),
+                false => self.add_column(name, part.clone())?,
+            }
         }
-        for part in parts.iter().filter(|p| is_constraint(p)) {
+        for part in parts.iter().filter(|p| is_constraint(p, postgres)) {
             self.add_constraint(name, part.clone())?;
+        }
+        for (from, options) in copied {
+            self.copy_keys(name, &from, &options)?;
         }
         // A table can refer to itself before its primary key is written.
         self.creating = false;
@@ -515,6 +782,75 @@ impl Replay {
             if item.kind == Kind::Foreign {
                 self.complete_reference(name, &mut item)?;
                 self.table(name)?.items[i] = item;
+            }
+        }
+        Ok(())
+    }
+
+    /// `LIKE x` of PostgreSQL takes the columns. Returns where from, and what comes along.
+    fn copy_columns(
+        &mut self,
+        name: &str,
+        mut words: Words,
+    ) -> Result<(String, Vec<String>), String> {
+        let from = self.known(&mut words).ok_or("no name")?;
+        if let Some(why) = self.unknown.get(&from) {
+            return Err(why.clone());
+        }
+        let mut options: Vec<String> = vec![];
+        loop {
+            if words.eat("INCLUDING") {
+                options.extend(words.name());
+            } else if words.eat("EXCLUDING") {
+                let not = words.name();
+                if options.iter().any(|o| o == "all") {
+                    let all = [
+                        "defaults",
+                        "constraints",
+                        "indexes",
+                        "generated",
+                        "identity",
+                    ];
+                    options = all.map(String::from).to_vec();
+                }
+                options.retain(|o| Some(o) != not.as_ref());
+            } else {
+                break;
+            }
+        }
+        let with = |o: &str| options.iter().any(|w| w == o || w == "all");
+        let columns = self.table(&from)?.items.iter();
+        let mut columns: Vec<Item> = columns
+            .filter(|i| i.kind == Kind::Column)
+            .cloned()
+            .collect();
+        if !with("defaults") {
+            columns.iter_mut().for_each(|c| cut_default(&mut c.text));
+        }
+        self.table(name)?.items.extend(columns);
+        Ok((from, options))
+    }
+
+    /// The keys and indexes that LIKE takes along get new names.
+    fn copy_keys(&mut self, name: &str, from: &str, options: &[String]) -> Result<(), String> {
+        let with = |o: &str| options.iter().any(|w| w == o || w == "all");
+        for mut item in self.table(from)?.items.clone() {
+            match item.kind {
+                Kind::Primary | Kind::Unique if with("indexes") => item.name = String::new(),
+                Kind::Check if with("constraints") => {}
+                _ => continue,
+            }
+            self.push(name, item)?;
+        }
+        let indexes = self.indexes.iter().filter(|i| i.table == from);
+        for index in indexes.cloned().collect::<Vec<_>>() {
+            if with("indexes") {
+                let own = self.index_name(name, &index.text);
+                self.add_index(Index {
+                    name: own,
+                    table: name.to_string(),
+                    ..index
+                });
             }
         }
         Ok(())
@@ -553,12 +889,119 @@ impl Replay {
         Ok(())
     }
 
+    /// Whether the type of a column is this one.
+    fn has_type(&self, item: &Item, name: &str) -> bool {
+        let Some((schema, last)) = (Words { left: &item.text }).path() else {
+            return false;
+        };
+        let known = match &schema {
+            Some(schema) if schema != "public" => format!("{schema}.{last}"),
+            _ => last.clone(),
+        };
+        let here = self.current.as_deref() == Some(schema_part(name));
+        item.kind == Kind::Column
+            && (known == name || schema.is_none() && here && last == last_part(name))
+    }
+
+    /// Changes the name of a type in the columns that have it.
+    fn change_type(&mut self, name: &str, change: impl Fn(&mut Vec<Token>, usize)) {
+        for i in 0..self.tables.len() {
+            for j in 0..self.tables[i].items.len() {
+                if self.has_type(&self.tables[i].items[j], name) {
+                    let text = &mut self.tables[i].items[j].text;
+                    let last = if text.get(1) == Some(&Token::Period) {
+                        2
+                    } else {
+                        0
+                    };
+                    change(text, last);
+                }
+            }
+        }
+    }
+
+    fn rename_type(&mut self, old: &str, new: &Token) {
+        self.change_type(old, |text, last| {
+            // The default can have a cast to it.
+            let own = text[last].clone();
+            text.iter_mut()
+                .filter(|t| **t == own)
+                .for_each(|t| *t = new.clone());
+        });
+        let name = match new {
+            Token::Word(w) => w.value.to_lowercase(),
+            _ => return,
+        };
+        let name = match schema_part(old) {
+            "" => name,
+            schema => format!("{schema}.{name}"),
+        };
+        let dialect = self.rules.dialect;
+        for other in self
+            .before
+            .iter_mut()
+            .filter(|b| b.kind == "type" && b.name == old)
+        {
+            let tokens = Tokenizer::new(dialect, &other.sql)
+                .with_unescape(false)
+                .tokenize();
+            let mut tokens = tokens.unwrap_or_default();
+            if let Some(first) = tokens.iter_mut().find(|t| is_name(t, last_part(old))) {
+                *first = new.clone();
+                other.sql = tokens.iter().map(spell).collect();
+            }
+            other.name = name.clone();
+        }
+    }
+
+    fn move_type(&mut self, old: &str, schema: &str) {
+        let quoted = self.quoted(schema);
+        self.change_type(old, |text, last| {
+            text.splice(..last, [quoted.clone(), Token::Period]);
+        });
+        let name = self.key((Some(schema.to_string()), last_part(old).to_string()));
+        for other in self
+            .before
+            .iter_mut()
+            .filter(|b| b.kind == "type" && b.name == old)
+        {
+            other.name = name.clone();
+        }
+    }
+
+    /// With CASCADE, the columns of a type go along.
+    fn drop_type(&mut self, name: &str, cascade: bool) -> Result<(), String> {
+        self.before.retain(|b| b.kind != "type" || b.name != name);
+        let mut gone = vec![];
+        for table in self.tables.iter().filter(|_| cascade) {
+            let own = table.items.iter().filter(|i| self.has_type(i, name));
+            gone.extend(own.map(|i| (table.name.clone(), i.name.clone())));
+        }
+        for (table, column) in gone {
+            self.drop_dependent(&table, Some(&column));
+            self.drop_column(&table, &column)?;
+        }
+        Ok(())
+    }
+
     fn drop(&mut self, mut words: Words) -> Option<Result<(), String>> {
         words.eat_any(&["TEMPORARY"]);
         if words.eat("TABLE") {
             let maybe = words.eat("IF EXISTS");
+            let cascade = self.rules.is_postgres() && words.has("CASCADE");
+            let parts = words.parts().into_iter();
+            let all: Option<Vec<String>> = parts.map(|mut p| self.known(&mut p)).collect();
+            let all = all?;
             for mut part in words.parts() {
                 let name = self.known(&mut part)?;
+                // Others can only go along.
+                let needed = self.tables.iter().any(|t| {
+                    let mut items = t.items.iter();
+                    !all.contains(&t.name) && items.any(|i| i.target.as_ref() == Some(&name))
+                });
+                if needed && !cascade && self.rules.is_postgres() {
+                    return Some(Err(format!("table `{name}` is needed at this point")));
+                }
                 if self.temporary.contains(&name) && !self.has(&name) {
                     continue;
                 }
@@ -566,6 +1009,10 @@ impl Replay {
                 if !there && !maybe {
                     return Some(Err(format!("table `{name}` is not known at this point")));
                 }
+                self.unknown.remove(&name);
+                let own = format!("{name}_");
+                let of_it = |b: &Other| b.sql.is_empty() && b.name.starts_with(&own);
+                self.before.retain(|b| !of_it(b));
                 self.tables
                     .retain(|t| t.name != name && t.parent.as_deref() != Some(&name));
                 let tables: Vec<String> = self.tables.iter().map(|t| t.name.clone()).collect();
@@ -580,16 +1027,66 @@ impl Replay {
                         table.items.retain(|i| i.target.as_ref() != Some(&name));
                     }
                 }
+                if cascade {
+                    self.drop_dependent(&name, None);
+                }
+            }
+            return Some(Ok(()));
+        }
+        if self.rules.is_postgres() && words.eat_any(&["TYPE", "DOMAIN", "EXTENSION"]) {
+            words.eat("IF EXISTS");
+            let cascade = words.has("CASCADE");
+            for mut part in words.parts() {
+                // Extensions mostly have one type of their name.
+                let name = part.path().map(|p| self.key(p))?;
+                if let Err(e) = self.drop_type(&name, cascade) {
+                    return Some(Err(e));
+                }
+            }
+            return Some(Ok(()));
+        }
+        if self.rules.is_postgres() && words.eat("SEQUENCE") {
+            words.eat("IF EXISTS");
+            for mut part in words.parts() {
+                let name = part.path().map(|p| self.key(p))?;
+                self.before
+                    .retain(|b| b.kind != "sequence" || b.name != name);
+            }
+            return Some(Ok(()));
+        }
+        if words.eat_any(&["FUNCTION", "PROCEDURE"]) {
+            words.eat("IF EXISTS");
+            let cascade = words.has("CASCADE");
+            for mut part in words.parts() {
+                if let Some(name) = part.name() {
+                    // What uses it goes along, as an index on `f(id)`.
+                    let calls = |text: &[Token]| {
+                        let mut pairs = text.windows(2);
+                        pairs.any(|p| is_name(&p[0], &name) && p[1] == Token::LParen)
+                    };
+                    let items = self.tables.iter().flat_map(|t| &t.items);
+                    let mut texts = items
+                        .map(|i| &i.text)
+                        .chain(self.indexes.iter().map(|i| &i.text));
+                    if cascade && texts.any(|t| calls(t)) {
+                        return None;
+                    }
+                    self.procedures.remove(&name);
+                }
             }
             return Some(Ok(()));
         }
         if words.eat_any(&["VIEW", "MATERIALIZED VIEW"]) {
-            words.eat("IF EXISTS");
+            let maybe = words.eat("IF EXISTS");
+            let cascade = words.has("CASCADE");
             for mut part in words.parts() {
                 let name = self.known(&mut part)?;
-                self.views.retain(|v| v.0 != name);
-                if !self.has(&name) {
-                    self.indexes.retain(|i| i.table != name);
+                if !maybe && !self.views.iter().any(|v| v.0 == name) {
+                    return Some(Err(format!("view `{name}` is not known at this point")));
+                }
+                self.drop_view(&name);
+                if cascade {
+                    self.drop_dependent(&name, None);
                 }
             }
             return Some(Ok(()));
@@ -621,7 +1118,42 @@ impl Replay {
             return Some(Ok(()));
         }
         if words.eat("SCHEMA") {
-            return None;
+            if !self.rules.is_postgres() {
+                return None;
+            }
+            words.eat("IF EXISTS");
+            for mut part in words.parts() {
+                let schema = part.name().filter(|n| n != "public").unwrap_or_default();
+                let inside = |key: &str| Replay::is_in(key, &schema);
+                let types = self
+                    .before
+                    .iter()
+                    .filter(|b| b.kind == "type" && inside(&b.name));
+                let types: Vec<String> = types.map(|b| b.name.clone()).collect();
+                self.before.retain(|b| match b.kind {
+                    "schema" => b.name != schema,
+                    "sequence" => !inside(&b.name),
+                    _ => true,
+                });
+                let tables = self.tables.iter().map(|t| &t.name).filter(|n| inside(n));
+                let views = self.views.iter().map(|v| &v.0).filter(|n| inside(n));
+                let gone: Vec<String> = tables.chain(views).cloned().collect();
+                for name in types {
+                    if let Err(e) = self.drop_type(&name, true) {
+                        return Some(Err(e));
+                    }
+                }
+                for name in gone {
+                    self.unknown.remove(&name);
+                    self.tables.retain(|t| t.name != name);
+                    self.drop_view(&name);
+                    self.drop_dependent(&name, None);
+                    for table in &mut self.tables {
+                        table.items.retain(|i| i.target.as_ref() != Some(&name));
+                    }
+                }
+            }
+            return Some(Ok(()));
         }
         OTHERS
             .iter()
@@ -648,6 +1180,10 @@ impl Replay {
             path.splice(0..0, table.path[..2].iter().cloned());
         }
         (table.name, table.path) = (name.clone(), path.clone());
+        if let Some(why) = self.unknown.remove(from) {
+            self.unknown.insert(name.clone(), why);
+        }
+        self.follow_name(from, &name);
         for index in self.indexes.iter_mut().filter(|i| i.table == from) {
             index.table = name.clone();
         }
@@ -713,6 +1249,7 @@ impl Replay {
         }
         tokens[end] = last;
         *view = (new.clone(), text(&tokens));
+        self.follow_name(old, &new);
         for index in self.indexes.iter_mut().filter(|i| i.table == old) {
             index.table = new.clone();
         }
@@ -853,7 +1390,26 @@ impl Replay {
         {
             return Err(format!("column `{table}.{name}` is there already"));
         }
-        let (definition, place, others) = self.column(&name, words.left)?;
+        let serial = [
+            "SERIAL",
+            "SERIAL2",
+            "SERIAL4",
+            "SERIAL8",
+            "BIGSERIAL",
+            "SMALLSERIAL",
+        ];
+        if self.rules.is_postgres() && serial.iter().any(|w| words.clone().eat(w)) {
+            let own = object_name(last_part(table), &name, "seq");
+            let own = self.key((Some(schema_part(table).to_string()), own));
+            // It belongs to the table, so there is no statement for it.
+            self.before.push(Other {
+                kind: "sequence",
+                name: own.trim_start_matches('.').to_string(),
+                sql: String::new(),
+            });
+        }
+        let (mut definition, place, others) = self.column(&name, words.left)?;
+        self.binary_collation(table, &mut definition);
         let items = &mut self.table(table)?.items;
         let columns = items.iter().take_while(|i| i.kind == Kind::Column).count();
         let at = match place {
@@ -882,6 +1438,37 @@ impl Replay {
         Ok(())
     }
 
+    /// `BINARY` behind a text of MySQL stands for the collation of its character set that
+    /// compares bytes.
+    fn binary_collation(&self, table: &str, column: &mut Vec<Token>) {
+        let texts = [
+            "CHAR",
+            "VARCHAR",
+            "TINYTEXT",
+            "TEXT",
+            "MEDIUMTEXT",
+            "LONGTEXT",
+        ];
+        if self.rules.is_postgres() || !texts.iter().any(|t| is(&column[0], t)) {
+            return;
+        }
+        // Not `ON UPDATE` or a default behind it, but `charset latin1 binary` as well.
+        let end = Words { left: column }.position(&["NOT", "NULL", "DEFAULT", "COMMENT"]);
+        let end = end.unwrap_or(column.len());
+        let Some(at) = column[..end].iter().position(|t| is(t, "BINARY")) else {
+            return;
+        };
+        column.remove(at);
+        let own = charset_of(&column[..end - 1]);
+        let tail = self.tables.iter().find(|t| t.name == table);
+        let charset = own.or_else(|| charset_of(&tail?.tail));
+        let charset = charset.unwrap_or(self.rules.default_collation.to_string());
+        // The name can be that of a collation.
+        let charset = charset.split('_').next().unwrap_or_default().to_string();
+        let new = ["COLLATE", &format!("{charset}_bin")].map(word);
+        column.splice(end - 1..end - 1, new);
+    }
+
     /// Splits a definition into that of the column, its place, and its constraints.
     #[allow(clippy::type_complexity)]
     fn column(
@@ -897,6 +1484,7 @@ impl Replay {
         let mut label = None;
         let only = |t: Token| vec![Token::LParen, t, Token::RParen];
         let own = || only(self.quoted(name));
+        let serial = !postgres && tokens.first().is_some_and(|t| is(t, "SERIAL"));
         let mut item = |kind, label: &mut Option<String>, text| {
             let name = label.take().unwrap_or_default();
             found.push(Item {
@@ -907,6 +1495,9 @@ impl Replay {
                 implied: false,
             });
         };
+        if serial {
+            item(Kind::Unique, &mut label, own());
+        }
         while let Some(first) = words.left.first() {
             if *first == Token::LParen {
                 let start = words.left;
@@ -984,8 +1575,17 @@ impl Replay {
 
     /// The names that dumps use for types with several.
     fn plain_type(&self, column: &str, mut tokens: Vec<Token>) -> Vec<Token> {
-        let mut words = Words { left: &tokens };
         let postgres = self.rules.is_postgres();
+        if tokens.first().is_some_and(|t| is_name(t, "pg_catalog")) && tokens.len() > 2 {
+            tokens.drain(..2);
+            // `"varchar"` is the same there.
+            if let Token::Word(w) = &mut tokens[0]
+                && w.value != "char"
+            {
+                w.quote_style = None;
+            }
+        }
+        let mut words = Words { left: &tokens };
         let names: &[(&str, &str)] = match postgres {
             true => &[
                 ("INT", "integer"),
@@ -1067,6 +1667,10 @@ impl Replay {
             tokens = new;
             break;
         }
+        match postgres {
+            true => postgres_type(&mut tokens),
+            false => mysql_type(&mut tokens, self.rules.engine == Engine::MariaDb),
+        }
         if self.rules.engine == Engine::MariaDb {
             show_width(&mut tokens);
             // JSON is a name for a text with a condition.
@@ -1106,7 +1710,7 @@ impl Replay {
 
     fn add_constraint(&mut self, table: &str, mut words: Words) -> Result<(), String> {
         let mut name = None;
-        if words.eat("CONSTRAINT") && !is_constraint(&words) {
+        if words.eat("CONSTRAINT") && !is_constraint(&words, self.rules.is_postgres()) {
             name = words.name();
         }
         let postgres = self.rules.is_postgres();
@@ -1207,12 +1811,8 @@ impl Replay {
         }
         if self.creating && postgres && matches!(item.kind, Kind::Primary | Kind::Unique) {
             // PostgreSQL makes one index of two equal keys, and prefers a name that was given.
-            let made_up = [
-                &[last_part(table).to_string()][..],
-                &columns_of(&item.text),
-                &["key".into()],
-            ];
-            let made_up = made_up.concat().join("_");
+            let columns = columns_of(&item.text).join("_");
+            let made_up = object_name(last_part(table), &columns, "key");
             let items = &mut self.table(table)?.items;
             let same = |i: &Item| {
                 matches!(i.kind, Kind::Primary | Kind::Unique)
@@ -1236,9 +1836,7 @@ impl Replay {
         }
         if item.name.is_empty() {
             item.name = match (postgres, item.kind) {
-                (true, Kind::Primary) => {
-                    self.free_name(table, format!("{}_pkey", last_part(table)))
-                }
+                (true, Kind::Primary) => self.free_name(table, "", "pkey"),
                 (true, kind) => {
                     let mut columns = match kind {
                         Kind::Check => self.columns_in(table, &item.text),
@@ -1253,12 +1851,7 @@ impl Replay {
                         Kind::Check => "check",
                         _ => "excl",
                     };
-                    let parts: Vec<String> = [last_part(table).to_string()]
-                        .into_iter()
-                        .chain(columns)
-                        .chain([end.into()])
-                        .collect();
-                    self.free_name(table, parts.join("_"))
+                    self.free_name(table, &columns.join("_"), end)
                 }
                 (false, Kind::Foreign) => self.numbered(table, "ibfk_"),
                 (false, Kind::Check) => match self.rules.engine {
@@ -1365,7 +1958,7 @@ impl Replay {
     }
 
     /// PostgreSQL puts a number behind a name that is taken.
-    fn free_name(&self, table: &str, name: String) -> String {
+    fn free_name(&self, table: &str, middle: &str, label: &str) -> String {
         let home = schema_part(table);
         let taken = |n: &String| {
             let has = |t: &Table| {
@@ -1376,9 +1969,10 @@ impl Replay {
             };
             self.used.contains(n) && (self.has_index(home, n) || self.tables.iter().any(has))
         };
-        let names = [name.clone()]
-            .into_iter()
-            .chain((1..).map(|n| format!("{name}{n}")));
+        let table = last_part(table);
+        let ends = [label.to_string()].into_iter();
+        let ends = ends.chain((1..).map(|n| format!("{label}{n}")));
+        let names = ends.map(|end| object_name(table, middle, &end));
         names.into_iter().find(|n| !taken(n)).expect("endless")
     }
 
@@ -1392,6 +1986,9 @@ impl Replay {
         let Some(own) = self.tables.iter().find(|t| t.name == table) else {
             return Ok(());
         };
+        if self.unknown.contains_key(table) {
+            return Ok(());
+        }
         let has = |c: &String| {
             let mut items = own.items.iter();
             items.any(|i| i.kind == Kind::Column && i.name == *c)
@@ -1420,12 +2017,22 @@ impl Replay {
     }
 
     fn index_name(&self, table: &str, tokens: &[Token]) -> String {
-        let parts: Vec<String> = [last_part(table).to_string()]
-            .into_iter()
-            .chain(columns_of(tokens))
-            .chain(["idx".into()])
-            .collect();
-        self.free_name(table, parts.join("_"))
+        let open = tokens.iter().position(|t| *t == Token::LParen);
+        let left = &tokens[open.unwrap_or(tokens.len())..];
+        let group = Words { left }.group();
+        let mut rest = Words { left };
+        rest.group();
+        let more = rest.eat("INCLUDE").then(|| rest.group()).flatten();
+        let mut names: Vec<String> = vec![];
+        let parts = group.into_iter().chain(more).flat_map(|g| g.parts());
+        for part in parts {
+            let name = name_of_part(&part);
+            // A second one of the same name gets a number.
+            let own = [name.clone()].into_iter();
+            let mut own = own.chain((1..).map(|n| format!("{name}{n}")));
+            names.extend(own.find(|n| !names.contains(n)));
+        }
+        self.free_name(table, &names.join("_"), "idx")
     }
 
     /// Names such as `orders_ibfk_1`, one above the highest.
@@ -1563,6 +2170,7 @@ impl Replay {
     }
 
     fn rename_column(&mut self, table: &str, old: &str, new: &str) -> Result<(), String> {
+        self.follow_column(table, old, new);
         let quoted = self.quoted(new);
         let change = |tokens: &mut [Token]| {
             for t in tokens.iter_mut().filter(|t| is_name(t, old)) {
@@ -1616,6 +2224,13 @@ impl Replay {
 
     fn alter(&mut self, name: &str, words: &Words) -> Result<(), String> {
         self.table(name)?;
+        if self.unknown.contains_key(name) {
+            let mut words = words.clone();
+            return match words.eat("RENAME TO") {
+                true => self.rename(name, words.left).map(|_| ()),
+                false => Ok(()),
+            };
+        }
         let mut name = name.to_string();
         let before = self.index_names(&name);
         let mut parts = words.parts();
@@ -1659,7 +2274,7 @@ impl Replay {
             if words.eat("PARTITION") {
                 return Ok(true);
             }
-            if is_constraint(&words) {
+            if is_constraint(&words, self.rules.is_postgres()) {
                 self.add_constraint(&name, words)?;
                 return Ok(true);
             }
@@ -1668,7 +2283,7 @@ impl Replay {
             let several = words.clone().group().filter(|_| !postgres);
             let columns = several.map_or(vec![words.clone()], |g| g.parts());
             for column in columns {
-                if is_constraint(&column) {
+                if is_constraint(&column, self.rules.is_postgres()) {
                     self.add_constraint(&name, column)?;
                     continue;
                 }
@@ -1712,8 +2327,31 @@ impl Replay {
             words.eat("COLUMN");
             let maybe = words.eat("IF EXISTS");
             let item = words.name().ok_or("no name")?;
+            if self.rules.is_postgres() && words.has("CASCADE") {
+                let items = &self.table(&name)?.items;
+                let key = items
+                    .iter()
+                    .find(|i| i.name == item && kinds.contains(&i.kind));
+                let key = key.filter(|i| matches!(i.kind, Kind::Primary | Kind::Unique));
+                let columns = key.map(|i| columns_of(&i.text));
+                let points = |i: &Item| {
+                    let at = i.text.iter().position(|t| is(t, "REFERENCES"));
+                    let to = at.map_or(vec![], |at| columns_of(&i.text[at..]));
+                    i.target.as_ref() == Some(&name) && Some(to) == columns
+                };
+                for table in self.tables.iter_mut().filter(|_| columns.is_some()) {
+                    table.items.retain(|i| !points(i));
+                }
+            }
             let result = match kinds.is_empty() {
-                true => self.drop_column(&name, &item),
+                true => {
+                    if self.rules.is_postgres() && words.has("CASCADE") {
+                        self.drop_dependent(&name, Some(&item));
+                    } else if self.is_used(&name, &item) {
+                        return Err(format!("column `{name}.{item}` is needed at this point"));
+                    }
+                    self.drop_column(&name, &item)
+                }
                 false => self.drop_item(&name, &item, kinds),
             };
             return if maybe {
@@ -1919,7 +2557,8 @@ impl Replay {
     }
 
     fn modify(&mut self, table: &str, name: &str, definition: &[Token]) -> Result<bool, String> {
-        let (text, place, others) = self.column(name, definition)?;
+        let (mut text, place, others) = self.column(name, definition)?;
+        self.binary_collation(table, &mut text);
         let items = &mut self.table(table)?.items;
         let at = items
             .iter()
@@ -2083,7 +2722,10 @@ impl Replay {
             if words.eat("ADD GENERATED") {
                 let item = self.column_mut(table, &column)?;
                 item.text.push(word("GENERATED"));
-                item.text.extend_from_slice(words.left);
+                // The parser does not know all options of the sequence, such as its name.
+                let end = words.left.iter().position(|t| *t == Token::LParen);
+                let end = end.unwrap_or(words.left.len());
+                item.text.extend_from_slice(&words.left[..end]);
                 return Ok(true);
             }
             if words.eat_any(&["DROP IDENTITY", "DROP EXPRESSION"]) {
@@ -2190,13 +2832,18 @@ impl Replay {
     // ---- The result ----
 
     /// The schema as a script that `Catalog::read` takes.
-    pub fn script(&self) -> String {
+    /// The schema as a dump, unless a table is left whose columns are not known.
+    pub fn script(&self) -> Result<String, String> {
+        if let Some(why) = self.unknown.values().next() {
+            return Err(why.clone());
+        }
         let mut out = String::new();
         let mut add = |line: String| {
             out.push_str(&crate::chunk::terminated(&line));
             out.push('\n');
         };
-        self.before.iter().for_each(|b| add(b.clone()));
+        let written = self.before.iter().filter(|b| !b.sql.is_empty());
+        written.for_each(|b| add(b.sql.clone()));
         let postgres = self.rules.is_postgres();
         for table in &self.tables {
             let path = text(&table.path);
@@ -2266,7 +2913,7 @@ impl Replay {
             ));
         }
         self.after.iter().for_each(|a| add(a.clone()));
-        out
+        Ok(out)
     }
 
     fn view_path(&self, name: &str) -> String {
@@ -2355,6 +3002,224 @@ impl Replay {
     }
 }
 
+/// The number in the parentheses behind a type of one word, and how many tokens that takes.
+fn length_of(tokens: &[Token]) -> (Option<u64>, usize) {
+    match tokens {
+        [_, Token::LParen, Token::Number(n, _), Token::RParen, ..] => (n.parse().ok(), 3),
+        _ => (None, 0),
+    }
+}
+
+/// Replaces a type of several words, and returns whether it was there.
+fn replace_type(tokens: &mut Vec<Token>, names: &[(&str, &str)]) {
+    for (from, to) in names {
+        let mut words = Words { left: tokens };
+        if words.eat(from) {
+            let mut new: Vec<Token> = to.split(' ').map(word).collect();
+            new.extend_from_slice(words.left);
+            *tokens = new;
+            return;
+        }
+    }
+}
+
+fn with_length(tokens: &mut Vec<Token>, sizes: &str) {
+    let mut own = vec![Token::LParen];
+    for (i, size) in sizes.split(',').enumerate() {
+        if i > 0 {
+            own.push(Token::Comma);
+        }
+        own.push(Token::Number(size.to_string(), false));
+    }
+    own.push(Token::RParen);
+    let (_, old) = length_of(tokens);
+    tokens.splice(1..1 + old, own);
+}
+
+/// What `pg_dump` writes for a type.
+fn postgres_type(tokens: &mut Vec<Token>) {
+    if tokens.first().is_some_and(|t| is_name(t, "bpchar")) && length_of(tokens).0.is_some() {
+        tokens[0] = word("character");
+    }
+    let array = Words { left: tokens }.position(&["ARRAY"]);
+    if let Some(at) = array.filter(|at| *at > 0) {
+        tokens.splice(at..=at, [Token::LBracket, Token::RBracket]);
+    }
+    // Sizes and further dimensions are forgotten.
+    if let Some(at) = tokens.iter().position(|t| *t == Token::LBracket) {
+        let number = |t: &Token| matches!(t, Token::Number(..));
+        let sign = |t: &Token| [Token::LBracket, Token::RBracket].contains(t);
+        let end = tokens[at..].iter().position(|t| !number(t) && !sign(t));
+        let end = end.map_or(tokens.len(), |n| at + n);
+        tokens.splice(at..end, [Token::LBracket, Token::RBracket]);
+    }
+    let names = [
+        ("NATIONAL CHARACTER VARYING", "character varying"),
+        ("NATIONAL CHAR VARYING", "character varying"),
+        ("CHARACTER VARYING", "character varying"),
+        ("CHARACTER CHARACTER", "character"),
+        ("CHAR VARYING", "character varying"),
+        ("NATIONAL CHARACTER", "character"),
+        ("NATIONAL CHAR", "character"),
+        ("NCHAR", "character"),
+        ("VARBIT", "bit varying"),
+        ("DEC", "numeric"),
+    ];
+    replace_type(tokens, &names);
+    let Some(first) = tokens.first() else {
+        return;
+    };
+    let bare = tokens.get(1) != Some(&Token::LParen);
+    let varying = tokens.get(1).is_some_and(|t| is(t, "VARYING"));
+    match length_of(tokens) {
+        (size, length) if is(first, "FLOAT") => {
+            let new: &[&str] = match size {
+                Some(1..=24) => &["real"],
+                _ => &["double", "precision"],
+            };
+            tokens.splice(..=length, new.iter().map(|w| word(w)));
+        }
+        (Some(size), _) if is(first, "NUMERIC") => with_length(tokens, &format!("{size},0")),
+        _ if (is(first, "CHARACTER") || is(first, "BIT")) && bare && !varying => {
+            with_length(tokens, "1");
+        }
+        _ => {}
+    }
+}
+
+/// What `SHOW CREATE TABLE` writes for a type.
+fn mysql_type(tokens: &mut Vec<Token>, maria: bool) {
+    let national = ["NATIONAL", "NCHAR", "NVARCHAR"];
+    let national = tokens
+        .first()
+        .is_some_and(|t| national.iter().any(|n| is(t, n)));
+    let names = [
+        ("NATIONAL CHARACTER VARYING", "varchar"),
+        ("NATIONAL CHAR VARYING", "varchar"),
+        ("NATIONAL VARCHAR", "varchar"),
+        ("NATIONAL CHARACTER", "char"),
+        ("NATIONAL CHAR", "char"),
+        ("NCHAR VARYING", "varchar"),
+        ("NCHAR VARCHAR", "varchar"),
+        ("NVARCHAR", "varchar"),
+        ("NCHAR", "char"),
+        ("CHAR VARYING", "varchar"),
+        ("VARCHARACTER", "varchar"),
+        ("LONG VARBINARY", "mediumblob"),
+        ("LONG VARCHAR", "mediumtext"),
+        ("LONG", "mediumtext"),
+        ("FIXED", "decimal"),
+        ("FLOAT4", "float"),
+        ("FLOAT8", "double"),
+        ("DOUBLE PRECISION", "double"),
+        ("INT1", "tinyint"),
+        ("INT2", "smallint"),
+        ("INT3", "mediumint"),
+        ("MIDDLEINT", "mediumint"),
+        ("INT4", "int"),
+        ("INT8", "bigint"),
+    ];
+    replace_type(tokens, &names);
+    // The parser knows only one of the two ways to write it.
+    if let Some(at) = tokens.iter().position(|t| is(t, "CHARSET")) {
+        tokens.splice(at..=at, ["CHARACTER", "SET"].map(word));
+    }
+    if let Some(at) = tokens.iter().position(|t| is(t, "ASCII")) {
+        tokens.splice(at..=at, ["CHARACTER", "SET", "latin1"].map(word));
+    }
+    let Some(first) = tokens.first().cloned() else {
+        return;
+    };
+    let any = |names: &[&str]| names.iter().any(|n| is(&first, n));
+    let bare = tokens.get(1) != Some(&Token::LParen);
+    let (size, length) = length_of(tokens);
+    // A size picks the smallest type that holds it.
+    let fitting = |bytes: u64| match bytes {
+        0..=255 => "tiny",
+        256..=65_535 => "",
+        65_536..=16_777_215 => "medium",
+        _ => "long",
+    };
+    if any(&["DECIMAL"]) {
+        match size {
+            Some(0) => with_length(tokens, "10,0"),
+            Some(size) => with_length(tokens, &format!("{size},0")),
+            None if bare => with_length(tokens, "10,0"),
+            None => {}
+        }
+    } else if any(&["CHAR", "BINARY", "BIT"]) && bare {
+        with_length(tokens, "1");
+    } else if any(&["DATETIME", "TIMESTAMP", "TIME"]) && size == Some(0) || any(&["YEAR"]) && !maria
+    {
+        tokens.drain(1..=length);
+    } else if any(&["FLOAT"]) && size.is_some() {
+        let name = if size > Some(24) { "double" } else { "float" };
+        tokens.splice(..=length, [word(name)]);
+    } else if any(&["TEXT", "BLOB"])
+        && let Some(size) = size
+    {
+        let charset = charset_of(tokens).unwrap_or("utf8mb4".into());
+        let letters = if any(&["TEXT"]) {
+            width_of(&charset) as u64
+        } else {
+            1
+        };
+        let kind = if any(&["TEXT"]) { "text" } else { "blob" };
+        let name = format!("{}{kind}", fitting(size * letters));
+        tokens.splice(..=length, [word(&name)]);
+    } else if any(&["TINYINT", "SMALLINT", "MEDIUMINT", "INT", "BIGINT"]) && !maria {
+        let has = |w: &str| tokens.iter().any(|t| is(t, w));
+        if has("ZEROFILL") {
+            let widths = [
+                ("TINYINT", 3),
+                ("SMALLINT", 5),
+                ("MEDIUMINT", 8),
+                ("INT", 10),
+                ("BIGINT", 20),
+            ];
+            let width = widths.iter().find(|(n, _)| any(&[n])).map_or(10, |w| w.1);
+            let unsigned = has("UNSIGNED");
+            if size.is_none() {
+                with_length(tokens, &width.to_string());
+            }
+            if !unsigned {
+                tokens.insert(4, word("unsigned"));
+            }
+        } else if size.is_some() && !(any(&["TINYINT"]) && size == Some(1) && !has("UNSIGNED")) {
+            // `tinyint(1)` is the only width that is still shown.
+            tokens.drain(1..=length);
+        }
+    }
+    let text = [
+        "CHAR",
+        "VARCHAR",
+        "TINYTEXT",
+        "TEXT",
+        "MEDIUMTEXT",
+        "LONGTEXT",
+    ];
+    if !text.iter().any(|n| is(&tokens[0], n)) {
+        return;
+    }
+    // Attributes stand right behind the type.
+    let at = 1 + length_of(tokens).1;
+    if national {
+        tokens.splice(at..at, ["CHARACTER", "SET", "utf8mb3"].map(word));
+    }
+    if tokens.get(at).is_some_and(|t| is(t, "BYTE")) {
+        tokens.remove(at);
+        let binary = match tokens[0].to_string().to_uppercase().as_str() {
+            "CHAR" => "binary",
+            "VARCHAR" => "varbinary",
+            "TINYTEXT" => "tinyblob",
+            "TEXT" => "blob",
+            "MEDIUMTEXT" => "mediumblob",
+            _ => "longblob",
+        };
+        tokens[0] = word(binary);
+    }
+}
+
 /// MariaDB still shows how wide an integer is.
 fn show_width(tokens: &mut Vec<Token>) {
     let widths = [
@@ -2391,6 +3256,10 @@ fn goes_by(own: &str, name: &str) -> bool {
 }
 
 impl Known for Replay {
+    fn answer(&self, sql: &str) -> Option<String> {
+        self.asked_for(sql)
+    }
+
     fn has_table(&self, name: &str) -> bool {
         self.tables.iter().any(|t| goes_by(&t.name, name))
     }
@@ -2458,7 +3327,11 @@ fn pass(words: &Words, postgres: bool) -> u8 {
         return 0;
     }
     if words.eat("ADD") {
-        return if is_constraint(&words) { 5 } else { 3 };
+        return if is_constraint(&words, postgres) {
+            5
+        } else {
+            3
+        };
     }
     if !words.eat("ALTER") {
         // The character set of the table counts for the columns that come along.
@@ -2535,21 +3408,19 @@ fn charset_of(tokens: &[Token]) -> Option<String> {
 }
 
 /// Whether a part of CREATE TABLE is no column.
-fn is_constraint(words: &Words) -> bool {
+fn is_constraint(words: &Words, postgres: bool) -> bool {
     let starts = [
         "CONSTRAINT",
         "PRIMARY KEY",
         "UNIQUE",
         "FOREIGN KEY",
         "CHECK",
-        "INDEX",
-        "KEY",
-        "FULLTEXT",
-        "SPATIAL",
         "EXCLUDE",
     ];
+    // Elsewhere these are names of columns, which `pg_dump` does not quote.
+    let mysql = ["INDEX", "KEY", "FULLTEXT", "SPATIAL"];
     let mut words = words.clone();
-    starts.iter().any(|s| words.eat(s))
+    starts.iter().any(|s| words.eat(s)) || !postgres && words.eat_any(&mysql)
 }
 
 /// The schema in front of the name of a table, or nothing for the default one.

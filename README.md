@@ -75,9 +75,18 @@ weir diff --before base/db/migration --after db/migration queries.sql
 
 Files are read in the order of their versions or names. A statement that could change a
 table and is not understood stops Weir with its line, since a guessed schema would give
-wrong reports. That happens with changes inside of `DO` blocks and procedures, with
-`CREATE TABLE ... AS SELECT`, and with `${...}`, which only the migration tool can fill
-in. Take a dump then. A table without a character set gets the default of the server.
+wrong reports. That happens with a change in a loop over rows, and with `${...}`, which
+only the migration tool can fill in. Take a dump then. A table without a character set
+gets the default of the server.
+
+Scripts that change something only if it is needed are followed: `DO` blocks of
+PostgreSQL, `PREPARE` of MySQL, and calls of procedures and functions. Weir answers their
+questions to `information_schema` and `pg_catalog` from the schema so far. Where a
+condition asks for rows, it takes the change as needed and says so with its line.
+
+`scripts/projects.py` reads the whole history of nine public projects in this way,
+Keycloak, Metabase and Mattermost among them. The schemas have the size that they have on
+real servers.
 
 ### Changelogs of Liquibase
 

@@ -48,6 +48,62 @@ pub fn terminated(sql: &str) -> String {
     format!("{sql}{};", if comment { "\n" } else { "" })
 }
 
+/// The parts of a script for `mysql`, each with its first line. What stands between two
+/// DELIMITER lines is split where its own delimiter is, and marked.
+pub fn delimited(sql: &str) -> Vec<(usize, String, bool)> {
+    let mut parts = vec![(0, String::new(), false)];
+    let mut own: Option<String> = None;
+    // The quote or the comment that is open, where a delimiter is none.
+    let mut open = None;
+    for (i, line) in sql.lines().enumerate() {
+        let mut words = line.split_whitespace();
+        let first = words.next();
+        if first.is_some_and(|w| w.eq_ignore_ascii_case("delimiter")) {
+            own = words.next().filter(|w| *w != ";").map(String::from);
+            parts.push((i + 1, String::new(), own.is_some()));
+            continue;
+        }
+        let mut start = 0;
+        let mut at = 0;
+        while let Some(delimiter) = own.as_deref()
+            && let Some(c) = line[at..].chars().next()
+        {
+            let rest = &line[at..];
+            let mut step = c.len_utf8();
+            match open {
+                Some('*') if rest.starts_with("*/") => {
+                    (open, step) = (None, 2);
+                }
+                Some('*') => {}
+                Some(_) if c == '\\' => {
+                    step += rest[1..].chars().next().map_or(0, char::len_utf8);
+                }
+                Some(quote) if c == quote => open = None,
+                Some(_) => {}
+                None if rest.starts_with(delimiter) => {
+                    if let Some(last) = parts.last_mut() {
+                        last.1.push_str(&line[start..at]);
+                    }
+                    parts.push((i, String::new(), true));
+                    step = delimiter.len();
+                    start = at + step;
+                }
+                None if c == '#' || rest == "--" || rest.starts_with("-- ") => break,
+                None if rest.starts_with("/*") => (open, step) = (Some('*'), 2),
+                None if ['\'', '"', '`'].contains(&c) => open = Some(c),
+                None => {}
+            }
+            at += step;
+        }
+        if let Some(last) = parts.last_mut() {
+            last.1.push_str(&line[start..]);
+            last.1.push('\n');
+        }
+    }
+    parts.retain(|p| !p.1.trim().is_empty());
+    parts
+}
+
 /// Takes the definitions of triggers and procedures out of a script for `mysql`,
 /// where they stand between two DELIMITER lines. Returns the rest, on the same
 /// lines, and the tables with a trigger in front of an INSERT.
@@ -1377,7 +1433,13 @@ pub fn split_definitions(sql: &str, rules: &'static Rules) -> Result<Vec<Chunk>,
             }
         }
         match whole.last_mut().filter(|_| continued) {
-            Some(last) => last.tokens.extend(chunk.tokens),
+            Some(last) => {
+                // Whoever follows a procedure has to know where its statements end.
+                if rules.is_mysql() {
+                    last.tokens.push(TokenWithSpan::wrap(Token::SemiColon));
+                }
+                last.tokens.extend(chunk.tokens);
+            }
             None => whole.push(chunk),
         }
     }

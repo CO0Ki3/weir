@@ -11,6 +11,10 @@ use std::collections::BTreeSet;
 
 /// What a precondition can ask about the schema so far.
 pub trait Known {
+    /// The answer to a query, if the schema alone has it.
+    fn answer(&self, _: &str) -> Option<String> {
+        None
+    }
     fn has_table(&self, name: &str) -> bool;
     fn has_view(&self, name: &str) -> bool;
     fn has_column(&self, table: &str, column: &str) -> bool;
@@ -47,6 +51,7 @@ pub fn follow(
         for (i, change) in set.changes.iter().enumerate() {
             let done = set.sql(change, rules, replay).and_then(|(file, sql)| {
                 let done = replay.read(&sql);
+                history.guess(&file, replay);
                 done.map_err(|e| format!("{file}: {e}"))
             });
             let Err(e) = done else {
@@ -81,6 +86,14 @@ impl History {
 
     pub fn add(&mut self, key: &Key) {
         self.ran.insert(History::plain(key));
+    }
+
+    /// Takes over what a script did under a condition that nothing here can tell.
+    pub fn guess(&mut self, file: &str, replay: &mut Replay) {
+        let what = "depends on what only a server can tell, and was taken as needed";
+        let places = replay.guesses.drain(..);
+        let places = places.map(|line| (format!("{file}: line {line}"), what));
+        self.assumed.extend(places);
     }
 
     /// A line for each assumption, with the first place of it.
@@ -378,6 +391,11 @@ impl Writer<'_> {
             ),
             "uniqueConstraintExists" => {
                 Some(self.known.has_key(get("tableName"), get("constraintName")?))
+            }
+            "sqlCheck" => {
+                let sql = get("sql").unwrap_or(&condition.text);
+                let answer = self.known.answer(sql.trim().trim_end_matches(';'))?;
+                Some(answer == get("expectedResult")?)
             }
             "changeSetExecuted" => {
                 let own = &self.set.key.2;

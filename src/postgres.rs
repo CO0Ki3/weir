@@ -468,6 +468,8 @@ fn read_index(create: &ast::CreateIndex, table: &str, catalog: &Catalog) -> Inde
             .to_string()
             .replace(['"', '[', ']'], "")
             .to_lowercase();
+        // It is so without the word as well.
+        let label = label.strip_suffix(" asc").unwrap_or(&label).to_string();
         // Only plain columns prove uniqueness and give an order that a query
         // can ask for by name.
         whole &= plain.is_some() && class.is_none();
