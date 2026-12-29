@@ -5,6 +5,7 @@
 //! give wrong reports. `scripts/fuzz_replay.py` compares the result with real servers.
 
 use crate::chunk::{Chunk, spell, split_definitions, without_routines};
+use crate::liquibase::Known;
 use crate::rules::{Engine, Rules};
 use crate::words::{Words, is, is_name};
 use sqlparser::tokenizer::{Token, Word};
@@ -2307,6 +2308,50 @@ fn show_width(tokens: &mut Vec<Token>) {
         Token::RParen,
     ];
     tokens.splice(1..1, shown);
+}
+
+/// Finds a name whatever its case, with or without a schema.
+fn goes_by(own: &str, name: &str) -> bool {
+    last_part(own).eq_ignore_ascii_case(last_part(name))
+}
+
+impl Known for Replay {
+    fn has_table(&self, name: &str) -> bool {
+        self.tables.iter().any(|t| goes_by(&t.name, name))
+    }
+
+    fn has_view(&self, name: &str) -> bool {
+        self.views.iter().any(|v| goes_by(&v.0, name))
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> bool {
+        let tables = self.tables.iter().filter(|t| goes_by(&t.name, table));
+        let mut items = tables.flat_map(|t| &t.items);
+        items.any(|i| i.kind == Kind::Column && i.name.eq_ignore_ascii_case(column))
+    }
+
+    fn has_key(&self, table: Option<&str>, name: &str) -> bool {
+        let of = |own: &str| table.is_none_or(|t| goes_by(own, t));
+        let tables = self.tables.iter().filter(|t| of(&t.name));
+        let mut items = tables.flat_map(|t| &t.items);
+        items.any(|i| i.kind != Kind::Column && i.name.eq_ignore_ascii_case(name))
+            || self
+                .indexes
+                .iter()
+                .any(|i| of(&i.table) && i.name.eq_ignore_ascii_case(name))
+    }
+
+    fn has_primary_key(&self, table: &str) -> bool {
+        let mut tables = self.tables.iter().filter(|t| goes_by(&t.name, table));
+        tables.any(|t| t.items.iter().any(|i| i.kind == Kind::Primary))
+    }
+
+    fn foreign_keys(&self, table: &str) -> Vec<String> {
+        let tables = self.tables.iter().filter(|t| goes_by(&t.name, table));
+        let items = tables.flat_map(|t| &t.items);
+        let keys = items.filter(|i| i.kind == Kind::Foreign);
+        keys.map(|i| i.name.clone()).collect()
+    }
 }
 
 /// Servers do not follow the order in a statement: what goes makes room for what

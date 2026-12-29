@@ -49,6 +49,20 @@ the search path of its session or the current database. If it does not, the quer
 reported as not understood. For MySQL, `mysqldump --databases sales stock` writes several
 databases into one file.
 
+Only problems that the new schema adds are listed, so existing ones do not block
+anyone. The exit code is 1 if a query got worse, 0 if none did, and 2 on errors.
+
+When a branch changes queries too, give each side its own file:
+
+```
+weir diff --before main.sql --after branch.sql \
+  --before-queries main-queries.sql --after-queries branch-queries.sql
+```
+
+Queries are the same if they differ only in values and formatting, or if both
+have the same `-- name: recent_orders` comment. Anything else on the branch is
+new. Problems in new queries are listed, and fail the check only with `--strict`.
+
 ### Without a database
 
 For MySQL, MariaDB and PostgreSQL, a schema can also be a folder of SQL migrations, as
@@ -65,19 +79,33 @@ wrong reports. That happens with changes inside of `DO` blocks and procedures, w
 `CREATE TABLE ... AS SELECT`, and with `${...}`, which only the migration tool can fill
 in. Take a dump then. A table without a character set gets the default of the server.
 
-Only problems that the new schema adds are listed, so existing ones do not block
-anyone. The exit code is 1 if a query got worse, 0 if none did, and 2 on errors.
+### Changelogs of Liquibase
 
-When a branch changes queries too, give each side its own file:
+A changelog in XML, YAML, JSON or SQL can stand wherever a schema or a migration can:
 
 ```
-weir diff --before main.sql --after branch.sql \
-  --before-queries main-queries.sql --after-queries branch-queries.sql
+mkdir base && git archive main src/main/resources/db | tar -x -C base
+weir diff --before base/src/main/resources/db/changelog.xml \
+  --after src/main/resources/db/changelog.xml queries.sql
+weir migration --schema base/src/main/resources/db/changelog.xml \
+  src/main/resources/db/changelog.xml
 ```
 
-Queries are the same if they differ only in values and formatting, or if both
-have the same `-- name: recent_orders` comment. Anything else on the branch is
-new. Problems in new queries are listed, and fail the check only with `--strict`.
+Weir writes the same SQL as Liquibase 5 for the chosen database and points to the line of
+the change. This also shows what a change set does besides its purpose: on MySQL,
+`modifyDataType` and `renameColumn` drop `NOT NULL` and the default of the column.
+
+- `migration` leaves out the change sets of the changelog given with `--schema`. If that is
+  a dump, give the old changelog with `--known`.
+- `--contexts test,dev` chooses change sets. Without it all of them run, as in Liquibase.
+- Preconditions ask the schema so far. Those that only a server can answer, such as
+  `sqlCheck`, count as met, and Weir says so.
+- `customChange`, a `regExpReplace` in `modifySql`, and a filter in Java for `includeAll`
+  stop Weir with their place. There is no filter by
+  label.
+
+SQL Server and Oracle need a dump as the schema, and `migration` takes a changelog for
+them as well.
 
 ### Queries of the version that is still running
 
@@ -411,7 +439,7 @@ Query files and the JSON output are described in [docs/queries.md](docs/queries.
 ## Not supported yet
 
 - Schemas given as migrations of SQL Server, SQLite and Oracle, or in a form other than
-  SQL. Run them against an empty database and dump the result.
+  SQL and the changelogs of Liquibase. Run them against an empty database and dump the result.
 - Partitions of SQL Server and Oracle, whose schema scripts leave them out.
 - Migrations of SQLite, which lets nobody else write during any of them.
 

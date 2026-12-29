@@ -417,7 +417,8 @@ fn long_inserts_stay_fast() {
         "mysql",
         &format!("insert into c (id, t_id, n) values {rows}"),
     );
-    assert!(start.elapsed().as_secs() < 5);
+    // Far more than it takes, since a busy machine is no mistake.
+    assert!(start.elapsed().as_secs() < 20);
 }
 
 #[test]

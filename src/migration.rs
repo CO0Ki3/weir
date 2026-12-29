@@ -7,6 +7,7 @@ use crate::analyze::{Diagnostic, Severity};
 use crate::catalog::{Catalog, Column, Index, Table, TypeClass, read_table};
 use crate::chunk::{Chunk, spell, split_definitions, without_routines};
 use crate::ignore::Ignores;
+use crate::liquibase::Known;
 use crate::plan::Loc;
 use crate::rules::{Engine, Rules};
 use crate::suggest;
@@ -1870,6 +1871,52 @@ pub fn without_undo(sql: &str) -> String {
     };
     let lines: Vec<&str> = sql.lines().take_while(|l| !undo(l)).collect();
     lines.join("\n")
+}
+
+impl Migrations<'_> {
+    /// Tables of this name, in any schema.
+    fn called<'b>(&'b self, name: &'b str) -> impl Iterator<Item = &'b Table> {
+        let last = |n: &str| n.rsplit('.').next().unwrap_or(n).to_lowercase();
+        let all = self.schema.tables();
+        all.filter(move |(n, _)| last(n) == last(name))
+            .map(|(_, t)| t)
+    }
+}
+
+impl Known for Migrations<'_> {
+    fn has_table(&self, name: &str) -> bool {
+        self.called(name).next().is_some() || self.fresh.contains(&name.to_lowercase())
+    }
+
+    fn has_view(&self, name: &str) -> bool {
+        self.schema.views.contains_key(&name.to_lowercase())
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> bool {
+        let column = column.to_lowercase();
+        self.called(table).any(|t| t.column(&column).is_some())
+    }
+
+    fn has_key(&self, table: Option<&str>, name: &str) -> bool {
+        let has = |t: &Table| {
+            let mut indexes = t.indexes.iter().chain(&t.invisible);
+            indexes.any(|i| i.name.eq_ignore_ascii_case(name))
+                || t.constraints.contains(&name.to_lowercase())
+        };
+        match table {
+            Some(table) => self.called(table).any(has),
+            None => self.schema.tables().any(|(_, t)| has(t)),
+        }
+    }
+
+    fn has_primary_key(&self, table: &str) -> bool {
+        self.called(table).any(|t| t.primary().is_some())
+    }
+
+    /// A dump does not keep their names here, and dropping them blocks nothing.
+    fn foreign_keys(&self, _: &str) -> Vec<String> {
+        vec![]
+    }
 }
 
 // ---- Oracle ----

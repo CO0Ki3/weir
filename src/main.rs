@@ -7,8 +7,8 @@ use weir::replay::Replay;
 use weir::rules::{MYSQL, Rules};
 use weir::suggest::Suggester;
 use weir::{
-    analyze, breaks, catalog::Catalog, collect::Collector, diff, ignore::Ignores, lower, map,
-    map::Map, migration::Migrations, mybatis, print, redundant,
+    analyze, breaks, catalog::Catalog, changelog, collect::Collector, diff, ignore::Ignores, lower,
+    map, map::Map, migration::Migrations, mybatis, print, redundant,
 };
 
 const USAGE: &str = "\
@@ -16,7 +16,7 @@ usage: weir check --schema <schema.sql> [--config <weir.toml>] [--json] <query.s
        weir diff --before <schema.sql> --after <schema.sql> [--json|--mermaid] [query.sql]...
        weir diff --before <schema.sql> --after <schema.sql>
                  --before-queries <query.sql> --after-queries <query.sql> [--strict] [--config <weir.toml>] [--json|--mermaid]
-       weir migration --schema <schema.sql> [--known <sql>] [--strict] [--config <weir.toml>] [--json] <migration.sql or folder>...
+       weir migration --schema <schema.sql> [--known <sql or changelog>] [--strict] [--config <weir.toml>] [--json] <migration.sql or folder>...
        weir indexes --schema <schema.sql> [--json] [query.sql]...
        weir collect [--migrations] <log>...
        weir mybatis [--bare] <mapper.xml or folder>...
@@ -28,11 +28,14 @@ sqlserver, sqlite or oracle.
 A schema file holds CREATE TABLE statements or the output of mysqldump --no-data
 or pg_dump --schema-only, of scripts/mssql-schema.sql, or of .schema in sqlite3.
 Queries given to map add the relations that their joins suggest.
-A folder of SQL migrations works too, for mysql, mariadb and postgresql.
+A folder of SQL migrations works too, for mysql, mariadb and postgresql, and so does
+a changelog of Liquibase in XML, YAML, JSON or SQL. --contexts test,dev chooses its
+change sets. Without it, all of them run.
 
 migration tells which statements block a table, given the schema before them. It
 exits with 1 for those only with --strict. A folder is read in the order of its
-file names. Statements in the file given with --known have run before.
+file names. Statements in the file given with --known have run before, and so have the
+change sets of a changelog given with --known or --schema.
 
 indexes lists those that another index makes unnecessary, unless one of the queries
 would get slower without it.
@@ -97,6 +100,7 @@ struct Args {
     strict: bool,
     bare: bool,
     known: Option<String>,
+    contexts: Vec<String>,
     migrations: bool,
     json: bool,
     mermaid: bool,
@@ -124,6 +128,11 @@ fn run() -> Result<ExitCode, String> {
             ("diff", "--after-queries") => parsed.after_queries = Some(value()?),
             ("diff" | "migration", "--strict") => parsed.strict = true,
             ("migration", "--known") => parsed.known = Some(value()?),
+            ("check" | "diff" | "indexes" | "map" | "migration", "--contexts") => {
+                let list = value()?;
+                let names = list.split(',').map(|c| c.trim().to_string());
+                parsed.contexts.extend(names.filter(|c| !c.is_empty()));
+            }
             ("collect", "--migrations") => parsed.migrations = true,
             ("mybatis", "--bare") => parsed.bare = true,
             ("check" | "diff" | "indexes" | "migration", "--json") => parsed.json = true,
@@ -265,8 +274,21 @@ fn read(path: &str) -> Result<String, String> {
         .unwrap_or(text))
 }
 
-/// A schema as a dump. A folder holds the migrations that lead to it.
-fn schema(path: &str, rules: &'static Rules) -> Result<String, String> {
+/// A schema as a dump. A folder holds the migrations that lead to it, and so does a
+/// changelog of Liquibase.
+fn schema(path: &str, rules: &'static Rules, contexts: &[String]) -> Result<String, String> {
+    if changelog::is_changelog(Path::new(path)) {
+        let mut replay = Replay::new(rules)?;
+        let mut assumed = vec![];
+        for set in changelog::read(Path::new(path), rules, contexts)? {
+            let sql = set.sql(rules, &replay, &mut assumed)?;
+            replay
+                .read(&sql)
+                .map_err(|e| format!("{}: {e}", set.file))?;
+        }
+        assumed.iter().for_each(|a| eprintln!("{a}"));
+        return Ok(replay.script());
+    }
     if !Path::new(path).is_dir() {
         return read(path);
     }
@@ -285,9 +307,17 @@ fn schema(path: &str, rules: &'static Rules) -> Result<String, String> {
     Ok(replay.script())
 }
 
-fn load(path: Option<String>, flag: &str, rules: &'static Rules) -> Result<Catalog, String> {
-    let path = path.ok_or(format!("{flag} is required\n{USAGE}"))?;
-    Catalog::read(&schema(&path, rules)?, rules).map_err(|e| format!("{path}: {e}"))
+fn load(
+    path: &Option<String>,
+    flag: &str,
+    rules: &'static Rules,
+    contexts: &[String],
+) -> Result<Catalog, String> {
+    let path = path
+        .as_ref()
+        .ok_or(format!("{flag} is required\n{USAGE}"))?;
+    let dump = schema(path, rules, contexts)?;
+    Catalog::read(&dump, rules).map_err(|e| format!("{path}: {e}"))
 }
 
 fn lower(file: &str, catalog: &Catalog) -> Result<Vec<Statement>, String> {
@@ -320,7 +350,7 @@ fn ignores(args: &Args, catalog: &Catalog) -> Result<Ignores, String> {
 
 fn check(args: Args) -> Result<ExitCode, String> {
     let rules = args.database.unwrap_or(&MYSQL);
-    let catalog = load(args.schema.clone(), "--schema", rules)?;
+    let catalog = load(&args.schema, "--schema", rules, &args.contexts)?;
     let ignores = ignores(&args, &catalog)?;
     let mut suggester = Suggester::new(&catalog);
     let mut report = vec![];
@@ -410,11 +440,20 @@ fn migrate(args: Args) -> Result<ExitCode, String> {
         .schema
         .clone()
         .ok_or(format!("--schema is required\n{USAGE}"))?;
-    let dump = schema(&path, rules)?;
+    let dump = schema(&path, rules, &args.contexts)?;
     let catalog = Catalog::read(&dump, rules).map_err(|e| format!("{path}: {e}"))?;
     let ignores = ignores(&args, &catalog)?;
     let mut migrations = Migrations::from(&dump, catalog, &ignores)?;
-    if let Some(path) = &args.known {
+    // Change sets that ran before, from the changelog that the schema comes from.
+    let logs = [Some(&path), args.known.as_ref()].into_iter().flatten();
+    let logs = logs.filter(|p| changelog::is_changelog(Path::new(p)));
+    let mut ran = BTreeSet::new();
+    for log in logs {
+        let sets = changelog::read(Path::new(log), rules, &args.contexts)?;
+        ran.extend(sets.into_iter().map(|s| s.key));
+    }
+    let known = args.known.as_ref();
+    if let Some(path) = known.filter(|p| !changelog::is_changelog(Path::new(p))) {
         migrations
             .know(&read(path)?)
             .map_err(|e| format!("{path}: {e}"))?;
@@ -426,8 +465,21 @@ fn migrate(args: Args) -> Result<ExitCode, String> {
     let mut found = vec![];
     for file in &files {
         let name = file.display().to_string();
-        let new = migrations.read(&read(&name)?, &name);
-        found.extend(new.map_err(|e| format!("{name}: {e}"))?);
+        if !changelog::is_changelog(file) {
+            let new = migrations.read(&read(&name)?, &name);
+            found.extend(new.map_err(|e| format!("{name}: {e}"))?);
+            continue;
+        }
+        let mut assumed = vec![];
+        for set in changelog::read(file, rules, &args.contexts)? {
+            if ran.contains(&set.key) {
+                continue;
+            }
+            let sql = set.sql(rules, &migrations, &mut assumed)?;
+            let new = migrations.read(&sql, &set.file);
+            found.extend(new.map_err(|e| format!("{}: {e}", set.file))?);
+        }
+        assumed.iter().for_each(|a| eprintln!("{a}"));
     }
     let blocks =
         |d: &analyze::Diagnostic| d.severity == analyze::Severity::Warning && d.ignored.is_none();
@@ -460,7 +512,7 @@ fn lower_all(files: &[String], catalog: &Catalog) -> Result<Vec<Statement>, Stri
 
 fn indexes(args: Args) -> Result<ExitCode, String> {
     let rules = args.database.unwrap_or(&MYSQL);
-    let catalog = load(args.schema, "--schema", rules)?;
+    let catalog = load(&args.schema, "--schema", rules, &args.contexts)?;
     let found = redundant::find(&catalog, None, &lower_all(&args.files, &catalog)?);
     if args.json {
         print_json(&found)?;
@@ -476,7 +528,7 @@ fn indexes(args: Args) -> Result<ExitCode, String> {
 
 fn draw(args: Args) -> Result<ExitCode, String> {
     let rules = args.database.unwrap_or(&MYSQL);
-    let catalog = load(args.schema, "--schema", rules)?;
+    let catalog = load(&args.schema, "--schema", rules, &args.contexts)?;
     let map = Map::new(&catalog, &lower_all(&args.files, &catalog)?);
     if args.mermaid {
         print!("{}", map.mermaid());
@@ -623,8 +675,8 @@ fn both<T: Send>(first: impl FnOnce() -> T + Send, second: impl FnOnce() -> T) -
 fn compare(args: Args) -> Result<ExitCode, String> {
     let rules = args.database.unwrap_or(&MYSQL);
     let (before, after) = both(
-        || load(args.before.clone(), "--before", rules),
-        || load(args.after.clone(), "--after", rules),
+        || load(&args.before, "--before", rules, &args.contexts),
+        || load(&args.after, "--after", rules, &args.contexts),
     );
     let (mut before, mut after) = (before?, after?);
     before.align(&mut after);
