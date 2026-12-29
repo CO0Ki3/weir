@@ -45,6 +45,9 @@ begin
                 when c.data_type in ('VARCHAR2', 'CHAR', 'NVARCHAR2', 'NCHAR') then c.data_type || '(' || c.char_length || ')'
                 when c.data_type = 'RAW' then 'RAW(' || c.data_length || ')'
                 when c.data_type = 'NUMBER' and c.data_precision is not null then 'NUMBER(' || c.data_precision || ',' || nvl(c.data_scale, 0) || ')'
+                -- INTEGER
+                when c.data_type = 'NUMBER' and c.data_scale = 0 then 'NUMBER(38,0)'
+                when c.data_type = 'FLOAT' then 'FLOAT(' || c.data_precision || ')'
                 -- Types such as SDO_GEOMETRY and INTERVAL DAY(2) TO SECOND(6).
                 when regexp_like(c.data_type, '^(NUMBER|DATE|TIMESTAMP\([0-9]\)( WITH TIME ZONE)?|CLOB|NCLOB|BLOB|FLOAT|BINARY_FLOAT|BINARY_DOUBLE|JSON|BOOLEAN)$') then c.data_type
                 else 'OTHER' end

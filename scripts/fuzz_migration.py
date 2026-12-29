@@ -4,30 +4,35 @@ real server does.
 
 MySQL and MariaDB are asked for the gentlest ALGORITHM and LOCK that they accept.
 PostgreSQL runs each change in a transaction, and then shows the locks it holds and
-whether it has read or rewritten the table.
+whether it has read or rewritten the table. Oracle runs it on a small and on a large
+table: a trigger shows the lock right before the end, and the blocks that were read
+and the redo tell whether the work depends on the number of rows.
 
-usage: scripts/fuzz_migration.py --database mysql|mariadb|postgresql [--container NAME] [--count N] [--seed N]
+usage: scripts/fuzz_migration.py --database mysql|mariadb|postgresql|oracle [--container NAME] [--count N] [--seed N]
 
-Needs a running container, as for `fuzz.py` and `fuzz_postgres.py`. The database or
-schema `weir_migration` in it is dropped and recreated.
+Needs a running container, as for `fuzz.py`, `fuzz_postgres.py` and `fuzz_oracle.py`.
+The database, schema or user `weir_migration` in it is dropped and recreated.
 """
 import argparse, collections, json, pathlib, random, re, subprocess, sys, tempfile
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--database", choices=["mysql", "mariadb", "postgresql"], default="mysql")
+parser.add_argument("--database", choices=["mysql", "mariadb", "postgresql", "oracle"], default="mysql")
 parser.add_argument("--container")
 parser.add_argument("--count", type=int, default=600)
 parser.add_argument("--seed", type=int, default=random.randrange(10**6))
 parser.add_argument("--shown", type=int, default=8)
 args = parser.parse_args()
 DATABASE = args.database
-CONTAINER = args.container or {"mysql": "weir-mysql", "mariadb": "weir-mariadb", "postgresql": "weir-pg"}[DATABASE]
+CONTAINER = args.container or {"mysql": "weir-mysql", "mariadb": "weir-mariadb", "postgresql": "weir-pg", "oracle": "weir-oracle"}[DATABASE]
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WEIR = ROOT / "target/debug/weir"
 POSTGRES = DATABASE == "postgresql"
+ORACLE = DATABASE == "oracle"
 rng = random.Random(args.seed)
-FREE, REBUILDS, READ_ONLY, CLOSED = range(4)
+FREE, REBUILDS, READ_ONLY, CLOSED, FAILS = range(5)
 LEVELS = {"rebuilds-table": REBUILDS, "blocks-writes": READ_ONLY, "blocks-table": CLOSED}
+if ORACLE:
+    LEVELS["fails-on-rows"] = FAILS
 
 
 def docker(command, text):
@@ -290,10 +295,161 @@ def postgres_truth(tables, changes):
     return dump, found
 
 
+# ---- Oracle ----
+
+
+def oracle_type():
+    return rng.choice([
+        "number", "number(10)", "number(12)", "number(10,2)", "number(12,2)", "number(38)", "integer", "float",
+        "varchar2(100)", "varchar2(150)", "varchar2(80)", "varchar2(100 char)", "char(8)", "char(10)", "nvarchar2(60)", "nvarchar2(90)",
+        "date", "date", "timestamp", "timestamp(3)", "timestamp with time zone", "float(60)", "number(12)", "raw(20)", "nchar(8)", "raw(16)", "clob", "binary_double",
+    ])
+
+
+def oracle_value(kind):
+    base = re.match(r"[a-z0-9_]+", kind)[0]
+    return {"number": "mod(level, 90)", "integer": "level", "float": "level", "varchar2": "rpad(level, 70, 'x')", "nvarchar2": "rpad(level, 50, 'x')", "nchar": "'a'",
+            "char": "'a'", "date": "sysdate", "timestamp": "systimestamp", "raw": "sys_guid()", "clob": "'a'", "binary_double": "level"}[base]
+
+
+def oracle_table(name, rows):
+    """The same table for each number of rows."""
+    columns, lines = {}, [f"id number(18) constraint {name}_pk primary key"]
+    for c in "abcd":
+        columns[c] = (oracle_type(), rng.random() < 0.3)
+        lines.append(f"{c} {columns[c][0]}{' not null' * columns[c][1]}")
+    lines += ["num number(9)", "up number(9)", "pad varchar2(700)"]
+    plain = [c for c, (t, _) in columns.items() if t not in ("clob",)]
+    indexed = rng.sample(plain, rng.randint(0, 2))
+    index = [f"create index {name}_{c} on {name} ({c});" for c in indexed] + [f"create index {name}_up on {name} (up);"]
+    values = ", ".join(oracle_value(columns[c][0]) for c in "abcd")
+    fill = f"insert into {name} select level, {values}, level, level, rpad('x', 700, 'x') from dual connect by level <= {rows};"
+    return columns, [f"create table {name} ({', '.join(lines)});"] + index + [f"alter table {name} add constraint {name}_ck check (num > 0) novalidate;"], fill
+
+
+def oracle_change(name, columns):
+    c = rng.choice(list(columns))
+    kind = rng.randrange(20)
+    if kind < 7:
+        new = oracle_type()
+        size = re.match(r"(varchar2|nvarchar2|number)\((\d+)\)", columns[c][0])
+        if size and rng.random() < 0.5:
+            new = f"{size[1]}({max(1, int(size[2]) + rng.choice([-2, 1, 10]))})"
+        return f"alter table {name} modify {rng.choice(['%s', '(%s)']) % f'{c} {new}'}"
+    default = rng.choice(["number default 1", "number default 0 not null", "varchar2(20) default 'x'", "date default sysdate", "timestamp default systimestamp not null",
+                          "varchar2(32) default sys_guid()", "raw(16) default sys_guid() not null", "clob default 'a'", "varchar2(128) default user", "number default sq.nextval",
+                          "number default on null 5", "date default date '2025-01-01'", "varchar2(20) default upper('a')", "number default 1 + 1", "clob", "number default null",
+                          "varchar2(20) default to_char(sysdate, 'YYYY')", "number default uid", "varchar2(64) default sys_context('userenv', 'sid')", "date default trunc(sysdate)"])
+    return rng.choice([
+        f"alter table {name} add x {default}", f"alter table {name} add x {default}", f"alter table {name} add (x {default})",
+        f"alter table {name} add x {default}", f"alter table {name} add (x {oracle_type()}, y number default 3)",
+        f"alter table {name} add x {oracle_type()}{rng.choice(['', '', ' not null'])}",
+        f"alter table {name} add x number generated always as (num * 2)", f"alter table {name} add x number generated by default as identity",
+        f"alter table {name} add x number unique", f"alter table {name} add x number check (x > 0)", f"alter table {name} add x number default 1 check (x > 0)",
+        f"alter table {name} add x number references p (id)", f"alter table {name} add x number default 1 constraint x_{name} references p (id)",
+        f"alter table {name} modify {c} not null", f"alter table {name} modify ({c} not null, num not null)", f"alter table {name} modify num not null",
+        f"alter table {name} modify {c} not null novalidate", f"alter table {name} modify num constraint x_{name} not null enable novalidate",
+        f"alter table {name} modify {c} null", f"alter table {name} modify num default 4", f"alter table {name} modify num number(10) default 4 not null",
+        f"alter table {name} modify num check (num > 0)", f"alter table {name} modify {c} invisible",
+        f"alter table {name} drop column {c}", f"alter table {name} drop ({c}, num)", f"alter table {name} set unused column {c}", f"alter table {name} set unused ({c}, up) online",
+        f"alter table {name} rename column {c} to x", f"alter table {name} drop primary key", f"alter table {name} drop constraint {name}_ck",
+        f"alter table {name} drop unused columns",
+        f"alter table {name} add constraint x_{name} check (num > 0){rng.choice(['', ' novalidate', ' enable novalidate', ' disable', ' enable'])}",
+        f"alter table {name} add check (num is not null)", f"alter table {name} add constraint x_{name} unique ({rng.choice(['num', 'num, id'])}){rng.choice(['', '', ' novalidate', ' disable'])}",
+        f"alter table {name} add unique (num)",
+        f"alter table {name} add constraint x_{name} foreign key (num) references p (id){rng.choice(['', '', ' on delete cascade', ' novalidate', ' disable'])}",
+        f"alter table {name} modify constraint {name}_ck validate", f"alter table {name} enable validate constraint {name}_ck", f"alter table {name} disable constraint {name}_ck",
+        f"alter table {name} move", f"alter table {name} move online", f"alter table {name} compress", f"alter table {name} rename to {name}_new", f"rename {name} to {name}_new",
+        f"alter table {name} add x number modify num number(11)", f"alter table {name} add y date add constraint x_{name} check (num > 0)",
+        f"create index x_{name} on {name} ({rng.choice([c, 'num', 'num, id desc'])})", f"create {rng.choice(['unique ', 'bitmap '])}index x_{name} on {name} (num)",
+        f"create index x_{name} on {name} (num) {rng.choice(['online', 'online parallel 2', 'invisible', 'unusable', 'compress'])}",
+        f"alter index {name}_up rebuild{rng.choice(['', ' online'])}", f"alter index {name}_up rename to x_{name}", f"alter index {name}_up {rng.choice(['invisible', 'unusable', 'coalesce'])}",
+        f"drop index {name}_up{rng.choice(['', ' online'])}", f"comment on column {name}.num is 'x'",
+    ])
+
+
+def sqlplus(text, user="weir_migration/weir"):
+    login = ["sys/weir@//localhost/FREEPDB1", "as", "sysdba"] if user == "sys" else [f"{user}@//localhost/FREEPDB1"]
+    settings = "set feedback off heading off pagesize 0 linesize 4000 trimspool on define off serveroutput on size unlimited sqlblanklines on\n"
+    return docker(["sqlplus", "-s", *login], f"{settings}{text}\nexit\n")[0]
+
+
+def oracle_truth(tables, changes):
+    rights = ["create session", "create table", "create sequence", "create trigger", "create procedure", "select on v_$lock", "select on v_$mystat", "select on v_$statname"]
+    sqlplus("\n".join(["drop user weir_migration cascade;", "create user weir_migration identified by weir quota unlimited on users;"]
+                      + [f"grant {r} to weir_migration;" for r in rights]), "sys")
+    lines = ["create sequence sq cache 1000;", "create table p (id number primary key);", "insert into p select level from dual connect by level <= 9000;"]
+    for definition, _ in tables:
+        lines += definition
+    sqlplus("\n".join(lines))
+    dump = sqlplus((ROOT / "scripts/oracle-schema.sql").read_text())
+    # The small tables come first, named s1 instead of c1.
+    small = lambda text: re.sub(r"\bc(\d+)", r"s\1", re.sub(r"_c(\d+)\b", r"_s\1", text))
+    lines = []
+    for definition, fill in tables:
+        lines += [small(d) for d in definition] + [small(re.sub(r"<= \d+", "<= 9", fill)), fill, "commit;"]
+    lines.append("""create or replace function st return varchar2 is r varchar2(200); begin
+  select listagg(m.value, ' ') within group (order by n.name) into r from v$mystat m join v$statname n on n.statistic# = m.statistic#
+  where n.name in ('session logical reads', 'redo size'); return r; end;
+/
+create or replace trigger seen after ddl on schema declare r number; begin
+  r := 0;
+  for l in (select id1, lmode from v$lock where type = 'TM' and sid = sys_context('userenv', 'sid')) loop
+    -- Not the journal that an ONLINE change keeps
+    for o in (select 1 from user_objects where object_id = l.id1 and object_name not like 'SYS%') loop r := greatest(r, l.lmode); end loop;
+  end loop;
+  dbms_output.put_line('lock ' || r); end;
+/
+exec dbms_stats.gather_schema_stats(user)""")
+    sqlplus("\n".join(lines))
+    # The first statement of each kind reads a lot of the dictionary.
+    lines = ["create table warm (id number, a number, b varchar2(9));", "insert into warm values (1, 1, 'a');", "commit;"]
+    for n in range(3):
+        lines += [f"alter table warm {c};" for c in [
+            f"add x{n} number default 1 check (x{n} > 0)", f"add y{n} number default 1 references p (id)", f"add constraint wc{n} check (a > -{n})",
+            f"add z{n} raw(16) default sys_guid()", f"add u{n} number unique", f"modify a number({12 + n})", f"modify b varchar2({12 + n}) not null novalidate",
+            f"modify a check (a > -{n + 9})", f"drop column x{n}", f"set unused column z{n}", "drop unused columns", "move", f"add i{n} number generated always as identity", f"drop column i{n}"]]
+        lines += [f"create index wi{n} on warm (a, {n});", f"alter index wi{n} rebuild;"]
+    for i, change in enumerate(changes):
+        for kind, text in [("s", small(change)), ("c", change)]:
+            if "drop unused" in text:
+                lines.append(f"alter table {kind}{i} set unused column pad;")
+            lines += [f"select 'from {kind}{i} ' || st from dual;", f"{text};", f"select 'to {kind}{i} ' || st from dual;"]
+    out = sqlplus("\n".join(lines))
+    work = {}
+    for name, a, text, b in re.findall(r"^from (\w+) (\d+ \d+)\n(.*?)^to \1 (\d+ \d+)", out, re.M | re.S):
+        (r0, l0), (r1, l1) = map(int, a.split()), map(int, b.split())
+        locks = [int(n) for n in re.findall(r"^lock (\d+)", text, re.M)]
+        work[name] = (r1 - r0, l1 - l0, max(locks, default=0), re.search(r"ORA-\d+", text))
+    found = {}
+    for i, change in enumerate(changes):
+        if f"s{i}" not in work or f"c{i}" not in work:
+            continue
+        (redo, reads, _, _), (more, all_reads, lock, error) = work[f"s{i}"], work[f"c{i}"]
+        text = f"lock {lock}, redo {redo} -> {more}, reads {reads} -> {all_reads} {error[0] if error else ''}"
+        # The first statements of their kind read the dictionary, which hides the rest.
+        if reads > 1500:
+            continue
+        if error:
+            # Rows are in the way. Anything else is a mistake of this script.
+            if error[0] in ("ORA-01758", "ORA-01439", "ORA-01440", "ORA-30082"):
+                found[i] = (FAILS, text)
+        else:
+            busy = all_reads - reads > 500 or more - redo > 400000
+            # An index can answer in place of the table, which is hard to tell from noise.
+            if lock >= 4 and not busy and all_reads - reads > 60:
+                continue
+            found[i] = (READ_ONLY if busy and lock >= 4 else FREE, text)
+    return dump, found
+
+
 def batch(count):
     tables, changes, mixed = [], [], set()
     for i in range(count):
-        if POSTGRES:
+        if ORACLE:
+            columns, *text = oracle_table(f"c{i}", 9000)
+            changes.append(oracle_change(f"c{i}", columns))
+        elif POSTGRES:
             columns, _, text = postgres_table(f"c{i}")
             changes.append(postgres_change(f"c{i}", columns))
         else:
@@ -309,8 +465,8 @@ def batch(count):
                     mixed.add(i)
             changes.append(change.replace("_N", f"_{i}"))
         tables.append(text)
-    dump, truth = (postgres_truth if POSTGRES else mysql_truth)(tables, changes)
-    whole = [c if POSTGRES else f"alter table c{i} {c}" for i, c in enumerate(changes)]
+    dump, truth = (oracle_truth if ORACLE else postgres_truth if POSTGRES else mysql_truth)(tables, changes)
+    whole = [c if POSTGRES or ORACLE else f"alter table c{i} {c}" for i, c in enumerate(changes)]
     with tempfile.TemporaryDirectory() as folder:
         folder = pathlib.Path(folder)
         (folder / "schema.sql").write_text(dump)
@@ -327,7 +483,7 @@ def main():
     seen, wrong, unknown = collections.Counter(), 0, 0
     left = args.count
     while left > 0:
-        for table, change, truth, said, several in batch(min(left, 100)):
+        for table, change, truth, said, several in batch(min(left, 60 if ORACLE else 100)):
             if truth is None:
                 continue
             level = max([LEVELS.get(p["code"], FREE) for p in said], default=FREE)
@@ -341,7 +497,7 @@ def main():
                 wrong += 1
                 if wrong <= args.shown:
                     print(f"\n{table}\n{change}\n  server: {truth}\n  weir: {level} {[p['message'] for p in said]}")
-        left -= 100
+        left -= 60 if ORACLE else 100
     print(f"seed {args.seed}: {sum(seen.values())} changes, {dict(sorted(seen.items()))} by level, {unknown} not understood, {wrong} wrong")
     sys.exit(wrong > 0 or unknown > 0)
 

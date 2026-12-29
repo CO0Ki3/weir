@@ -60,6 +60,8 @@ jobs:
           # Always the same changes, since servers have rare exceptions to every rule.
           python3 scripts/fuzz_migration.py --database ${{ matrix.breaks }} --count 2000 --seed 18
           python3 scripts/fuzz_replay.py --database ${{ matrix.breaks }} --count 150 --seed 18
+      - if: matrix.script == 'fuzz_oracle.py'
+        run: python3 scripts/fuzz_migration.py --database oracle --count 240 --seed 18
 
   # The whole path with real applications. The branch side shortens an index,
   # so the action has to fail.

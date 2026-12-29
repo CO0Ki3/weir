@@ -124,7 +124,8 @@ cannot tell which others have run. Files that take a migration back, such
 as `U12__x.sql` and `x.down.sql`, are left out, and tables that the migrations create
 themselves are not reported.
 
-For MySQL and MariaDB with InnoDB, and for PostgreSQL. MariaDB copies tables without
+For MySQL and MariaDB with InnoDB, for PostgreSQL, and for Oracle, where a change never
+keeps others from reading. MariaDB copies tables without
 blocking writes from 11.2 on, so the version in the dump counts. The lengths of locks
 are not known without the number of rows, so the check fails only with `--strict`.
 
@@ -134,7 +135,8 @@ the migrations as well, and those that only the branch ran are new. By hand, tha
 file for `--known`.
 
 Not found: a statement that waits for a long transaction and makes all others wait
-behind it, which `lock_timeout` and `lock_wait_timeout` keep short; what a transaction
+behind it, which `lock_timeout` and `lock_wait_timeout` keep short; an index of Oracle
+that answers a new condition without reading the table; what a transaction
 with several statements holds until its end; and changes inside of procedures.
 
 ## Collecting queries
@@ -408,7 +410,7 @@ Query files and the JSON output are described in [docs/queries.md](docs/queries.
 - Schemas given as migrations of SQL Server, SQLite and Oracle, or in a form other than
   SQL. Run them against an empty database and dump the result.
 - The extra cost of a lookup that has to try every partition.
-- Migrations of SQL Server, SQLite and Oracle.
+- Migrations of SQL Server and SQLite.
 
 ## Tests
 

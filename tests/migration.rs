@@ -3,7 +3,7 @@
 
 use weir::ignore::Ignores;
 use weir::migration::Migrations;
-use weir::rules::{MARIADB, MYSQL, POSTGRESQL, Rules, SQLITE};
+use weir::rules::{MARIADB, MYSQL, ORACLE, POSTGRESQL, Rules, SQLITE};
 
 const T: &str = "create table t (id int primary key, a int, s varchar(20), d int not null);
     create table p (id int primary key);";
@@ -301,4 +301,73 @@ fn collected_migrations_can_be_read_again() {
     let script: Vec<String> = changes.iter().map(|c| terminated(c)).collect();
     let expected = ["blocks-table", "blocks-table", "blocks-writes"];
     assert_eq!(postgres(&script.join("\n")), expected, "{script:?}");
+}
+
+fn oracle(sql: &str) -> Vec<&'static str> {
+    let schema = r#"CREATE TABLE "T" ("ID" NUMBER(18,0) NOT NULL, "A" NUMBER(9,0), "S" VARCHAR2(20), "D" DATE);
+        ALTER TABLE "T" ADD CONSTRAINT "T_PK" PRIMARY KEY ("ID"); CREATE INDEX "T_A" ON "T" ("A");
+        CREATE TABLE "P" ("ID" NUMBER(18,0) NOT NULL); ALTER TABLE "P" ADD CONSTRAINT "P_PK" PRIMARY KEY ("ID");"#;
+    codes(schema, &ORACLE, sql)
+}
+
+#[test]
+fn oracle_takes_several_changes_without_commas() {
+    assert_eq!(
+        oracle("ALTER TABLE t ADD (x NUMBER, y DATE) DROP COLUMN s"),
+        ["blocks-writes"]
+    );
+    assert!(oracle("ALTER TABLE t ADD x NUMBER ADD y DATE").is_empty());
+    assert!(oracle("ALTER TABLE t MODIFY (a NUMBER(12), s VARCHAR2(40))").is_empty());
+    assert!(oracle("ALTER TABLE t ADD c CHAR(8); ALTER TABLE t MODIFY c CHAR(8)").is_empty());
+    assert_eq!(
+        oracle("ALTER TABLE t MODIFY (a NUMBER(12), s VARCHAR2(10))"),
+        ["blocks-writes"]
+    );
+}
+
+#[test]
+fn oracle_refuses_some_types_once_there_are_rows() {
+    assert_eq!(
+        oracle("ALTER TABLE t MODIFY a NUMBER(5)"),
+        ["fails-on-rows"]
+    );
+    assert_eq!(
+        oracle("ALTER TABLE t MODIFY d VARCHAR2(30)"),
+        ["fails-on-rows"]
+    );
+    assert_eq!(
+        oracle("ALTER TABLE t ADD x NUMBER NOT NULL"),
+        ["fails-on-rows"]
+    );
+    assert!(oracle("CREATE TABLE n (a NUMBER); ALTER TABLE n ADD x NUMBER NOT NULL; ALTER TABLE n MODIFY a DATE").is_empty());
+}
+
+#[test]
+fn oracle_can_split_the_work() {
+    assert!(oracle("ALTER TABLE t MODIFY a NOT NULL NOVALIDATE").is_empty());
+    let steps = "CREATE UNIQUE INDEX u ON t (s) ONLINE; ALTER TABLE t ADD CONSTRAINT k UNIQUE (s) USING INDEX u NOVALIDATE;
+        ALTER TABLE t ADD CONSTRAINT f FOREIGN KEY (a) REFERENCES p (id) NOVALIDATE; ALTER TABLE t MODIFY CONSTRAINT f VALIDATE;
+        ALTER TABLE t SET UNUSED (s); ALTER INDEX t_a REBUILD ONLINE";
+    assert!(oracle(steps).is_empty());
+    assert_eq!(oracle("ALTER INDEX t_a REBUILD"), ["blocks-writes"]);
+    // As the log shows it for a primary key
+    assert!(
+        oracle(r#"CREATE UNIQUE INDEX "SHOP"."SYS_C008923" on "SHOP"."T"("ID") NOPARALLEL"#)
+            .is_empty()
+    );
+}
+
+#[test]
+fn blocks_of_pl_sql_are_left_out() {
+    let sql = "CREATE OR REPLACE TRIGGER g BEFORE INSERT ON t FOR EACH ROW
+        BEGIN
+          UPDATE p SET id = 1;
+        END;
+        /
+        BEGIN
+          DELETE FROM p;
+        END;
+        /
+        ALTER TABLE t DROP COLUMN s;";
+    assert_eq!(oracle(sql), ["blocks-writes"]);
 }

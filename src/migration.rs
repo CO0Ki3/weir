@@ -133,7 +133,7 @@ impl<'a> Migrations<'a> {
         ignores: &'a Ignores,
     ) -> Result<Migrations<'a>, String> {
         let rules = schema.rules;
-        if !rules.is_mysql() && !rules.is_postgres() {
+        if !rules.is_mysql() && !rules.is_postgres() && !rules.is_oracle() {
             return Err(format!(
                 "migrations of {} are not supported yet",
                 rules.name
@@ -163,6 +163,8 @@ impl<'a> Migrations<'a> {
         let mut sql = without_undo(sql);
         if self.schema.rules.is_mysql() {
             sql = without_routines(&sql).0;
+        } else if self.schema.rules.is_oracle() {
+            sql = without_blocks(&sql);
         }
         for chunk in split_definitions(&sql, self.schema.rules)? {
             if chunk.starts_with(&["SET"]) {
@@ -225,7 +227,10 @@ impl<'a> Migrations<'a> {
 
     fn statement(&mut self, chunk: &Chunk) -> Vec<Diagnostic> {
         let tokens = chunk.code();
-        let mut words = Words { left: &tokens };
+        // SQL*Plus ends a block with a slash on a line of its own.
+        let start = tokens.iter().take_while(|t| **t == Token::Div).count();
+        let tokens = &tokens[start..];
+        let mut words = Words { left: tokens };
         if words.eat("SET") {
             for part in words.parts() {
                 let text = part.text().to_lowercase().replace([' ', '`'], "");
@@ -299,10 +304,13 @@ impl<'a> Migrations<'a> {
             return self.alter(&table, &words);
         }
         if words.eat_any(&["UPDATE", "DELETE FROM"]) {
-            return self.write(&tokens, words);
+            return self.write(tokens, words);
         }
         if self.rules().is_postgres() {
             return self.maintain(words);
+        }
+        if self.rules().is_oracle() {
+            return self.maintain_oracle(words);
         }
         if words.eat("OPTIMIZE") {
             words.eat_any(&["NO_WRITE_TO_BINLOG", "LOCAL"]);
@@ -503,7 +511,7 @@ impl<'a> Migrations<'a> {
 
     fn create_index(&mut self, mut words: Words) -> Vec<Diagnostic> {
         let unique = words.eat("UNIQUE");
-        let special = words.eat_any(&["FULLTEXT", "SPATIAL"]);
+        let special = words.eat_any(&["FULLTEXT", "SPATIAL", "BITMAP"]);
         if !words.eat("INDEX") {
             return vec![];
         }
@@ -548,9 +556,23 @@ impl<'a> Migrations<'a> {
                 effect(Level::Read, INDEXED, "CREATE INDEX without CONCURRENTLY")
                     .advice("use CREATE INDEX CONCURRENTLY, outside of a transaction"),
             ],
+            false if self.rules().is_oracle() => {
+                let later = words.has("ONLINE") || words.has("UNUSABLE");
+                let build = effect(Level::Read, INDEXED, "CREATE INDEX without ONLINE");
+                match later {
+                    true => vec![],
+                    false => vec![build.advice(ONLINE)],
+                }
+            }
             false => index_effects(special, &columns),
         };
+        // Oracle also logs the index that it makes for a key, under a name that differs
+        // between two databases. The statement with the key is the one to report.
+        let own = self.rules().is_oracle() && name.as_ref().is_some_and(|n| n.starts_with("sys_c"));
         self.add_index(&table, name, unique, &columns);
+        if own {
+            return vec![];
+        }
         self.report(&table, effects)
     }
 
@@ -571,7 +593,10 @@ impl<'a> Migrations<'a> {
     fn alter(&mut self, table: &str, words: &Words) -> Vec<Diagnostic> {
         let mut effects = vec![];
         let mut found = vec![];
-        let mut parts = words.parts();
+        let mut parts = match self.rules().is_oracle() {
+            true => clauses(words),
+            false => words.parts(),
+        };
         // The first is about the columns from before, and the second holds for new ones.
         let order = |p: &Words| {
             let sets = [
@@ -591,9 +616,10 @@ impl<'a> Migrations<'a> {
         parts.sort_by_key(order);
         effects.extend(self.mixed(table, &parts));
         for part in &parts {
-            let result = match self.rules().is_postgres() {
-                true => self.alter_postgres(table, part.clone(), &mut found),
-                false => self.alter_mysql(table, part.clone(), &parts, &mut found),
+            let result = match self.rules().engine {
+                Engine::PostgreSql => self.alter_postgres(table, part.clone(), &mut found),
+                Engine::Oracle => self.alter_oracle(table, part.clone(), &mut found),
+                _ => self.alter_mysql(table, part.clone(), &parts, &mut found),
             };
             match result {
                 Ok(new) => effects.extend(new),
@@ -705,7 +731,7 @@ impl<'a> Migrations<'a> {
     /// Reads the definition of a column as if it stood in a table of its own.
     fn column(&self, table: &str, name: &str, definition: &Words) -> Result<Column, String> {
         let rules = self.rules();
-        let quote = if rules.is_postgres() { '"' } else { '`' };
+        let quote = if rules.is_mysql() { '`' } else { '"' };
         let collation = self.schema.table(table).map(|t| t.collation.as_str());
         let options = match collation.filter(|c| rules.is_mysql() && !c.is_empty()) {
             Some(collation) => format!(" collate={collation}"),
@@ -1544,10 +1570,15 @@ impl<'a> Migrations<'a> {
 }
 
 fn fails_on_rows(table: &str, column: &str, why: &str) -> Diagnostic {
+    let message = format!("`{table}.{column}` is NOT NULL without a default");
+    fails(table, message, why)
+}
+
+fn fails(table: &str, message: String, why: &str) -> Diagnostic {
     Diagnostic {
         severity: Severity::Warning,
         code: "fails-on-rows",
-        message: format!("`{table}.{column}` is NOT NULL without a default"),
+        message,
         notes: vec![why.into()],
         tables: BTreeSet::from([table.to_string()]),
         ignored: None,
@@ -1829,4 +1860,486 @@ pub fn without_undo(sql: &str) -> String {
     };
     let lines: Vec<&str> = sql.lines().take_while(|l| !undo(l)).collect();
     lines.join("\n")
+}
+
+// ---- Oracle ----
+
+const ONLINE: &str = "use ONLINE, which needs the Enterprise Edition";
+const UPDATED: &str = "while every row is updated";
+
+/// The type of a computed column that names none.
+static NUMBER: std::sync::LazyLock<Vec<Token>> =
+    std::sync::LazyLock::new(|| vec![Token::make_word("number", None)]);
+
+/// The changes of an ALTER TABLE of Oracle, which stand side by side without commas.
+fn clauses<'a>(words: &Words<'a>) -> Vec<Words<'a>> {
+    let mut starts = vec![0];
+    let mut depth = 0;
+    for (i, t) in words.left.iter().enumerate() {
+        match t {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ => {}
+        }
+        // `MODIFY a DROP IDENTITY` is one change.
+        let first = &words.left[*starts.last().expect("never empty")];
+        let next = is(t, "ADD") || is(t, "MODIFY") || is(t, "DROP") && !is(first, "MODIFY");
+        if i > 0 && depth == 0 && next {
+            starts.push(i);
+        }
+    }
+    starts.push(words.left.len());
+    let parts = starts.windows(2).map(|w| Words {
+        left: &words.left[w[0]..w[1]],
+    });
+    parts.collect()
+}
+
+/// Leaves out PL/SQL, whose statements do not run now or are not seen as such. A
+/// block ends with a slash on a line of its own.
+fn without_blocks(sql: &str) -> String {
+    let mut inside = false;
+    let mut out = String::new();
+    for line in sql.lines() {
+        let words: Vec<String> = line
+            .split_whitespace()
+            .take(5)
+            .map(str::to_uppercase)
+            .collect();
+        let word = |i: usize| words.get(i).map_or("", |w| w.as_str());
+        let mut at = 1;
+        if word(at) == "OR" {
+            at += 2;
+        }
+        if ["EDITIONABLE", "NONEDITIONABLE"].contains(&word(at)) {
+            at += 1;
+        }
+        let kinds = ["TRIGGER", "PROCEDURE", "FUNCTION", "PACKAGE", "TYPE"];
+        let start = word(0).trim_end_matches(';');
+        inside |= ["BEGIN", "DECLARE"].contains(&start)
+            || word(0) == "CREATE" && kinds.contains(&word(at));
+        if !inside {
+            out.push_str(line);
+        }
+        out.push('\n');
+        if line.trim() == "/" {
+            inside = false;
+        }
+    }
+    out
+}
+
+/// The type at the start of a column definition, up to its first option.
+fn type_of<'a>(words: &Words<'a>) -> Words<'a> {
+    let options = [
+        "DEFAULT",
+        "NOT",
+        "NULL",
+        "CONSTRAINT",
+        "CHECK",
+        "UNIQUE",
+        "PRIMARY",
+        "REFERENCES",
+        "GENERATED",
+        "AS",
+        "VISIBLE",
+        "INVISIBLE",
+        "ENABLE",
+        "DISABLE",
+        "NOVALIDATE",
+        "VALIDATE",
+        "ENCRYPT",
+        "DECRYPT",
+        "SORT",
+        "COLLATE",
+        "DROP",
+    ];
+    let end = words.position(&options).unwrap_or(words.left.len());
+    Words {
+        left: &words.left[..end],
+    }
+}
+
+/// The name and the numbers of a type: `number(12,2)`.
+fn sizes(data_type: &str) -> (String, Vec<i64>) {
+    let (name, rest) = data_type.split_once('(').unwrap_or((data_type, ""));
+    let (inside, after) = rest.split_once(')').unwrap_or((rest, ""));
+    let numbers = inside.split(|c: char| !c.is_ascii_digit() && c != '-');
+    let mut numbers: Vec<i64> = numbers.filter_map(|n| n.parse().ok()).collect();
+    let name = match name.trim() {
+        "varchar" => "varchar2",
+        "integer" | "int" | "smallint" => return ("number".into(), vec![38, 0]),
+        "decimal" | "numeric" => "number",
+        other => other,
+    };
+    if name.starts_with("timestamp") && numbers.is_empty() {
+        numbers.push(6);
+    }
+    (format!("{name}{after}"), numbers)
+}
+
+/// What Oracle does when a column gets another type.
+#[derive(PartialEq)]
+enum Retype {
+    /// Only the definition changes.
+    Quick,
+    /// All values are looked at, and the change fails if one does not fit.
+    Checks,
+    Rewrites,
+    /// Refused unless the column is empty.
+    Fails,
+}
+
+fn retype(old: &str, new: &str) -> Retype {
+    let ((from, a), (to, b)) = (sizes(old), sizes(new));
+    let text = |t: &str| ["varchar2", "char"].contains(&t);
+    let wide = |t: &str| ["nvarchar2", "nchar"].contains(&t);
+    let length = |n: &[i64]| n.first().copied().unwrap_or(1);
+    let longer = length(&b) >= length(&a);
+    // Decimal digits of a float, whose precision counts bits.
+    let digits = |n: &[i64]| n.first().copied().unwrap_or(126) * 30103 / 100_000;
+    let quick = |fits: bool| if fits { Retype::Quick } else { Retype::Fails };
+    match (from.as_str(), to.as_str()) {
+        _ if from == to && a == b => Retype::Quick,
+        ("number" | "float", "number") if b.is_empty() => Retype::Quick,
+        ("number", "number") if !a.is_empty() => {
+            let scale = |n: &[i64]| n.get(1).copied().unwrap_or(0);
+            let whole = |n: &[i64]| n[0] - scale(n);
+            quick(whole(&b) >= whole(&a) && scale(&b) >= scale(&a))
+        }
+        ("number", "float") if !a.is_empty() => quick(digits(&b) >= a[0].min(37)),
+        ("float", "float") => quick(digits(&b) >= digits(&a)),
+        // A number without a limit fits into nothing else.
+        ("number", "number" | "float") => Retype::Fails,
+        // Refused with and without rows.
+        (x, y) if x != y && (x.ends_with("lob") || y.ends_with("lob")) => Retype::Quick,
+        // Fixed lengths are filled up.
+        ("char" | "nchar", y) if y == from && a != b && longer => Retype::Rewrites,
+        ("char", "varchar2") | ("nchar", "nvarchar2") if longer => Retype::Quick,
+        ("varchar2" | "nvarchar2" | "raw", y) if y == from && longer => Retype::Quick,
+        ("varchar2" | "nvarchar2" | "raw" | "char" | "nchar", y) if y == from => Retype::Checks,
+        (x, y) if text(x) && (text(y) || wide(y)) || wide(x) && wide(y) => Retype::Rewrites,
+        ("date", "timestamp") => Retype::Quick,
+        ("timestamp", "date") => Retype::Rewrites,
+        (x, y) => quick(x == y && longer),
+    }
+}
+
+impl Migrations<'_> {
+    fn alter_oracle(
+        &mut self,
+        table: &str,
+        mut words: Words,
+        found: &mut Vec<Diagnostic>,
+    ) -> Result<Vec<Effect>, String> {
+        if words.eat("ADD") {
+            let mut inside = words.clone();
+            let list = inside.group().map_or(vec![words.clone()], |g| g.parts());
+            let mut effects = vec![];
+            for part in list {
+                let mut constraint = part.clone();
+                let name = match constraint.eat("CONSTRAINT") {
+                    true => constraint.name(),
+                    false => None,
+                };
+                let kinds = ["PRIMARY KEY", "UNIQUE", "FOREIGN KEY", "CHECK"];
+                if name.is_some() || kinds.iter().any(|k| constraint.clone().eat(k)) {
+                    effects.extend(self.constrain(table, name, constraint));
+                } else {
+                    effects.extend(self.add_oracle(table, part, found)?);
+                }
+            }
+            return Ok(effects);
+        }
+        if words.eat("MODIFY") {
+            if words.eat("CONSTRAINT") {
+                return Ok(vec![]);
+            }
+            let mut inside = words.clone();
+            let list = inside.group().map_or(vec![words.clone()], |g| g.parts());
+            let mut effects = vec![];
+            for part in list {
+                effects.extend(self.modify_oracle(table, part, found)?);
+            }
+            return Ok(effects);
+        }
+        if words.eat("DROP") {
+            if words.eat("PRIMARY KEY") {
+                if let Some(t) = self.schema.table_mut(table) {
+                    t.indexes.retain(|i| !i.primary);
+                }
+                return Ok(vec![]);
+            }
+            if words.eat("CONSTRAINT") {
+                let name = words.name().unwrap_or_default();
+                if let Some(t) = self.schema.table_mut(table) {
+                    t.indexes.retain(|i| !i.name.eq_ignore_ascii_case(&name));
+                }
+                return Ok(vec![]);
+            }
+            let advice = "SET UNUSED hides a column at once, and DROP UNUSED COLUMNS CHECKPOINT 1000 can follow at a quiet time";
+            if words.eat("UNUSED COLUMNS") {
+                let why = "the columns are taken out of every row";
+                return Ok(vec![effect(Level::Read, REWRITTEN, why)]);
+            }
+            let names = match words.eat("COLUMN") {
+                true => words.name().into_iter().collect(),
+                false => words.group().map_or(vec![], |g| g.columns()),
+            };
+            if names.is_empty() {
+                return Ok(vec![]);
+            }
+            names.iter().for_each(|n| self.drop_column(table, n));
+            let why = format!("`{}` is taken out of every row", names.join("`, `"));
+            return Ok(vec![effect(Level::Read, REWRITTEN, why).advice(advice)]);
+        }
+        if words.eat("SET UNUSED") {
+            words.eat_any(&["COLUMN"]);
+            let names = match words.group() {
+                Some(group) => group.columns(),
+                None => words.name().into_iter().collect(),
+            };
+            names.iter().for_each(|n| self.drop_column(table, n));
+            return Ok(vec![]);
+        }
+        if words.eat("RENAME COLUMN") {
+            let old = words.name();
+            words.eat("TO");
+            if let (Some(old), Some(new), Some(t)) =
+                (old, words.name(), self.schema.table_mut(table))
+            {
+                rename_column(t, &old, &new);
+            }
+            return Ok(vec![]);
+        }
+        if words.eat("MOVE") && !words.has("ONLINE") {
+            let why = "MOVE without ONLINE, after which the indexes have to be rebuilt as well";
+            return Ok(vec![effect(Level::Read, COPIED, why).advice(ONLINE)]);
+        }
+        Ok(vec![])
+    }
+
+    fn constrain(&mut self, table: &str, name: Option<String>, mut words: Words) -> Vec<Effect> {
+        let (disabled, novalidate) = (words.has("DISABLE"), words.has("NOVALIDATE"));
+        let later = "add it with NOVALIDATE, and VALIDATE it in a second statement, which lets writes through";
+        if words.eat("FOREIGN KEY") {
+            words.group();
+            words.eat("REFERENCES");
+            let parent = self.table_name(&mut words);
+            if disabled || novalidate {
+                return vec![];
+            }
+            let why = "every row is checked against the new foreign key";
+            return vec![Effect {
+                also: parent,
+                ..effect(Level::Read, CHECKED, why).advice(later)
+            }];
+        }
+        if words.eat("CHECK") {
+            if disabled || novalidate {
+                return vec![];
+            }
+            let why = "every row is checked against the new condition";
+            return vec![effect(Level::Read, CHECKED, why).advice(later)];
+        }
+        if !words.eat("PRIMARY KEY") && !words.eat("UNIQUE") {
+            return vec![];
+        }
+        let Some(columns) = words.group() else {
+            return vec![];
+        };
+        if disabled {
+            return vec![];
+        }
+        // One that is there already serves, even if it is not unique.
+        let wanted = columns.columns();
+        let served = self.schema.table(table).is_some_and(|t| {
+            t.indexes.iter().any(|i| {
+                let own: Vec<&String> = i.parts.iter().map(|p| &p.column).collect();
+                own.len() >= wanted.len() && wanted.iter().all(|w| own[..wanted.len()].contains(&w))
+            })
+        });
+        self.add_index(table, name, true, &columns);
+        if served && novalidate {
+            return vec![];
+        }
+        if served {
+            let why = "every row is checked against the new key";
+            return vec![effect(Level::Read, CHECKED, why).advice(later)];
+        }
+        let why = "the index of the key is built along with it";
+        let advice =
+            "create the index with ONLINE first, and add the key with USING INDEX and NOVALIDATE";
+        vec![effect(Level::Read, INDEXED, why).advice(advice)]
+    }
+
+    fn add_oracle(
+        &mut self,
+        table: &str,
+        mut words: Words,
+        found: &mut Vec<Diagnostic>,
+    ) -> Result<Vec<Effect>, String> {
+        let name = words.name().ok_or("no column")?;
+        let mut effects = vec![];
+        let default = words.position(&["DEFAULT"]).map(|at| {
+            let mut rest = Words {
+                left: &words.left[at + 1..],
+            };
+            rest.eat("ON NULL");
+            let options = [
+                "NOT",
+                "NULL",
+                "CONSTRAINT",
+                "CHECK",
+                "UNIQUE",
+                "PRIMARY",
+                "REFERENCES",
+            ];
+            let end = rest.position(&options).unwrap_or(rest.left.len());
+            Words {
+                left: &rest.left[..end],
+            }
+        });
+        let null = |w: &Words| w.left.len() == 1 && is(&w.left[0], "NULL");
+        let default = default.filter(|d| !d.left.is_empty() && !null(d));
+        let identity = words.has("IDENTITY");
+        let computed = words.has("AS") && !identity;
+        let mut definition = type_of(&words);
+        let first = definition.left.first();
+        let large = ["CLOB", "NCLOB", "BLOB"]
+            .iter()
+            .any(|t| first.is_some_and(|f| is(f, t)));
+        // Values that are the same for all rows are only noted in the dictionary.
+        let own = ["SYS_GUID", "NEXTVAL", "USER"];
+        let differs = default
+            .as_ref()
+            .is_some_and(|d| large || d.left.iter().any(|t| own.iter().any(|w| is(t, w))));
+        if identity || differs {
+            let why = match identity {
+                true => format!("every row gets a number for `{name}`"),
+                false => format!("the default of `{name}` is written to every row"),
+            };
+            let advice = match identity {
+                true => {
+                    "add a plain column, fill it in batches, and let a sequence number new rows"
+                }
+                false => {
+                    "add the column without a default, set the default for new rows, and fill old ones in batches"
+                }
+            };
+            effects.push(effect(Level::Read, UPDATED, why).advice(advice));
+        } else if words.has("UNIQUE") || words.has("PRIMARY") {
+            let why = format!("the index of `{name}` is built along with it");
+            effects.push(
+                effect(Level::Read, INDEXED, why)
+                    .advice("add the column first, then the index with ONLINE, and the key last"),
+            );
+        } else if default.is_some() && (words.has("CHECK") || words.has("REFERENCES")) {
+            let why = "every row is checked against the new condition";
+            effects.push(
+                effect(Level::Read, CHECKED, why)
+                    .advice("add the column first and the constraint later, with NOVALIDATE"),
+            );
+        }
+        let required = words.has_all("NOT NULL") || words.has_all("PRIMARY KEY");
+        if required && default.is_none() && !identity && !computed && self.in_use(table) {
+            let why =
+                "Oracle rejects this if the table has any row, unlike the empty one of a test";
+            found.push(fails_on_rows(table, &name, why));
+        }
+        if computed && definition.left.is_empty() {
+            definition.left = &NUMBER;
+        }
+        let mut column = self.column(table, &name, &definition)?;
+        column.nullable = !required;
+        column.has_default = default.is_some() || identity || computed;
+        self.set_column(table, &name, column);
+        Ok(effects)
+    }
+
+    fn modify_oracle(
+        &mut self,
+        table: &str,
+        mut words: Words,
+        found: &mut Vec<Diagnostic>,
+    ) -> Result<Vec<Effect>, String> {
+        let name = words.name().ok_or("no column")?;
+        let known = self.schema.table(table).and_then(|t| t.column(&name));
+        let mut new = known
+            .cloned()
+            .ok_or(format!("column `{name}` is not in the schema"))?;
+        let mut effects = vec![];
+        let definition = type_of(&words);
+        if !definition.left.is_empty() {
+            let column = self.column(table, &name, &definition)?;
+            let (from, to) = (new.data_type.clone(), column.data_type.clone());
+            let change = format!("`{name}` changes from {from} to {to}");
+            let slowly =
+                "add a new column, fill it in batches, and switch to it in a later release";
+            match retype(&from, &to) {
+                Retype::Quick => {}
+                Retype::Checks => {
+                    let why = format!(
+                        "{change}, so all values are looked at, and one that is too long makes it fail"
+                    );
+                    effects.push(effect(Level::Read, CHECKED, why));
+                }
+                Retype::Rewrites => {
+                    effects.push(effect(Level::Read, REWRITTEN, change).advice(slowly));
+                }
+                Retype::Fails => {
+                    let why = "Oracle rejects this if the column has any value, unlike the empty one of a test";
+                    let mut problem = fails(table, change, why);
+                    problem.notes.push(slowly.into());
+                    if self.in_use(table) {
+                        found.push(problem);
+                    }
+                }
+            }
+            (new.data_type, new.class) = (column.data_type, column.class);
+        }
+        let unchecked = words.has("NOVALIDATE") || words.has("DISABLE");
+        if words.has_all("NOT NULL") {
+            if new.nullable && !unchecked {
+                let why = format!("`{name}` becomes NOT NULL, so all rows are searched for NULL");
+                effects.push(effect(Level::Read, CHECKED, why).advice(
+                    "add it with NOVALIDATE, and VALIDATE the constraint in a second statement, which lets writes through",
+                ));
+            }
+            new.nullable &= words.has("DISABLE");
+        } else if words.has("NULL") && !words.has("DEFAULT") {
+            new.nullable = true;
+        }
+        if words.has("CHECK") && !unchecked {
+            let why = "every row is checked against the new condition";
+            effects.push(effect(Level::Read, CHECKED, why));
+        }
+        new.has_default |= words.has("DEFAULT");
+        self.set_column(table, &name, new);
+        Ok(effects)
+    }
+
+    /// ALTER INDEX and RENAME.
+    fn maintain_oracle(&mut self, mut words: Words) -> Vec<Diagnostic> {
+        if words.eat("RENAME") {
+            let from = self.table_name(&mut words);
+            words.eat("TO");
+            if let (Some(from), Some(to)) = (from, words.name()) {
+                self.rename(&from, &to);
+            }
+            return vec![];
+        }
+        if !words.eat("ALTER INDEX") {
+            return vec![];
+        }
+        let Some((schema, name)) = words.path() else {
+            return vec![];
+        };
+        if !words.eat("REBUILD") || words.has("ONLINE") {
+            return vec![];
+        }
+        let effect = effect(Level::Read, INDEXED, "REBUILD without ONLINE").advice(ONLINE);
+        let table = self.table_of_index(schema.as_deref(), &name);
+        table.map_or(vec![], |t| self.report(&t, vec![effect]))
+    }
 }

@@ -31,7 +31,7 @@ if [ "$code" -gt 1 ]; then exit "$code"; fi
 # The logs hold the migrations, too. Those of both sides have run already.
 case "$DATABASE $BEFORE_LOG $AFTER_LOG" in
   *.sql | *".sql "*) ;;
-  mysql* | mariadb* | postgresql*)
+  mysql* | mariadb* | postgresql* | oracle*)
     "$WEIR" collect --database "$DATABASE" --migrations "$BEFORE_LOG" > "$work/before-migrations.sql"
     "$WEIR" collect --database "$DATABASE" --migrations "$AFTER_LOG" > "$work/migrations.sql"
     new=(--database "$DATABASE" --schema "$BEFORE_SCHEMA" --known "$work/before-migrations.sql")
