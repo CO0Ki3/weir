@@ -3,6 +3,7 @@
 //! server, so the language and the ORM do not matter.
 
 use crate::chunk::{Chunk, split_statements};
+use crate::migration::with_semicolons;
 use crate::origin;
 use crate::rules::{Engine, Rules};
 use crate::shape::shape;
@@ -187,6 +188,10 @@ const CHANGES: &[&[&str]] = &[
     &["CREATE", "FULLTEXT", "INDEX"],
     &["CREATE", "SPATIAL", "INDEX"],
     &["CREATE", "BITMAP", "INDEX"],
+    &["CREATE", "CLUSTERED"],
+    &["CREATE", "NONCLUSTERED"],
+    &["CREATE", "UNIQUE", "CLUSTERED"],
+    &["CREATE", "UNIQUE", "NONCLUSTERED"],
     &["ALTER", "INDEX"],
     &["DROP", "TABLE"],
     &["DROP", "INDEX"],
@@ -210,6 +215,20 @@ fn may_change(sql: &str) -> bool {
     rest.contains(';')
         || rest.starts_with("--")
         || CHANGES.iter().any(|c| c[0].eq_ignore_ascii_case(word))
+}
+
+/// Whether a batch of T-SQL, which can hold many statements, may change the schema.
+fn changes_t_sql(sql: &str) -> bool {
+    let sql = sql.to_ascii_lowercase();
+    let changes = [
+        "alter table",
+        "alter index",
+        "create table",
+        "drop table",
+        "drop index",
+        "sp_rename",
+    ];
+    changes.iter().any(|c| sql.contains(c)) || sql.contains("create ") && sql.contains(" index ")
 }
 
 impl Collector {
@@ -242,7 +261,19 @@ impl Collector {
         let Some(changes) = &mut self.changes else {
             return;
         };
-        for chunk in split_statements(sql, self.rules).unwrap_or_default() {
+        let t_sql = self.rules.is_sqlserver();
+        let sql = match t_sql {
+            true => Cow::Owned(with_semicolons(sql)),
+            false => Cow::Borrowed(sql),
+        };
+        for chunk in split_statements(&sql, self.rules).unwrap_or_default() {
+            // `IF @name IS NOT NULL EXEC(N'ALTER TABLE ...')` and `EXEC sp_rename ...`
+            if t_sql && (chunk.starts_with(&["EXEC"]) || chunk.starts_with(&["IF"])) {
+                if changes_t_sql(&chunk.text()) {
+                    changes.push(chunk.untagged());
+                }
+                continue;
+            }
             let wanted = CHANGES.iter().any(|c| chunk.starts_with(c));
             // Other words, such as the name of a column, say nothing.
             let word = match chunk.has_word("TABLE") {
@@ -301,7 +332,15 @@ impl Collector {
             let name = logged.session.clone().into_owned();
             self.sessions.insert(name, Session::default());
         }
-        if self.changes.is_some() && may_change(&logged.sql) {
+        let t_sql = self.rules.is_sqlserver();
+        let may = |sql: &str| {
+            if t_sql {
+                changes_t_sql(sql)
+            } else {
+                may_change(sql)
+            }
+        };
+        if self.changes.is_some() && may(&logged.sql) {
             self.note_changes(&logged.sql);
         }
         let shape = shape(&logged.sql, self.rules);

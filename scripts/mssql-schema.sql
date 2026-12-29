@@ -11,6 +11,8 @@ select concat('CREATE TABLE ', quotename(s.name), '.', quotename(t.name), ' (', 
     case
         when type_name(c.system_type_id) in ('varchar', 'char', 'varbinary', 'binary') and c.max_length > 0 then concat('(', c.max_length, ')')
         when type_name(c.system_type_id) in ('nvarchar', 'nchar') and c.max_length > 0 then concat('(', c.max_length / 2, ')')
+        when type_name(c.system_type_id) in ('varchar', 'nvarchar', 'varbinary') and c.max_length = -1 then '(max)'
+        when type_name(c.system_type_id) in ('datetime2', 'datetimeoffset', 'time') then concat('(', c.scale, ')')
         when type_name(c.system_type_id) in ('decimal', 'numeric') then concat('(', c.precision, ',', c.scale, ')')
     end,
     case when c.collation_name is not null then concat(' COLLATE ', c.collation_name) end,

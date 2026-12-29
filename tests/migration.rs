@@ -3,7 +3,7 @@
 
 use weir::ignore::Ignores;
 use weir::migration::Migrations;
-use weir::rules::{MARIADB, MYSQL, ORACLE, POSTGRESQL, Rules, SQLITE};
+use weir::rules::{MARIADB, MYSQL, ORACLE, POSTGRESQL, Rules, SQLITE, SQLSERVER};
 
 const T: &str = "create table t (id int primary key, a int, s varchar(20), d int not null);
     create table p (id int primary key);";
@@ -370,4 +370,108 @@ fn blocks_of_pl_sql_are_left_out() {
         /
         ALTER TABLE t DROP COLUMN s;";
     assert_eq!(oracle(sql), ["blocks-writes"]);
+}
+
+fn sqlserver(sql: &str) -> Vec<&'static str> {
+    let schema = "CREATE TABLE [dbo].[t] ([id] int NOT NULL, [a] int, [s] varchar(20) COLLATE Latin1_General_CI_AS, [m] varchar(max) COLLATE Latin1_General_CI_AS, [e] decimal(10,2));
+        ALTER TABLE [dbo].[t] ADD CONSTRAINT [pk_t] PRIMARY KEY CLUSTERED ([id]); CREATE INDEX [t_a] ON [dbo].[t] ([a]);
+        CREATE TABLE [dbo].[p] ([id] int NOT NULL); ALTER TABLE [dbo].[p] ADD CONSTRAINT [pk_p] PRIMARY KEY CLUSTERED ([id]);";
+    codes(schema, &SQLSERVER, sql)
+}
+
+#[test]
+fn t_sql_needs_no_semicolons() {
+    let sql = "SET ANSI_NULLS ON
+GO
+ALTER TABLE [dbo].[t]
+    ALTER COLUMN [a] bigint NULL
+CREATE INDEX [x] ON [dbo].[t] ([s])
+GO
+CREATE PROCEDURE [dbo].[fill] AS
+BEGIN
+    UPDATE [dbo].[p] SET [id] = 1
+    ALTER TABLE [dbo].[p] DROP CONSTRAINT [pk_p]
+END
+GO
+ALTER TABLE t DROP COLUMN m
+UPDATE t
+    SET a = 1";
+    assert_eq!(
+        sqlserver(sql),
+        ["blocks-table", "blocks-writes", "writes-every-row"]
+    );
+}
+
+#[test]
+fn scripts_of_ef_core_are_read() {
+    let sql = "BEGIN TRANSACTION;
+GO
+IF NOT EXISTS (SELECT * FROM [__EFMigrationsHistory] WHERE [MigrationId] = N'1_A')
+BEGIN
+    ALTER TABLE [t] ADD [x] nvarchar(max) NOT NULL DEFAULT N'';
+END;
+GO
+IF NOT EXISTS (SELECT * FROM [__EFMigrationsHistory] WHERE [MigrationId] = N'1_A')
+BEGIN
+    EXEC(N'CREATE UNIQUE INDEX [ix] ON [t] ([s]) WHERE [s] IS NOT NULL');
+END;
+GO
+DECLARE @var0 sysname;
+SELECT @var0 = [d].[name] FROM [sys].[default_constraints] [d];
+IF @var0 IS NOT NULL EXEC(N'ALTER TABLE [t] DROP CONSTRAINT [' + @var0 + '];');
+ALTER TABLE [t] ALTER COLUMN [s] varchar(40) NULL;
+COMMIT;";
+    assert_eq!(sqlserver(sql), ["blocks-table", "blocks-writes"]);
+}
+
+#[test]
+fn sql_server_knows_when_rows_stay() {
+    for quick in [
+        "ALTER TABLE t ALTER COLUMN s varchar(30)",
+        "ALTER TABLE t ADD x int NOT NULL DEFAULT 1, y date",
+        "ALTER TABLE t DROP COLUMN s, COLUMN m",
+        "ALTER TABLE t WITH NOCHECK ADD CONSTRAINT c CHECK (a > 0)",
+        "CREATE INDEX x ON t (s) WITH (ONLINE = ON)",
+        "EXEC sp_rename 'dbo.t.a', 'z', 'COLUMN'; ALTER TABLE t ALTER COLUMN z int NULL",
+        "EXEC sp_rename 'dbo.t', 'u'; ALTER TABLE u ALTER COLUMN a int NULL",
+    ] {
+        assert!(sqlserver(quick).is_empty(), "{quick}");
+    }
+    for slow in [
+        "ALTER TABLE t ALTER COLUMN s nvarchar(30)",
+        "ALTER TABLE t ALTER COLUMN a smallint",
+        "ALTER TABLE t ALTER COLUMN a int NOT NULL",
+        "ALTER TABLE t ALTER COLUMN e decimal(12,2)",
+        "ALTER TABLE t ALTER COLUMN m varchar(200)",
+        "ALTER TABLE t ADD x int IDENTITY",
+        "ALTER TABLE t DROP CONSTRAINT pk_t",
+    ] {
+        assert_eq!(sqlserver(slow), ["blocks-table"], "{slow}");
+    }
+    assert_eq!(
+        sqlserver("ALTER TABLE t ADD x int NOT NULL"),
+        ["fails-on-rows"]
+    );
+}
+
+#[test]
+fn batches_of_t_sql_hold_several_changes() {
+    use weir::chunk::terminated;
+    use weir::collect::Collector;
+    let batches = [
+        "CREATE TABLE [__EFMigrationsHistory] ([MigrationId] nvarchar(150) NOT NULL)",
+        "SET NOCOUNT ON\nALTER TABLE [t]\n    ALTER COLUMN [a] bigint NULL\nCREATE UNIQUE NONCLUSTERED INDEX [x] ON [t] ([s])",
+        "IF NOT EXISTS (SELECT 1 FROM [h]) EXEC(N'ALTER TABLE [t] ADD [y] int IDENTITY')",
+        "EXEC sp_rename N'[t].[a]', N'b', N'COLUMN'",
+        "SELECT [id] FROM [t] WHERE [a] = 1",
+        "CREATE PROCEDURE q AS ALTER TABLE [t] DROP COLUMN [s]",
+    ];
+    let line = |sql: &&str| format!("{}\n", serde_json::json!({ "sql": sql, "session": 5 }));
+    let log: String = batches.iter().map(line).collect();
+    let mut collector = Collector::new(&SQLSERVER).with_changes();
+    collector.read(log.as_bytes()).unwrap();
+    let script: Vec<String> = collector.changes().iter().map(|c| terminated(c)).collect();
+    assert_eq!(script.len(), 4, "{script:?}");
+    let expected = ["blocks-table", "blocks-writes", "blocks-table"];
+    assert_eq!(sqlserver(&script.join("\n")), expected, "{script:?}");
 }

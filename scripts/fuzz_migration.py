@@ -6,32 +6,35 @@ MySQL and MariaDB are asked for the gentlest ALGORITHM and LOCK that they accept
 PostgreSQL runs each change in a transaction, and then shows the locks it holds and
 whether it has read or rewritten the table. Oracle runs it on a small and on a large
 table: a trigger shows the lock right before the end, and the blocks that were read
-and the redo tell whether the work depends on the number of rows.
+and the redo tell whether the work depends on the number of rows. SQL Server does the
+same with the locks of an open transaction, its pages and its log.
 
-usage: scripts/fuzz_migration.py --database mysql|mariadb|postgresql|oracle [--container NAME] [--count N] [--seed N]
+usage: scripts/fuzz_migration.py --database mysql|mariadb|postgresql|oracle|sqlserver [--container NAME] [--count N] [--seed N]
 
-Needs a running container, as for `fuzz.py`, `fuzz_postgres.py` and `fuzz_oracle.py`.
+Needs a running container, as for `fuzz.py`, `fuzz_postgres.py`, `fuzz_oracle.py`
+and `fuzz_sqlserver.py`.
 The database, schema or user `weir_migration` in it is dropped and recreated.
 """
 import argparse, collections, json, pathlib, random, re, subprocess, sys, tempfile
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--database", choices=["mysql", "mariadb", "postgresql", "oracle"], default="mysql")
+parser.add_argument("--database", choices=["mysql", "mariadb", "postgresql", "oracle", "sqlserver"], default="mysql")
 parser.add_argument("--container")
 parser.add_argument("--count", type=int, default=600)
 parser.add_argument("--seed", type=int, default=random.randrange(10**6))
 parser.add_argument("--shown", type=int, default=8)
 args = parser.parse_args()
 DATABASE = args.database
-CONTAINER = args.container or {"mysql": "weir-mysql", "mariadb": "weir-mariadb", "postgresql": "weir-pg", "oracle": "weir-oracle"}[DATABASE]
+CONTAINER = args.container or {"mysql": "weir-mysql", "mariadb": "weir-mariadb", "postgresql": "weir-pg", "oracle": "weir-oracle", "sqlserver": "weir-mssql"}[DATABASE]
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WEIR = ROOT / "target/debug/weir"
 POSTGRES = DATABASE == "postgresql"
 ORACLE = DATABASE == "oracle"
+SQLSERVER = DATABASE == "sqlserver"
 rng = random.Random(args.seed)
 FREE, REBUILDS, READ_ONLY, CLOSED, FAILS = range(5)
 LEVELS = {"rebuilds-table": REBUILDS, "blocks-writes": READ_ONLY, "blocks-table": CLOSED}
-if ORACLE:
+if ORACLE or SQLSERVER:
     LEVELS["fails-on-rows"] = FAILS
 
 
@@ -443,12 +446,129 @@ exec dbms_stats.gather_schema_stats(user)""")
     return dump, found
 
 
+# ---- SQL Server ----
+
+
+def mssql_type():
+    return rng.choice([
+        "int", "int", "bigint", "smallint", "decimal(10,2)", "decimal(12,2)", "decimal(9,2)", "decimal(18,4)", "numeric(20,2)", "float", "real",
+        "varchar(80)", "varchar(120)", "varchar(max)", "nvarchar(80)", "nvarchar(100)", "nvarchar(max)", "char(10)", "char(12)", "nchar(10)",
+        "datetime", "datetime2(3)", "datetime2(7)", "datetime2", "date", "datetimeoffset(3)", "bit", "tinyint", "varbinary(50)", "varbinary(60)", "money",
+    ])
+
+
+def mssql_value(kind):
+    base = re.match(r"[a-z0-9]+", kind)[0]
+    if base in ("varchar", "nvarchar"):
+        return "right(replicate('x', 70) + cast(g as varchar(9)), 70)"
+    return {"char": "'a'", "nchar": "'a'", "varbinary": "0x01", "bit": "1", "tinyint": "g % 90", "smallint": "g % 90"}.get(base, "getdate()" if "date" in base else "g % 90")
+
+
+def mssql_table(name, rows):
+    columns, lines = {}, [f"id int not null constraint {name}_pk primary key"]
+    for c in "abcd":
+        columns[c] = (mssql_type(), rng.random() < 0.3)
+        lines.append(f"{c} {columns[c][0]}{' not null' if columns[c][1] else ' null'}")
+    lines += ["num int null", "up int null", "pad char(200) null"]
+    values = ", ".join(mssql_value(columns[c][0]) for c in "abcd")
+    text = [f"create table {name} ({', '.join(lines)});", f"create index {name}_up on {name} (up);", f"alter table {name} with nocheck add constraint {name}_ck check (up < 100000000);"]
+    return columns, text, f"insert into {name} select g, {values}, g, g, 'x' from (select top {rows} row_number() over (order by (select 1)) g from sys.all_columns a cross join sys.all_columns b) x;"
+
+
+def mssql_change(name, columns):
+    c = rng.choice(list(columns))
+    kind, required = columns[c]
+    if rng.randrange(20) < 8:
+        new = mssql_type()
+        size = re.match(r"(varchar|nvarchar|varbinary|decimal|char)\((\d+)(,\d+)?\)", kind)
+        if size and rng.random() < 0.5:
+            new = f"{size[1]}({int(size[2]) + rng.choice([-1, 0, 1, 10])}{size[3] or ''})"
+        null = rng.choice(["", " null", " not null"])
+        return f"alter table {name} alter column {c} {new}{null}{' with (online = on)' * (rng.random() < 0.1)}"
+    default = rng.choice(["int null default 1", "int not null default 1", "int null default 1 with values", "uniqueidentifier not null default newid()", "uniqueidentifier null default newid()",
+                          "datetime2 not null default getdate()", "datetime2 not null default sysutcdatetime()", "nvarchar(max) not null default N''", "nvarchar(max) null", "nvarchar(50) not null default N''",
+                          "bit not null default 0", "int not null default next value for sq", "int identity", "rowversion", "xml null", "decimal(10,2) not null default 0.0", "varchar(20) not null default 'a' + 'b'",
+                          "int not null constraint df_N default (0)", "date not null default '2025-01-01'", "varchar(100) not null default suser_sname()", "varbinary(max) null"])
+    return rng.choice([
+        f"alter table {name} add x {default}", f"alter table {name} add x {default}", f"alter table {name} add x {default}", f"alter table {name} add x {default}, y int null",
+        f"alter table {name} add x {mssql_type()}{rng.choice([' null', '', ' not null'])}", f"alter table {name} add x as (num * 2){rng.choice(['', ' persisted'])}",
+        f"alter table {name} add x int check (x > 0)", f"alter table {name} add x int not null default 1 check (x > 0)", f"alter table {name} add x int references p (id)",
+        f"alter table {name} add x int not null default 1 references p (id)", f"alter table {name} with nocheck add x int null check (x > 0)",
+        f"alter table {name} drop column {c}", f"alter table {name} drop column {c}, num", f"alter table {name} drop column if exists {c}",
+        f"alter table {name} alter column num int not null", f"alter table {name} alter column num int null", f"alter table {name} alter column num bigint",
+        f"alter table {name}{rng.choice(['', ' with check', ' with nocheck'])} add constraint x_N check (num > 0)", f"alter table {name} add check (num is not null)",
+        f"alter table {name}{rng.choice(['', ' with nocheck'])} add constraint x_N foreign key (num) references p (id)", f"alter table {name} add foreign key (num) references p (id) on delete cascade",
+        f"alter table {name} add constraint x_N unique (num){rng.choice(['', ' with (online = on)'])}", f"alter table {name} add unique nonclustered (num, id)", f"alter table {name} add constraint x_N default 5 for num",
+        f"alter table {name} drop constraint {name}_pk", f"alter table {name} drop constraint {name}_ck", f"alter table {name} drop constraint {name}_pk, column num",
+        f"alter table {name} {rng.choice(['check', 'nocheck', 'with check check'])} constraint {name}_ck", f"alter table {name} rebuild{rng.choice(['', ' with (online = on)'])}",
+        f"create {rng.choice(['', 'unique ', 'nonclustered '])}index x_N on {name} (num)", f"create index x_N on {name} (num) include (up) where num > 5", f"create index x_N on {name} (num desc) with (online = on)",
+        f"create nonclustered columnstore index x_N on {name} (num)", f"drop index {name}_up on {name}", f"drop index if exists {name}_up on {name}", f"alter index {name}_up on {name} rebuild{rng.choice(['', ' with (online = on)'])}",
+        f"alter index all on {name} rebuild", f"alter index {name}_up on {name} disable", f"exec sp_rename '{name}.num', 'z', 'COLUMN'", f"exec sp_rename '{name}', '{name}_new'",
+        f"exec(N'create unique index x_N on {name} (num) where num is not null')",
+    ])
+
+
+def sqlcmd(text, database="weir_migration", shape=("-h", "-1", "-W", "-w", "8000")):
+    login = ["-C", "-S", "localhost", "-U", "sa", "-P", "Weir_test_1", "-d", database, *shape, "-I"]
+    out, errors = docker(["/opt/mssql-tools18/bin/sqlcmd", *login], f"{text}\nGO\n")
+    return out + errors
+
+
+def mssql_truth(tables, changes):
+    sqlcmd("alter database weir_migration set single_user with rollback immediate; drop database weir_migration;", "master")
+    sqlcmd("create database weir_migration;\nGO\nalter database weir_migration set recovery simple;", "master")
+    sqlcmd("create sequence sq as int; create table p (id int not null constraint p_pk primary key);\nGO\ninsert into p select top 10000 row_number() over (order by (select 1)) from sys.all_columns a cross join sys.all_columns b;")
+    sqlcmd("\nGO\n".join(line for definition, _ in tables for line in definition))
+    dump = sqlcmd((ROOT / "scripts/mssql-schema.sql").read_text(), shape=["-y", "0"])
+    small = lambda text: re.sub(r"\bc(\d+)", r"s\1", re.sub(r"_c?(\d+)\b", r"_9\1", text))
+    lines = []
+    for definition, fill in tables:
+        lines += definition + [small(d) for d in definition] + [fill, small(re.sub(r"top \d+", "top 10", fill))]
+    sqlcmd("\nGO\n".join(["set nocount on"] + lines))
+    lines = ["set nocount on"]
+    for i, change in enumerate(changes):
+        for name, text in [(f"s{i}", small(change)), (f"c{i}", change)]:
+            lines += [f"print 'case {name}'", "begin tran", "set statistics io on", text, "set statistics io off",
+                      f"""select 'lock ' + isnull(max(request_mode), '-') from sys.dm_tran_locks where request_session_id = @@spid and resource_type = 'OBJECT' and resource_database_id = db_id()
+                        and request_mode = 'Sch-M' and resource_associated_entity_id in (select object_id from sys.tables where name in ('{name}', '{name}_new'))""",
+                      f"""select 'shared ' + isnull(max(request_mode), '-') from sys.dm_tran_locks where request_session_id = @@spid and resource_type = 'OBJECT' and resource_database_id = db_id()
+                        and request_mode in ('S', 'X', 'SIX') and resource_associated_entity_id in (select object_id from sys.tables where name in ('{name}', '{name}_new'))""",
+                      "select 'log ' + cast(isnull(sum(database_transaction_log_bytes_used), 0) as varchar(30)) from sys.dm_tran_database_transactions d join sys.dm_tran_session_transactions s on s.transaction_id = d.transaction_id where session_id = @@spid and database_id = db_id()",
+                      "if @@trancount > 0 rollback"]
+    out = sqlcmd("\nGO\n".join(lines))
+    work = {}
+    for part in out.split("case ")[1:]:
+        reads = sum(int(n) for n in re.findall(r"Table '(?:[sc]\d+)'.*?logical reads (\d+)", part))
+        log = re.search(r"^log (\d+)", part, re.M)
+        lock = CLOSED if "lock Sch-M" in part else READ_ONLY if re.search(r"^shared [SX]", part, re.M) else FREE
+        error = re.search(r"Msg (\d+), Level 1[1-9]", part)
+        work[part.split()[0]] = (reads, int(log[1]) if log else 0, lock, error and error[1])
+    found = {}
+    for i, change in enumerate(changes):
+        if f"s{i}" not in work or f"c{i}" not in work:
+            continue
+        (reads, log, _, _), (more, all_log, lock, error) = work[f"s{i}"], work[f"c{i}"]
+        text = f"lock {lock}, log {log} -> {all_log}, reads {reads} -> {more} {error or ''}"
+        if error:
+            if error == "4901":
+                found[i] = (FAILS, text)
+        else:
+            # Reading an index takes few pages, and only those of the table are counted.
+            busy = more - reads > 8 or all_log - log > 300000
+            # The lock of an ONLINE change is held for a moment only.
+            found[i] = (lock if busy and "online = on" not in change else FREE, text)
+    return dump, found
+
+
 def batch(count):
     tables, changes, mixed = [], [], set()
     for i in range(count):
         if ORACLE:
             columns, *text = oracle_table(f"c{i}", 9000)
             changes.append(oracle_change(f"c{i}", columns))
+        elif SQLSERVER:
+            columns, *text = mssql_table(f"c{i}", 9000)
+            changes.append(mssql_change(f"c{i}", columns).replace("_N", f"_{i}"))
         elif POSTGRES:
             columns, _, text = postgres_table(f"c{i}")
             changes.append(postgres_change(f"c{i}", columns))
@@ -465,8 +585,8 @@ def batch(count):
                     mixed.add(i)
             changes.append(change.replace("_N", f"_{i}"))
         tables.append(text)
-    dump, truth = (oracle_truth if ORACLE else postgres_truth if POSTGRES else mysql_truth)(tables, changes)
-    whole = [c if POSTGRES or ORACLE else f"alter table c{i} {c}" for i, c in enumerate(changes)]
+    dump, truth = (oracle_truth if ORACLE else mssql_truth if SQLSERVER else postgres_truth if POSTGRES else mysql_truth)(tables, changes)
+    whole = [c if POSTGRES or ORACLE or SQLSERVER else f"alter table c{i} {c}" for i, c in enumerate(changes)]
     with tempfile.TemporaryDirectory() as folder:
         folder = pathlib.Path(folder)
         (folder / "schema.sql").write_text(dump)

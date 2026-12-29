@@ -133,7 +133,7 @@ impl<'a> Migrations<'a> {
         ignores: &'a Ignores,
     ) -> Result<Migrations<'a>, String> {
         let rules = schema.rules;
-        if !rules.is_mysql() && !rules.is_postgres() && !rules.is_oracle() {
+        if rules.is_sqlite() {
             return Err(format!(
                 "migrations of {} are not supported yet",
                 rules.name
@@ -165,6 +165,8 @@ impl<'a> Migrations<'a> {
             sql = without_routines(&sql).0;
         } else if self.schema.rules.is_oracle() {
             sql = without_blocks(&sql);
+        } else if self.schema.rules.is_sqlserver() {
+            sql = with_semicolons(&sql);
         }
         for chunk in split_definitions(&sql, self.schema.rules)? {
             if chunk.starts_with(&["SET"]) {
@@ -231,6 +233,11 @@ impl<'a> Migrations<'a> {
         let start = tokens.iter().take_while(|t| **t == Token::Div).count();
         let tokens = &tokens[start..];
         let mut words = Words { left: tokens };
+        if self.rules().is_sqlserver()
+            && let Some(found) = self.statement_t_sql(&mut words)
+        {
+            return found;
+        }
         if words.eat("SET") {
             for part in words.parts() {
                 let text = part.text().to_lowercase().replace([' ', '`'], "");
@@ -593,9 +600,11 @@ impl<'a> Migrations<'a> {
     fn alter(&mut self, table: &str, words: &Words) -> Vec<Diagnostic> {
         let mut effects = vec![];
         let mut found = vec![];
-        let mut parts = match self.rules().is_oracle() {
-            true => clauses(words),
-            false => words.parts(),
+        let mut parts = match self.rules().engine {
+            Engine::Oracle => clauses(words),
+            // What stands in front of the first change, or behind it, is about all.
+            Engine::SqlServer => vec![words.clone()],
+            _ => words.parts(),
         };
         // The first is about the columns from before, and the second holds for new ones.
         let order = |p: &Words| {
@@ -619,6 +628,7 @@ impl<'a> Migrations<'a> {
             let result = match self.rules().engine {
                 Engine::PostgreSql => self.alter_postgres(table, part.clone(), &mut found),
                 Engine::Oracle => self.alter_oracle(table, part.clone(), &mut found),
+                Engine::SqlServer => self.alter_sqlserver(table, part.clone(), &mut found),
                 _ => self.alter_mysql(table, part.clone(), &parts, &mut found),
             };
             match result {
@@ -2341,5 +2351,563 @@ impl Migrations<'_> {
         let effect = effect(Level::Read, INDEXED, "REBUILD without ONLINE").advice(ONLINE);
         let table = self.table_of_index(schema.as_deref(), &name);
         table.map_or(vec![], |t| self.report(&t, vec![effect]))
+    }
+}
+
+// ---- SQL Server ----
+
+const ONLINE_ON: &str = "use WITH (ONLINE = ON), which needs the Enterprise Edition";
+
+/// Ends each statement with a semicolon, which T-SQL does not ask for, and leaves out
+/// procedures and the like. Everything stays on its line.
+pub fn with_semicolons(sql: &str) -> String {
+    let starts: [&[&str]; 19] = [
+        &["ALTER", "TABLE"],
+        &["ALTER", "INDEX"],
+        &["CREATE"],
+        &["DROP", "TABLE"],
+        &["DROP", "INDEX"],
+        &["EXEC"],
+        &["EXECUTE"],
+        &["INSERT"],
+        &["UPDATE"],
+        &["DELETE"],
+        &["MERGE"],
+        &["TRUNCATE"],
+        &["DECLARE"],
+        &["IF"],
+        &["ELSE"],
+        &["BEGIN"],
+        &["END"],
+        &["COMMIT"],
+        &["PRINT"],
+    ];
+    let routines = ["PROCEDURE", "PROC", "FUNCTION", "TRIGGER", "VIEW"];
+    let (mut depth, mut text, mut routine) = (0i64, false, false);
+    let mut out = String::new();
+    for line in sql.lines() {
+        let words: Vec<String> = line
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|w| !w.is_empty())
+            .take(5)
+            .map(str::to_uppercase)
+            .collect();
+        let bare = depth <= 0 && !text;
+        if bare && line.trim().eq_ignore_ascii_case("GO") {
+            routine = false;
+            out.push_str(";\n");
+            continue;
+        }
+        let first = line.trim_start().starts_with(|c: char| c.is_alphabetic());
+        let word = |i: usize| words.get(i).map_or("", |w| w.as_str());
+        let named = |i: usize| routines.contains(&word(i));
+        routine |= bare
+            && first
+            && ["CREATE", "ALTER"].contains(&word(0))
+            && (named(1) || word(1) == "OR" && named(3));
+        if routine {
+            out.push('\n');
+            continue;
+        }
+        let starts = starts
+            .iter()
+            .any(|s| s.iter().enumerate().all(|(i, w)| word(i) == *w));
+        if bare && first && starts {
+            out.push(';');
+        }
+        let mut comment = false;
+        let mut before = ' ';
+        for c in line.chars() {
+            match c {
+                '\'' if !comment => text = !text,
+                '-' if before == '-' && !text => comment = true,
+                '(' if !text && !comment => depth += 1,
+                ')' if !text && !comment => depth -= 1,
+                _ => {}
+            }
+            before = c;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Whether options hold `ONLINE = ON`.
+fn is_online(words: &Words) -> bool {
+    words
+        .left
+        .windows(3)
+        .any(|w| is(&w[0], "ONLINE") && w[1] == Token::Eq && is(&w[2], "ON"))
+}
+
+/// Bytes that a decimal takes.
+fn decimal_size(precision: i64) -> i64 {
+    match precision {
+        ..=9 => 5,
+        10..=19 => 9,
+        20..=28 => 13,
+        _ => 17,
+    }
+}
+
+fn retype_sqlserver(old: &str, new: &str) -> Retype {
+    // The name, and what stands in parentheses: `max` is -1.
+    let read = |t: &str| {
+        let t = t.replace(' ', "").to_lowercase();
+        let (name, rest) = t.split_once('(').unwrap_or((&t, ""));
+        let name = match name {
+            "numeric" | "dec" => "decimal",
+            "integer" => "int",
+            other => other,
+        };
+        let numbers = rest.trim_end_matches(')').split(',');
+        let numbers = numbers.filter_map(|n| if n == "max" { Some(-1) } else { n.parse().ok() });
+        let mut numbers: Vec<i64> = numbers.collect();
+        let missing: &[i64] = match name {
+            "decimal" => &[18, 0],
+            "datetime2" | "datetimeoffset" | "time" => &[7],
+            "varchar" | "nvarchar" | "varbinary" | "char" | "nchar" | "binary" => &[1],
+            _ => &[],
+        };
+        numbers.extend(missing.iter().skip(numbers.len()));
+        (name.to_string(), numbers)
+    };
+    let ((from, a), (to, b)) = (read(old), read(new));
+    match from.as_str() {
+        _ if from != to => Retype::Rewrites,
+        _ if a == b => Retype::Quick,
+        "varchar" | "nvarchar" | "varbinary" if a[0] > 0 && b[0] >= a[0] => Retype::Quick,
+        "decimal" if a[1] == b[1] && decimal_size(a[0]) == decimal_size(b[0]) => Retype::Checks,
+        _ => Retype::Rewrites,
+    }
+}
+
+impl Migrations<'_> {
+    /// What only T-SQL has. `None` if the statement is like that of others.
+    fn statement_t_sql(&mut self, words: &mut Words) -> Option<Vec<Diagnostic>> {
+        if words.eat_any(&["IF", "ELSE", "BEGIN"]) {
+            let at = words.position(&["ALTER", "CREATE", "DROP", "EXEC", "UPDATE", "DELETE"])?;
+            words.left = &words.left[at..];
+        }
+        if words.eat_any(&["EXEC", "EXECUTE"]) {
+            // EF Core writes EXEC(N'CREATE INDEX ...') for some indexes.
+            if let Some(group) = words.group() {
+                let [Token::NationalStringLiteral(text) | Token::SingleQuotedString(text)] =
+                    group.left
+                else {
+                    return Some(vec![]);
+                };
+                let text = text.replace("''", "'");
+                let chunks = split_definitions(&text, self.rules()).unwrap_or_default();
+                return Some(chunks.iter().flat_map(|c| self.statement(c)).collect());
+            }
+            self.rename_by_procedure(words);
+            return Some(vec![]);
+        }
+        let mut index = words.clone();
+        if index.eat("CREATE") {
+            let unique = index.eat("UNIQUE");
+            let clustered = index.eat("CLUSTERED");
+            index.eat("NONCLUSTERED");
+            index.eat("COLUMNSTORE");
+            if !index.eat("INDEX") {
+                return None;
+            }
+            let name = index.name();
+            index.eat("ON");
+            let table = self.table_name(&mut index)?;
+            let columns = index.group().unwrap_or(Words { left: &[] });
+            self.add_index(&table, name, unique, &columns);
+            if is_online(&index) {
+                return Some(vec![]);
+            }
+            let effect = match clustered {
+                true => effect(
+                    Level::Nothing,
+                    REWRITTEN,
+                    "a clustered index holds the rows themselves, so they are sorted anew",
+                ),
+                false => effect(Level::Read, INDEXED, "CREATE INDEX without ONLINE"),
+            };
+            return Some(self.report(&table, vec![effect.advice(ONLINE_ON)]));
+        }
+        if index.eat("DROP INDEX") {
+            index.eat("IF EXISTS");
+            let (table, name) = index.path()?;
+            let table = match index.eat("ON") {
+                true => self.table_name(&mut index),
+                // `DROP INDEX orders.by_user`
+                false => table,
+            }?;
+            return Some(self.drop_sqlserver(&table, &name, is_online(&index)));
+        }
+        if index.eat("ALTER INDEX") {
+            let every = index.eat("ALL");
+            let name = if every { None } else { index.name() };
+            index.eat("ON");
+            let table = self.table_name(&mut index)?;
+            if !index.eat("REBUILD") || is_online(&index) {
+                return Some(vec![]);
+            }
+            let why = match name {
+                Some(name) => format!("REBUILD of `{name}` without ONLINE"),
+                None => "REBUILD of all indexes without ONLINE".into(),
+            };
+            let effect = effect(Level::Nothing, INDEXED, why).advice(ONLINE_ON);
+            return Some(self.report(&table, vec![effect]));
+        }
+        None
+    }
+
+    /// `sp_rename 'dbo.orders.total', 'amount', 'COLUMN'`
+    fn rename_by_procedure(&mut self, words: &Words) {
+        let mut words = words.clone();
+        if words.name().as_deref() != Some("sp_rename") {
+            return;
+        }
+        let texts: Vec<String> = words
+            .left
+            .iter()
+            .filter_map(|t| match t {
+                Token::SingleQuotedString(s) | Token::NationalStringLiteral(s) => {
+                    Some(s.replace(['[', ']', '"'], "").to_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
+        let [old, new, kind @ ..] = texts.as_slice() else {
+            return;
+        };
+        let path: Vec<&str> = old.split('.').collect();
+        let key = |p: &[&str]| {
+            let schema = p.len().checked_sub(2).map(|i| p[i]);
+            self.schema.table_key(schema, p.last()?)
+        };
+        match kind.first().map(|k| k.as_str()) {
+            Some("column") => {
+                let (column, table) = path.split_last().expect("never empty");
+                if let Some(t) = key(table).and_then(|t| self.schema.table_mut(&t)) {
+                    rename_column(t, column, new);
+                }
+            }
+            Some("index") => {
+                let (index, table) = path.split_last().expect("never empty");
+                if let Some(t) = key(table).and_then(|t| self.schema.table_mut(&t)) {
+                    let same = |i: &&mut Index| i.name.eq_ignore_ascii_case(index);
+                    t.indexes
+                        .iter_mut()
+                        .filter(same)
+                        .for_each(|i| i.name = new.clone());
+                }
+            }
+            _ => {
+                if let Some(table) = key(&path) {
+                    self.rename(&table, new);
+                }
+            }
+        }
+    }
+
+    /// Drops an index or a key. Without the clustered one, the rows move to a heap.
+    fn drop_sqlserver(&mut self, table: &str, name: &str, online: bool) -> Vec<Diagnostic> {
+        let effects = self.drop_key(table, name, online);
+        self.report(table, effects)
+    }
+
+    fn drop_key(&mut self, table: &str, name: &str, online: bool) -> Vec<Effect> {
+        let Some(t) = self.schema.table_mut(table) else {
+            return vec![];
+        };
+        let same = |i: &Index| i.name.eq_ignore_ascii_case(name);
+        let clustered = t.indexes.iter().any(|i| same(i) && i.clustered);
+        t.indexes.retain(|i| !same(i));
+        if !clustered || online {
+            return vec![];
+        }
+        let why =
+            format!("`{name}` holds the rows themselves, which move and change all other indexes");
+        vec![effect(Level::Nothing, REWRITTEN, why).advice(ONLINE_ON)]
+    }
+
+    fn alter_sqlserver(
+        &mut self,
+        table: &str,
+        mut words: Words,
+        found: &mut Vec<Diagnostic>,
+    ) -> Result<Vec<Effect>, String> {
+        let unchecked = words.eat("WITH NOCHECK");
+        let checked = words.eat("WITH CHECK");
+        let online = is_online(&words);
+        if words.eat("CHECK CONSTRAINT") {
+            let why = "every row is checked against the constraint";
+            return Ok(match checked {
+                true => vec![effect(Level::Nothing, CHECKED, why)],
+                false => vec![],
+            });
+        }
+        if words.eat("REBUILD") {
+            let why = "REBUILD without ONLINE";
+            return Ok(match online {
+                true => vec![],
+                false => vec![effect(Level::Nothing, REWRITTEN, why).advice(ONLINE_ON)],
+            });
+        }
+        if words.eat("DROP") {
+            let mut effects = vec![];
+            let mut column = false;
+            for mut part in words.parts() {
+                if part.eat("COLUMN") {
+                    column = true;
+                } else if part.eat("CONSTRAINT") {
+                    column = false;
+                }
+                part.eat("IF EXISTS");
+                let name = part.name().unwrap_or_default();
+                match column {
+                    true => self.drop_column(table, &name),
+                    false => effects.extend(self.drop_key(table, &name, online)),
+                }
+            }
+            return Ok(effects);
+        }
+        if words.eat("ALTER COLUMN") {
+            return self.retype_column(table, words, online);
+        }
+        if !words.eat("ADD") {
+            return Ok(vec![]);
+        }
+        let mut effects = vec![];
+        for part in words.parts() {
+            let mut constraint = part.clone();
+            let name = match constraint.eat("CONSTRAINT") {
+                true => constraint.name(),
+                false => None,
+            };
+            let kinds = ["PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "DEFAULT"];
+            if name.is_some() || kinds.iter().any(|k| constraint.clone().eat(k)) {
+                effects.extend(self.constrain_sqlserver(
+                    table,
+                    name,
+                    constraint,
+                    (unchecked, online),
+                ));
+            } else {
+                effects.extend(self.add_sqlserver(table, part, unchecked, found)?);
+            }
+        }
+        Ok(effects)
+    }
+
+    fn constrain_sqlserver(
+        &mut self,
+        table: &str,
+        name: Option<String>,
+        mut words: Words,
+        (unchecked, online): (bool, bool),
+    ) -> Vec<Effect> {
+        // Checking the rows later holds the table just as long, so that is no advice.
+        let trust = "WITH NOCHECK skips the rows that are there, but SQL Server then does not trust the constraint";
+        if words.eat("FOREIGN KEY") {
+            words.group();
+            words.eat("REFERENCES");
+            let parent = self.table_name(&mut words);
+            let why = "every row is checked against the new foreign key";
+            return match unchecked {
+                true => vec![],
+                false => vec![Effect {
+                    also: parent,
+                    ..effect(Level::Nothing, CHECKED, why).advice(trust)
+                }],
+            };
+        }
+        if words.eat("CHECK") {
+            let why = "every row is checked against the new condition";
+            return match unchecked {
+                true => vec![],
+                false => vec![effect(Level::Nothing, CHECKED, why).advice(trust)],
+            };
+        }
+        let primary = words.eat("PRIMARY KEY");
+        if !primary && !words.eat("UNIQUE") {
+            return vec![];
+        }
+        let clustered = words.eat("CLUSTERED");
+        let apart = words.eat("NONCLUSTERED");
+        let Some(columns) = words.group() else {
+            return vec![];
+        };
+        self.add_index(table, name, true, &columns);
+        if let Some(t) = self.schema.table_mut(table) {
+            // A primary key orders the rows if nothing else does.
+            let first = !t.indexes.iter().any(|i| i.clustered);
+            if let Some(index) = t.indexes.last_mut() {
+                index.primary = primary;
+                index.clustered = clustered || primary && !apart && first;
+            }
+        }
+        if online {
+            return vec![];
+        }
+        let why = "the index of the key is built along with it";
+        vec![effect(Level::Nothing, INDEXED, why).advice(ONLINE_ON)]
+    }
+
+    fn add_sqlserver(
+        &mut self,
+        table: &str,
+        mut words: Words,
+        unchecked: bool,
+        found: &mut Vec<Diagnostic>,
+    ) -> Result<Vec<Effect>, String> {
+        let name = words.name().ok_or("no column")?;
+        let computed = words.eat("AS");
+        let required = words.has_all("NOT NULL") || words.has("PRIMARY");
+        let identity = words.has("IDENTITY");
+        let first = words.left.first();
+        let version = ["ROWVERSION", "TIMESTAMP"]
+            .iter()
+            .any(|t| first.is_some_and(|f| is(f, t)));
+        let default = words.position(&["DEFAULT"]);
+        let filled = default.is_some() && (required || words.has_all("WITH VALUES"));
+        let mut effects = vec![];
+        let own = ["NEWID", "NEWSEQUENTIALID", "NEXT"];
+        let differs = default.is_some_and(|at| {
+            let rest = &words.left[at + 1..];
+            rest.iter().any(|t| own.iter().any(|w| is(t, w)))
+        });
+        let definition = type_of_sqlserver(&words);
+        let large = [
+            "XML",
+            "TEXT",
+            "NTEXT",
+            "IMAGE",
+            "GEOGRAPHY",
+            "GEOMETRY",
+            "MAX",
+        ];
+        let large = definition
+            .left
+            .iter()
+            .any(|t| large.iter().any(|w| is(t, w)));
+        let checked = !unchecked && (words.has("CHECK") || words.has("REFERENCES"));
+        let why = if computed && words.has("PERSISTED") {
+            Some(format!("`{name}` is computed and stored for every row"))
+        } else if identity || version {
+            Some(format!("every row gets a value for `{name}`"))
+        } else if filled && (differs || large) {
+            Some(format!("the default of `{name}` is written to every row"))
+        } else if filled && checked {
+            Some(format!(
+                "`{name}` comes with a constraint, so its default is written to every row"
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            let advice = "add the column as NULL, fill it in batches, and add the rest later";
+            effects.push(effect(Level::Nothing, UPDATED, why).advice(advice));
+        } else if checked {
+            let why = "every row is checked against the new condition";
+            effects.push(effect(Level::Nothing, CHECKED, why));
+        } else if words.has("UNIQUE") || words.has("PRIMARY") {
+            let why = format!("the index of `{name}` is built along with it");
+            effects.push(effect(Level::Nothing, INDEXED, why));
+        }
+        if required && default.is_none() && !identity && !computed && !version && self.in_use(table)
+        {
+            let why =
+                "SQL Server rejects this if the table has any row, unlike the empty one of a test";
+            found.push(fails_on_rows(table, &name, why));
+        }
+        let mut column = match computed {
+            true => self.column(table, &name, &Words { left: &NUMBER })?,
+            false => self.column(table, &name, &definition)?,
+        };
+        column.nullable = !required;
+        column.has_default = default.is_some() || identity || computed || version;
+        self.set_column(table, &name, column);
+        Ok(effects)
+    }
+
+    fn retype_column(
+        &mut self,
+        table: &str,
+        mut words: Words,
+        online: bool,
+    ) -> Result<Vec<Effect>, String> {
+        let name = words.name().ok_or("no column")?;
+        // `ALTER COLUMN a ADD PERSISTED` and the like
+        if words.clone().eat_any(&["ADD", "DROP"]) {
+            return Ok(match words.has("PERSISTED") && words.eat("ADD") {
+                true => vec![effect(
+                    Level::Nothing,
+                    UPDATED,
+                    format!("`{name}` is computed and stored for every row"),
+                )],
+                false => vec![],
+            });
+        }
+        let known = self.schema.table(table).and_then(|t| t.column(&name));
+        let old = known
+            .cloned()
+            .ok_or(format!("column `{name}` is not in the schema"))?;
+        let new = self.column(table, &name, &type_of_sqlserver(&words))?;
+        let required = words.has_all("NOT NULL");
+        let (from, to) = (old.data_type.clone(), new.data_type.clone());
+        let change = format!("`{name}` changes from {from} to {to}");
+        let slowly = "add a new column, fill it in batches, and switch to it in a later release";
+        let mut effects = vec![];
+        match retype_sqlserver(&from, &to) {
+            Retype::Rewrites => {
+                effects.push(effect(Level::Nothing, REWRITTEN, change).advice(slowly));
+            }
+            Retype::Checks => {
+                let why = format!("{change}, so all values are looked at");
+                effects.push(effect(Level::Nothing, CHECKED, why).advice(ONLINE_ON));
+            }
+            _ if required && old.nullable => {
+                let why = format!("`{name}` becomes NOT NULL, so all rows are searched for NULL");
+                effects.push(effect(Level::Nothing, CHECKED, why).advice(ONLINE_ON));
+            }
+            _ => {}
+        }
+        let column = Column {
+            nullable: !required,
+            has_default: old.has_default,
+            generated: old.generated,
+            ..new
+        };
+        self.set_column(table, &name, column);
+        Ok(if online { vec![] } else { effects })
+    }
+}
+
+/// The type at the start of a column definition.
+fn type_of_sqlserver<'a>(words: &Words<'a>) -> Words<'a> {
+    let options = [
+        "DEFAULT",
+        "NOT",
+        "NULL",
+        "CONSTRAINT",
+        "CHECK",
+        "UNIQUE",
+        "PRIMARY",
+        "REFERENCES",
+        "IDENTITY",
+        "PERSISTED",
+        "SPARSE",
+        "WITH",
+        "COLLATE",
+        "ROWGUIDCOL",
+        "MASKED",
+        "GENERATED",
+        "HIDDEN",
+        "INDEX",
+        "FOREIGN",
+    ];
+    let end = words.position(&options).unwrap_or(words.left.len());
+    Words {
+        left: &words.left[..end],
     }
 }

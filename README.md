@@ -124,8 +124,10 @@ cannot tell which others have run. Files that take a migration back, such
 as `U12__x.sql` and `x.down.sql`, are left out, and tables that the migrations create
 themselves are not reported.
 
-For MySQL and MariaDB with InnoDB, for PostgreSQL, and for Oracle, where a change never
-keeps others from reading. MariaDB copies tables without
+For MySQL and MariaDB with InnoDB, for PostgreSQL, for SQL Server, and for Oracle, where a
+change never keeps others from reading. The rules for SQL Server are those of the Enterprise
+Edition. Others also write a new `NOT NULL` column with a default to every row, and have no
+`ONLINE`. MariaDB copies tables without
 blocking writes from 11.2 on, so the version in the dump counts. The lengths of locks
 are not known without the number of rows, so the check fails only with `--strict`.
 
@@ -410,7 +412,7 @@ Query files and the JSON output are described in [docs/queries.md](docs/queries.
 - Schemas given as migrations of SQL Server, SQLite and Oracle, or in a form other than
   SQL. Run them against an empty database and dump the result.
 - The extra cost of a lookup that has to try every partition.
-- Migrations of SQL Server and SQLite.
+- Migrations of SQLite, which lets nobody else write during any of them.
 
 ## Tests
 
