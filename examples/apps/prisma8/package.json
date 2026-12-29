@@ -2,5 +2,5 @@
   "scripts": { "start": "node app.js" },
   "dependencies": {
     "@prisma/orm-family-sql": "8.0.1", "@prisma/orm-framework": "8.0.1", "@prisma/orm-postgres": "8.0.1",
-    "@prisma/orm-target-postgres": "8.0.1", "@prisma/orm-toolchain": "8.0.1", "@types/pg": "8.20.0",
-    "pg": "8.23.1", "prisma": "8.0.1", "temporal-polyfill": "1.0.9", "typescript": "5.9.3" } }
+    "@prisma/orm-target-postgres": "8.0.1", "@prisma/orm-toolchain": "8.0.1", "@types/pg": "8.23.1",
+    "pg": "8.23.1", "prisma": "8.0.1", "temporal-polyfill": "1.0.9", "typescript": "7.1.2" } }
