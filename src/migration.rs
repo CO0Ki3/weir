@@ -1909,8 +1909,9 @@ impl Known for Migrations<'_> {
         }
     }
 
-    fn has_primary_key(&self, table: &str) -> bool {
-        self.called(table).any(|t| t.primary().is_some())
+    fn primary_key(&self, table: &str) -> Option<String> {
+        let key = self.called(table).find_map(|t| t.primary());
+        key.map(|i| i.name.clone())
     }
 
     /// A dump does not keep their names here, and dropping them blocks nothing.

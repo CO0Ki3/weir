@@ -29,7 +29,8 @@ WHOLE = ["mysql", "mariadb", "postgresql"]
 TYPES = ["int", "INT", "integer", "bigint", "BIGINT", "bigint(20)", "smallint", "tinyint(1)", "tinyint", "boolean", "BOOLEAN", "bit", "bit(1)", "varchar(50)", "VARCHAR(80)",
          "varchar2(30)", "nvarchar(40)", "char(10)", "text", "clob", "CLOB", "longtext", "mediumtext", "blob", "longblob", "binary(16)", "varbinary(20)", "decimal(10,2)",
          "decimal(12, 4)", "numeric(10,2)", "number(10)", "number(12,2)", "double", "float", "date", "datetime", "datetime(6)", "timestamp", "timestamp(3)", "time",
-         "timestamp with time zone", "uuid", "java.sql.Types.VARCHAR(30)", "java.sql.Types.BIGINT", "int(11)", "currency", "double precision", "character varying(20)", "json"]
+         "timestamp with time zone", "uuid", "java.sql.Types.VARCHAR(30)", "java.sql.Types.BIGINT", "int(11)", "currency", "double precision", "character varying(20)", "json",
+         "varchar(60) NOT NULL", "varchar(40) COLLATE utf8mb4_bin", "int unsigned", "text NOT NULL", "datetime NOT NULL", "bpchar(3)", "LONGVARCHAR"]
 WORDS = ["a", "b", "c", "d", "e", "f", "userName", "order", "group", "created_at"]
 
 
@@ -82,7 +83,7 @@ def yaml(data, depth=0):
 
 def scalar(v):
     if isinstance(v, bool):
-        return "true" if v else "false"
+        return pick(["true", "yes", "on"]) if v else pick(["false", "no", "off"])
     if isinstance(v, int) or not re.fullmatch(r"[A-Za-z][\w ()]*", str(v)) or v in ("null", "true", "false", "yes", "no"):
         return json.dumps(v)
     return pick([str(v), json.dumps(v), f"'{v}'"])

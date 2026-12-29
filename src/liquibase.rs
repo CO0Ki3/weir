@@ -3,8 +3,8 @@
 //! and the default. Each statement stands on the line of its change, so that problems
 //! point to the changelog.
 
-use crate::changelog::{ChangeSet, Element, is_for};
-use crate::chunk::terminated;
+use crate::changelog::{ChangeSet, Element, is_for, is_no, is_yes};
+use crate::chunk::{split_statements, terminated};
 use crate::rules::{Engine, Rules};
 
 /// What a precondition can ask about the schema so far.
@@ -14,7 +14,8 @@ pub trait Known {
     fn has_column(&self, table: &str, column: &str) -> bool;
     /// Whether there is an index, a key or a constraint of this name.
     fn has_key(&self, table: Option<&str>, name: &str) -> bool;
-    fn has_primary_key(&self, table: &str) -> bool;
+    /// The name of the primary key, if the table has one.
+    fn primary_key(&self, table: &str) -> Option<String>;
     fn foreign_keys(&self, table: &str) -> Vec<String>;
 }
 
@@ -22,52 +23,77 @@ struct Writer<'a> {
     rules: &'static Rules,
     set: &'a ChangeSet,
     known: &'a dyn Known,
+    /// Statements with their line.
     out: Vec<(u64, String)>,
+    /// The file that they come from, if it is not that of the change set.
+    file: Option<String>,
 }
 
 type Done = Result<(), String>;
 
 impl ChangeSet {
-    /// The SQL of this change set, or nothing if its preconditions keep it from running.
-    /// `assumed` gets those that only a server could answer and that count as met.
-    pub fn sql(
-        &self,
-        rules: &'static Rules,
-        known: &dyn Known,
-        assumed: &mut Vec<String>,
-    ) -> Result<String, String> {
-        let fail = |line: u64, e: String| format!("{}: line {line}: {e}", self.file);
-        let mut writer = Writer {
+    fn fail(&self, line: u64, e: String) -> String {
+        format!("{}: line {line}: {e}", self.file)
+    }
+
+    fn writer<'a>(&'a self, rules: &'static Rules, known: &'a dyn Known) -> Writer<'a> {
+        Writer {
             rules,
             set: self,
             known,
             out: vec![],
+            file: None,
+        }
+    }
+
+    /// Whether the preconditions let it run. `assumed` gets those that only a server
+    /// could answer and that count as met.
+    pub fn starts(
+        &self,
+        rules: &'static Rules,
+        known: &dyn Known,
+        assumed: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let Some(conditions) = &self.preconditions else {
+            return Ok(true);
         };
-        if let Some(conditions) = &self.preconditions {
-            match writer.all_hold(conditions) {
-                Some(true) => {}
-                None => assumed.push(format!(
+        match self.writer(rules, known).all_hold(conditions) {
+            Some(true) => return Ok(true),
+            None => {
+                assumed.push(format!(
                     "{}: line {}: taken as met, since only a server can tell",
                     self.file, conditions.line
-                )),
-                Some(false) => {
-                    let then = conditions.get("onFail").unwrap_or("HALT").to_uppercase();
-                    match then.as_str() {
-                        "MARK_RAN" | "CONTINUE" => return Ok(String::new()),
-                        "WARN" => {}
-                        _ => {
-                            let why = "the preconditions do not hold, and that stops Liquibase";
-                            return Err(fail(conditions.line, why.into()));
-                        }
-                    }
-                }
+                ));
+                return Ok(true);
+            }
+            Some(false) => {}
+        }
+        let then = conditions.get("onFail").unwrap_or("HALT").to_uppercase();
+        match then.as_str() {
+            "MARK_RAN" | "CONTINUE" => Ok(false),
+            "WARN" => Ok(true),
+            _ => {
+                let why = "the preconditions do not hold, and that stops Liquibase";
+                Err(self.fail(conditions.line, why.into()))
             }
         }
-        for change in &self.changes {
-            writer.change(change).map_err(|e| fail(change.line, e))?;
-        }
-        writer.modify().map_err(|e| fail(self.line, e))?;
-        Ok(placed(&writer.out))
+    }
+
+    /// The SQL of one of its changes, and the file that the lines are of. `known` is what
+    /// the changes before it have led to.
+    pub fn sql(
+        &self,
+        change: &Element,
+        rules: &'static Rules,
+        known: &dyn Known,
+    ) -> Result<(String, String), String> {
+        let mut writer = self.writer(rules, known);
+        writer
+            .change(change)
+            .map_err(|e| self.fail(change.line, e))?;
+        writer.modify().map_err(|e| self.fail(self.line, e))?;
+        let file = writer.file.unwrap_or(self.file.clone());
+        Ok((file, placed(&writer.out)))
     }
 }
 
@@ -102,6 +128,36 @@ impl Writer<'_> {
     }
 
     fn quoted(&self, name: &str) -> String {
+        // `modifySql` looks for the text of Liquibase, which only quotes where it has to.
+        let words = [
+            "order",
+            "group",
+            "user",
+            "key",
+            "index",
+            "table",
+            "column",
+            "select",
+            "from",
+            "where",
+            "default",
+            "check",
+            "references",
+            "to",
+            "desc",
+            "limit",
+            "values",
+            "primary",
+            "unique",
+            "condition",
+            "rank",
+        ];
+        let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && !words.contains(&name.to_lowercase().as_str());
+        if !self.set.modify.is_empty() && plain {
+            return name.to_string();
+        }
         match self.engine() {
             Engine::MySql | Engine::MariaDb => format!("`{name}`"),
             Engine::SqlServer => format!("[{name}]"),
@@ -200,7 +256,7 @@ impl Writer<'_> {
                 Some(self.known.has_key(get("tableName"), get("constraintName")?))
             }
             "primaryKeyExists" => match (get("tableName"), get("primaryKeyName")) {
-                (Some(table), _) => Some(self.known.has_primary_key(table)),
+                (Some(table), _) => Some(self.known.primary_key(table).is_some()),
                 (None, name) => Some(self.known.has_key(None, name?)),
             },
             _ => None,
@@ -217,7 +273,7 @@ impl Writer<'_> {
     fn default(&self, column: &Element) -> Option<String> {
         let is_text = |v: &str| format!("'{}'", v.replace('\'', "''"));
         let boolean = |v: &str| {
-            let on = matches!(v.to_lowercase().as_str(), "true" | "1" | "t" | "yes" | "y");
+            let on = is_yes(v);
             match (self.engine(), on) {
                 (Engine::PostgreSql, true) => "TRUE",
                 (Engine::PostgreSql, false) => "FALSE",
@@ -232,7 +288,10 @@ impl Writer<'_> {
             own.map(|(_, v)| v.as_str())
         };
         if let Some(value) = raw("defaultValueComputed") {
-            return Some(value.to_string());
+            // The others have no `ON UPDATE CURRENT_TIMESTAMP`.
+            let own = value.to_uppercase().find(" ON UPDATE ");
+            let end = own.filter(|_| !self.mysql()).unwrap_or(value.len());
+            return Some(value[..end].to_string());
         }
         if let Some(value) = raw("defaultValueNumeric") {
             return Some(value.to_string());
@@ -396,13 +455,28 @@ impl Writer<'_> {
                     .get("clustered")
                     .filter(|_| self.engine() == Engine::SqlServer);
                 let clustered = match clustered {
-                    Some(c) if c.eq_ignore_ascii_case("false") => " NONCLUSTERED",
+                    Some(c) if is_no(c) => " NONCLUSTERED",
                     Some(_) => " CLUSTERED",
                     None => "",
                 };
+                let index = change.get("forIndexName").map(|n| self.quoted(n));
+                let rest = match (index, self.engine()) {
+                    (Some(index), Engine::PostgreSql) if kind == "UNIQUE" => {
+                        format!(" USING INDEX {index}")
+                    }
+                    (Some(index), Engine::Oracle) => format!(" ({columns}) USING INDEX {index}"),
+                    _ => format!(" ({columns})"),
+                };
+                let state = match self.engine() {
+                    Engine::Oracle if change.is("disabled") => " DISABLE",
+                    Engine::Oracle if change.get("validate").is_some_and(is_no) => {
+                        " ENABLE NOVALIDATE"
+                    }
+                    _ => "",
+                };
                 self.add(
                     line,
-                    format!("ALTER TABLE {table} ADD {name}{kind}{clustered} ({columns})"),
+                    format!("ALTER TABLE {table} ADD {name}{kind}{clustered}{rest}{state}"),
                 );
                 Ok(())
             }
@@ -418,6 +492,8 @@ impl Writer<'_> {
                             Engine::PostgreSql => format!("{plain}_pkey"),
                             _ => format!("PK_{}", plain.to_uppercase()),
                         };
+                        // Liquibase asks the server for a name that is not given.
+                        let own = self.known.primary_key(plain).unwrap_or(own);
                         let name = self.quoted(name.unwrap_or(&own));
                         format!("ALTER TABLE {table} DROP CONSTRAINT {name}")
                     }
@@ -573,7 +649,9 @@ impl Writer<'_> {
                 Ok(())
             }
             "createView" => {
-                let query = change.get("selectQuery").unwrap_or(change.text.trim());
+                let file = change.child("sql").map(|c| c.text.trim());
+                let query = change.get("selectQuery").or(file);
+                let query = query.unwrap_or(change.text.trim());
                 if change.is("fullDefinition") {
                     let line = change.text_line.max(line);
                     self.add(line, query);
@@ -591,6 +669,15 @@ impl Writer<'_> {
             "dropView" => {
                 let name = self.named(change, "viewName", "schemaName")?;
                 self.add(line, format!("DROP VIEW {name}"));
+                Ok(())
+            }
+            "renameView" => {
+                let old = self.named(change, "oldViewName", "schemaName")?;
+                let new = need(change, "newViewName")?;
+                if self.engine() != Engine::SqlServer {
+                    let new = self.quoted(new);
+                    self.add(line, format!("ALTER VIEW {old} RENAME TO {new}"));
+                }
                 Ok(())
             }
             "addLookupTable" => self.add_lookup_table(change),
@@ -650,7 +737,8 @@ impl Writer<'_> {
             }
             "sqlFile" => {
                 let text = change.child("sql").ok_or("the file was not read")?;
-                self.script(&text.text, line, change.get("endDelimiter"));
+                self.file = text.get("file").map(String::from);
+                self.script(&text.text, 1, change.get("endDelimiter"));
                 Ok(())
             }
             "createProcedure" | "createFunction" | "createTrigger" | "createPackage"
@@ -700,8 +788,7 @@ impl Writer<'_> {
             let get = |n: &str| constraints.and_then(|c| c.get(n));
             let is = |n: &str| constraints.is_some_and(|c| c.is(n));
             let primary = is("primaryKey");
-            let required =
-                primary || get("nullable").is_some_and(|n| n.eq_ignore_ascii_case("false"));
+            let required = primary || get("nullable").is_some_and(is_no);
             lines.push(self.definition(column, required)?);
             if primary {
                 key.push(self.quoted(name));
@@ -818,7 +905,7 @@ impl Writer<'_> {
             let constraints = column.child("constraints");
             let get = |n: &str| constraints.and_then(|c| c.get(n));
             let is = |n: &str| constraints.is_some_and(|c| c.is(n));
-            let required = get("nullable").is_some_and(|n| n.eq_ignore_ascii_case("false"));
+            let required = get("nullable").is_some_and(is_no);
             let value = column
                 .attributes
                 .iter()
@@ -888,7 +975,7 @@ impl Writer<'_> {
         let sql = match self.engine() {
             Engine::PostgreSql => format!("ALTER TABLE {table} ALTER COLUMN {column} SET NOT NULL"),
             Engine::Oracle => {
-                let later = validate.is_some_and(|v| v.eq_ignore_ascii_case("false"));
+                let later = validate.is_some_and(is_no);
                 let later = if later { " NOVALIDATE" } else { "" };
                 format!("ALTER TABLE {table} MODIFY {column} NOT NULL{later}")
             }
@@ -938,7 +1025,7 @@ impl Writer<'_> {
         let columns = columns?.join(", ");
         self.add(
             change.line,
-            format!("CREATE {unique}{clustered}INDEX {name} ON {table} ({columns})"),
+            format!("CREATE {unique}{clustered}INDEX {name} ON {table}({columns})"),
         );
         Ok(())
     }
@@ -955,11 +1042,11 @@ impl Writer<'_> {
         let delete = action("onDelete").filter(|a| {
             a != "RESTRICT" || !matches!(self.engine(), Engine::Oracle | Engine::SqlServer)
         });
+        let cascade = change.is("deleteCascade").then(|| "CASCADE".to_string());
+        let delete = delete.or(cascade);
         let update = update.map_or(String::new(), |a| format!(" ON UPDATE {a}"));
         let delete = delete.map_or(String::new(), |a| format!(" ON DELETE {a}"));
-        let unchecked = change
-            .get("validate")
-            .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+        let unchecked = change.get("validate").is_some_and(is_no);
         let later = match (unchecked, self.engine()) {
             (true, Engine::PostgreSql) => " NOT VALID",
             (true, Engine::Oracle) => " ENABLE NOVALIDATE",
@@ -1002,32 +1089,53 @@ impl Writer<'_> {
 
     /// SQL as it stands in the changelog, which can end statements in its own way.
     fn script(&mut self, text: &str, line: u64, delimiter: Option<&str>) {
-        let delimiter = delimiter.map(|d| {
-            d.replace("\\n", "\n")
-                .replace("\\r", "")
-                .replace("\\s*", "")
+        // MySQL takes `--x` for no comment, unlike Liquibase.
+        let spaced = self.mysql().then(|| spaced_comments(text));
+        let text = spaced.as_deref().unwrap_or(text);
+        // It can be a pattern with several ways to end: `\n/\s*\n|\n/\s*$`.
+        let marks = delimiter.map_or(vec![], |d| {
+            let ways = d.split('|').map(|way| {
+                let alone = way.starts_with("\\n") || way.starts_with('\n');
+                let mut mark = way.to_string();
+                for part in [
+                    "\\r?", "\\r", "\\n", "\\s*", "\\s+", "\\s", "(?m)", "(?i)", "^", "$",
+                ] {
+                    mark = mark.replace(part, "");
+                }
+                (mark.trim().to_string(), alone)
+            });
+            let ways = ways.filter(|(m, _)| !m.is_empty() && m != ";");
+            ways.collect::<Vec<_>>()
         });
-        let delimiter = delimiter.filter(|d| !d.trim().is_empty() && d.trim() != ";");
-        let Some(delimiter) = delimiter else {
-            if !text.trim().is_empty() {
-                self.add(line, text.trim_end().trim_end_matches(';'));
+        if marks.is_empty() {
+            if text.trim().is_empty() {
+                return;
             }
+            if self.set.modify.is_empty() {
+                self.add(line, text.trim_end().trim_end_matches(';'));
+                return;
+            }
+            // Each statement is edited on its own.
+            let chunks = split_statements(text, self.rules).unwrap_or_default();
+            chunks
+                .iter()
+                .for_each(|c| self.add(line + c.line - 1, c.text()));
             return;
-        };
-        let mark = delimiter.trim();
+        }
         let mut part = String::new();
         let (mut start, mut at) = (line, line);
         let mut parts = vec![];
         for l in text.lines() {
             let own = l.trim_end();
-            // `GO` stands alone, and `//` can follow the statement.
-            let word = mark.chars().all(char::is_alphanumeric);
-            let ends = match word {
-                true => own.trim().eq_ignore_ascii_case(mark),
-                false => own.ends_with(mark),
-            };
+            // `GO` stands alone, and `//` can follow the statement. `*/` ends a comment.
+            let end = marks.iter().find(|(mark, alone)| {
+                match *alone || mark.chars().all(char::is_alphanumeric) {
+                    true => own.trim().eq_ignore_ascii_case(mark),
+                    false => own.ends_with(mark.as_str()) && !(mark == "/" && own.ends_with("*/")),
+                }
+            });
             at += 1;
-            if ends {
+            if let Some((mark, _)) = end {
                 part.push_str(&own[..own.len() - mark.len()]);
                 parts.push((start, std::mem::take(&mut part)));
                 start = at;
@@ -1048,13 +1156,10 @@ impl Writer<'_> {
     fn modify(&mut self) -> Done {
         let set = self.set;
         for change in &set.modify {
-            if change
-                .get("dbms")
-                .is_some_and(|d| !is_for(d, self.engine()))
-            {
-                continue;
-            }
-            for edit in &change.children {
+            // YAML has what a block is for as elements, too.
+            let about = ["dbms", "context", "contextFilter", "applyToRollback"];
+            let edits = change.children.iter();
+            for edit in edits.filter(|e| !about.contains(&e.name.as_str())) {
                 let raw = |name: &str| {
                     let own = edit.attributes.iter().find(|(n, _)| n == name);
                     own.map_or("", |(_, v)| v.as_str())
@@ -1084,10 +1189,134 @@ fn base(written: &str) -> String {
     written[..end.unwrap_or(written.len())].to_lowercase()
 }
 
-/// How Liquibase writes a type for a database.
+/// Puts a space behind each `--` that starts a comment.
+fn spaced_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quote = None;
+    let mut rest = text.chars().peekable();
+    while let Some(c) = rest.next() {
+        out.push(c);
+        match quote {
+            Some(q) if q == c => quote = None,
+            Some(_) => {}
+            None if ['\'', '"', '`'].contains(&c) => quote = Some(c),
+            None if c == '-' && rest.peek() == Some(&'-') => {
+                rest.next();
+                out.push_str("- ");
+                // Quotes in a comment open nothing.
+                while let Some(c) = rest.next_if(|c| *c != '\n') {
+                    out.push(c);
+                }
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// A type as Liquibase writes it for a database. What follows the type, such as NOT NULL
+/// or a collation, stays with some and is lost with others.
 fn data_type(written: &str, engine: Engine) -> String {
-    use Engine::{MySql, Oracle, PostgreSql, SqlServer};
     let written = written.trim().trim_start_matches("java.sql.Types.");
+    let lower = written.to_lowercase();
+    let two = ["character varying", "double precision"];
+    let two = two.iter().find(|t| lower.starts_with(**t));
+    let mut end = two.map_or(base(written).len(), |t| t.len());
+    let open = end + written[end..].len() - written[end..].trim_start().len();
+    if written[open..].starts_with('(') {
+        end = written[open..]
+            .find(')')
+            .map_or(written.len(), |i| open + i + 1);
+    }
+    for zone in ["with time zone", "without time zone"] {
+        if lower[end..].trim_start().starts_with(zone) {
+            end = lower[end..].find(zone).unwrap_or(0) + end + zone.len();
+        }
+    }
+    let (head, rest) = (&written[..end], written[end..].trim());
+    let kind = known_type(head, engine);
+    if rest.is_empty() {
+        return kind;
+    }
+    let name = base(written);
+    let name = name.as_str();
+    let text = ["varchar", "varchar2", "char", "character", "bpchar"].contains(&name);
+    let whole = ["bigint", "int8", "mediumint"].contains(&name);
+    let number = ["decimal", "float"].contains(&name);
+    let small = ["int", "integer", "int4", "smallint", "int2", "tinyint"].contains(&name);
+    let known = text
+        || whole
+        || number
+        || small
+        || [
+            "double",
+            "real",
+            "number",
+            "numeric",
+            "currency",
+            "money",
+            "boolean",
+            "bool",
+            "bit",
+            "nvarchar",
+            "nvarchar2",
+            "tinytext",
+            "text",
+            "mediumtext",
+            "longtext",
+            "clob",
+            "nclob",
+            "ntext",
+            "longvarchar",
+            "blob",
+            "tinyblob",
+            "mediumblob",
+            "longblob",
+            "image",
+            "longvarbinary",
+            "binary",
+            "varbinary",
+            "uuid",
+            "uniqueidentifier",
+            "datetime",
+            "datetime2",
+            "smalldatetime",
+            "date",
+            "time",
+            "timestamp",
+            "timestamptz",
+            "xml",
+        ]
+        .contains(&name);
+    let stays = match engine {
+        // Unknown types keep all, except on Oracle.
+        Engine::Oracle => number || ["char", "timestamp"].contains(&name),
+        _ if !known => true,
+        Engine::PostgreSql => {
+            text || whole || number || ["boolean", "bool", "timestamp"].contains(&name)
+        }
+        Engine::SqlServer => text || ["nvarchar", "nvarchar2", "text"].contains(&name),
+        _ if name == "double" && two.is_none() => {
+            return match rest.to_lowercase().contains("unsigned") {
+                true => kind + " UNSIGNED",
+                false => kind,
+            };
+        }
+        _ => {
+            text || whole
+                || number
+                || small
+                || ["nvarchar", "nvarchar2", "double", "timestamp"].contains(&name)
+        }
+    };
+    match stays {
+        true => format!("{kind} {rest}"),
+        false => kind,
+    }
+}
+
+fn known_type(written: &str, engine: Engine) -> String {
+    use Engine::{MySql, Oracle, PostgreSql, SqlServer};
     let lower = written.to_lowercase();
     let mut name = base(written);
     let size = written.find('(').and_then(|open| {
@@ -1101,7 +1330,6 @@ fn data_type(written: &str, engine: Engine) -> String {
     } else if lower.starts_with("double precision") {
         name = "double".into();
     }
-    let unsigned = lower.contains("unsigned");
     let zone = lower.contains("with time zone") || name == "timestamptz";
     let mysql = matches!(engine, MySql | Engine::MariaDb);
     // One spelling for each of the five: MySQL, PostgreSQL, Oracle, SQL Server, and SQLite,
@@ -1121,21 +1349,21 @@ fn data_type(written: &str, engine: Engine) -> String {
                 true => "MEDIUMINT".into(),
                 false => pick("INT", "INTEGER", "INTEGER", "int"),
             };
-            return kind + if unsigned && mysql { " unsigned" } else { "" };
+            return kind;
         }
         "mediumint" => "MEDIUMINT".into(),
         "bigint" | "int8" => {
             let kind = pick("BIGINT", "BIGINT", "NUMBER(38, 0)", "bigint");
-            return kind + if unsigned && mysql { " unsigned" } else { "" };
+            return kind;
         }
         "smallint" | "int2" => {
             let kind = pick("SMALLINT", "SMALLINT", "NUMBER(5)", "smallint");
-            return kind + if unsigned && mysql { " unsigned" } else { "" };
+            return kind;
         }
         "tinyint" => {
             let kind = pick("TINYINT", "SMALLINT", "NUMBER(3)", "tinyint");
             let kind = if mysql { kind + &size } else { kind };
-            return kind + if unsigned && mysql { " unsigned" } else { "" };
+            return kind;
         }
         "serial" | "bigserial" | "smallserial" => {
             let whole = match name.as_str() {
@@ -1178,7 +1406,8 @@ fn data_type(written: &str, engine: Engine) -> String {
             pick("VARCHAR", "VARCHAR", "VARCHAR2", "varchar")
         }
         "nvarchar" | "nvarchar2" => pick("NVARCHAR", "VARCHAR", "NVARCHAR2", "nvarchar"),
-        "text" | "tinytext" | "mediumtext" | "longtext" | "clob" | "nclob" | "ntext" => {
+        "text" | "tinytext" | "mediumtext" | "longtext" | "clob" | "nclob" | "ntext"
+        | "longvarchar" => {
             let wide = name.starts_with('n');
             return match engine {
                 PostgreSql => "TEXT".into(),
@@ -1187,13 +1416,13 @@ fn data_type(written: &str, engine: Engine) -> String {
                 SqlServer if wide => "nvarchar(MAX)".into(),
                 SqlServer => "varchar(MAX)".into(),
                 _ if name == "nclob" => "LONGTEXT CHARACTER SET utf8".into(),
-                _ if name == "clob" || name == "ntext" => "LONGTEXT".into(),
+                _ if ["clob", "ntext", "longvarchar"].contains(&name.as_str()) => "LONGTEXT".into(),
                 _ => name.to_uppercase(),
             };
         }
-        "blob" | "longblob" | "mediumblob" | "tinyblob" | "image" => {
+        "blob" | "longblob" | "mediumblob" | "tinyblob" | "image" | "longvarbinary" => {
             let own = match name.as_str() {
-                "image" => "LONGBLOB".to_string(),
+                "image" | "longvarbinary" => "LONGBLOB".to_string(),
                 other => other.to_uppercase(),
             };
             let postgres = if name == "blob" { "OID" } else { "BYTEA" };
@@ -1240,6 +1469,7 @@ fn data_type(written: &str, engine: Engine) -> String {
                 _ => "time".into(),
             };
         }
+        "char" | "character" | "bpchar" => pick("CHAR", "CHAR", "CHAR", "char"),
         "xml" => return pick("LONGTEXT", "XML", "XMLTYPE", "xml"),
         "float" if engine == SqlServer && size.is_empty() => return "float(53)".into(),
         "real" if engine == Oracle => return "FLOAT".into(),

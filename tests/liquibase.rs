@@ -59,10 +59,13 @@ fn read(
     let mut replay = Replay::new(rules)?;
     let mut assumed = vec![];
     for set in changelog::read(&folder.0.join(file), rules, &contexts)? {
-        let sql = set.sql(rules, &replay, &mut assumed)?;
-        replay
-            .read(&sql)
-            .map_err(|e| format!("{}: {e}", set.file))?;
+        if !set.starts(rules, &replay, &mut assumed)? {
+            continue;
+        }
+        for change in &set.changes {
+            let (file, sql) = set.sql(change, rules, &replay)?;
+            replay.read(&sql).map_err(|e| format!("{file}: {e}"))?;
+        }
     }
     Ok((Catalog::read(&replay.script(), rules)?, assumed))
 }
@@ -416,5 +419,426 @@ fn json_is_the_same_as_yaml() {
     assert_eq!(
         keys.into_iter().collect::<Vec<_>>(),
         [(&"t".to_string(), true)]
+    );
+}
+
+/// Runs `weir migration` with an old changelog, and returns where problems are.
+fn new_problems(
+    old: &[(&str, &str)],
+    new: &[(&str, &str)],
+    arguments: &[&str],
+) -> (Vec<String>, String) {
+    let file = new[0].0;
+    let old: Vec<(String, &str)> = old.iter().map(|(n, t)| (format!("old/{n}"), *t)).collect();
+    let mut files: Vec<(&str, &str)> = old.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+    files.extend(new);
+    let folder = Folder::new(&files);
+    let done = Command::new(env!("CARGO_BIN_EXE_weir"))
+        .args(["migration", "--schema", &format!("old/{file}"), file])
+        .args(arguments)
+        .current_dir(&folder.0)
+        .output()
+        .unwrap();
+    let out = String::from_utf8(done.stdout).unwrap();
+    let places = out
+        .lines()
+        .filter(|l| l.contains(".sql:") || l.contains(".xml:"));
+    (
+        places.map(String::from).collect(),
+        String::from_utf8(done.stderr).unwrap(),
+    )
+}
+
+const LONGER: &str = "alter table t modify a varchar(300)";
+
+/// `generateChangeLog` writes authors such as `kim (generated)`.
+#[test]
+fn authors_can_have_spaces() {
+    let first = "-- liquibase formatted sql\n-- changeset kim (generated):1700000000000-1\ncreate table t (id int, a varchar(20));\n";
+    let more = format!(
+        "{first}-- changeset kim (generated):1700000000001-1 dbms:mysql\n{LONGER};\n-- changeset kim (generated):3 dbms:oracle\ndrop table t;\n"
+    );
+    let (places, _) = new_problems(&[("log.sql", first)], &[("log.sql", &more)], &[]);
+    assert_eq!(places, ["log.sql:5"]);
+}
+
+#[test]
+fn some_change_sets_run_again() {
+    let start = set("1", "", "<sql>create table t (id int, a varchar(20))</sql>");
+    let log = |more: &str, sql: &str| {
+        xml(&(start.clone() + &set("2", more, &format!("<sql>{sql}</sql>"))))
+    };
+    let run = |more: &str, old: &str, new: &str| {
+        new_problems(
+            &[("log.xml", &log(more, old))],
+            &[("log.xml", &log(more, new))],
+            &[],
+        )
+    };
+    assert_eq!(
+        run("runOnChange=\"true\"", "select 1", LONGER).0,
+        ["log.xml:4"]
+    );
+    assert!(run("runOnChange=\"true\"", LONGER, LONGER).0.is_empty());
+    assert_eq!(
+        run(
+            "runAlways=\"true\"",
+            "update t set id = 1",
+            "update t set id = 1"
+        )
+        .0,
+        ["log.xml:4"]
+    );
+    let (places, said) = run("", "select 1", LONGER);
+    assert!(
+        places.is_empty() && said.contains("log.xml: line 4: this change set ran before"),
+        "{said}"
+    );
+}
+
+/// The path of a file on the class path does not depend on where the project is.
+#[test]
+fn files_beside_the_changelog_keep_their_name() {
+    let log = xml(
+        "<include file=\"common/c.xml\"/><include file=\"../up/d.xml\" relativeToChangelogFile=\"true\"/>",
+    );
+    let table = |name: &str| {
+        xml(&set(
+            name,
+            "",
+            &format!(
+                "<sql>create table {name} (id int, a varchar(20)); create index i_{name} on {name} (id)</sql>"
+            ),
+        ))
+    };
+    let (c, d) = (table("c"), table("d"));
+    let files = [
+        ("res/db/log.xml", log.as_str()),
+        ("res/common/c.xml", &c),
+        ("res/up/d.xml", &d),
+    ];
+    assert!(new_problems(&files, &files, &[]).0.is_empty());
+    let moved = xml("<include file=\"new/c.xml\" logicalFilePath=\"common/c.xml\"/>");
+    let old = xml("<include file=\"common/c.xml\"/>");
+    let (places, _) = new_problems(
+        &[("log.xml", &old), ("common/c.xml", &c)],
+        &[("log.xml", &moved), ("new/c.xml", &c)],
+        &[],
+    );
+    assert!(places.is_empty(), "{places:?}");
+}
+
+#[test]
+fn problems_in_a_file_of_sql_are_there() {
+    let start = set("1", "", "<sql>create table t (id int, a varchar(20))</sql>");
+    let more = start.clone() + &set("2", "", "<sqlFile path=\"s.sql\"/>");
+    let sql = format!("-- one\n\n\nselect 1;\n{LONGER};\n");
+    let (places, _) = new_problems(
+        &[("log.xml", &xml(&start))],
+        &[("log.xml", &xml(&more)), ("s.sql", &sql)],
+        &[],
+    );
+    assert_eq!(places, ["./s.sql:5"]);
+}
+
+fn column(log: &str, file: &str, rules: &'static Rules, name: &str) -> weir::catalog::Column {
+    let (catalog, _) = read(&Folder::new(&[(file, log)]), file, rules, &[]).unwrap();
+    catalog.table("t").unwrap().column(name).unwrap().clone()
+}
+
+#[test]
+fn yes_and_no_have_many_forms() {
+    let yaml = "databaseChangeLog:
+  - changeSet:
+      id: 1
+      author: a
+      changes:
+        - createTable:
+            tableName: t
+            columns:
+              - column: { name: a, type: int, autoIncrement: yes, constraints: { primaryKey: yes, nullable: no } }
+              - column: { name: c, type: int, constraints: { nullable: off, unique: on } }
+";
+    let folder = Folder::new(&[("log.yaml", yaml)]);
+    let (catalog, _) = read(&folder, "log.yaml", &MYSQL, &[]).unwrap();
+    let table = catalog.table("t").unwrap();
+    assert!(table.columns.iter().all(|c| !c.nullable) && table.columns[0].auto_increment);
+    assert_eq!(table.indexes.iter().filter(|i| i.unique).count(), 2);
+    let log = xml(&set(
+        "1",
+        "",
+        "<createTable tableName=\"t\"><column name=\"a\" type=\"int\"><constraints nullable=\"0\"/></column></createTable>",
+    ));
+    assert!(!column(&log, "log.xml", &MYSQL, "a").nullable);
+}
+
+/// People write NOT NULL behind the type, because it is lost otherwise.
+#[test]
+fn what_follows_a_type_stays_with_some() {
+    let log = |kind: &str| {
+        let table =
+            "<createTable tableName=\"t\"><column name=\"a\" type=\"varchar(20)\"/></createTable>";
+        xml(&set(
+            "1",
+            "",
+            &format!(
+                "{table}<modifyDataType tableName=\"t\" columnName=\"a\" newDataType=\"{kind}\"/>"
+            ),
+        ))
+    };
+    let of = |kind: &str| column(&log(kind), "log.xml", &MYSQL, "a");
+    assert!(!of("varchar(40) NOT NULL").nullable);
+    assert_eq!(
+        of("varchar(40) COLLATE utf8mb4_bin").collation(),
+        Some("utf8mb4_bin")
+    );
+    assert_eq!(of("int unsigned").data_type, "int unsigned");
+    // Liquibase drops it here.
+    assert!(of("datetime(6) NOT NULL").nullable);
+    assert_eq!(
+        column(&log("bpchar(3)"), "log.xml", &POSTGRESQL, "a").data_type,
+        "character(3)"
+    );
+}
+
+#[test]
+fn edits_find_the_text_of_liquibase() {
+    let changes = |edit: &str| {
+        let table = "<createTable tableName=\"t\"><column name=\"a\" type=\"clob\"/><column name=\"n\" type=\"int\"/></createTable>
+            <createIndex tableName=\"t\" indexName=\"i\"><column name=\"n\"/></createIndex>";
+        xml(&set("1", "", &format!("{table}{edit}")))
+    };
+    let edit = "<modifySql><replace replace=\"a LONGTEXT\" with=\"a JSON\"/><replace replace=\"t(n)\" with=\"t(n, a)\"/></modifySql>";
+    let folder = Folder::new(&[("log.xml", &changes(edit))]);
+    let (catalog, _) = read(&folder, "log.xml", &MYSQL, &[]).unwrap();
+    let table = catalog.table("t").unwrap();
+    assert_eq!(table.column("a").unwrap().data_type, "json");
+    assert_eq!(table.indexes[0].parts.len(), 2);
+    let edit = "<modifySql context=\"prod\"><replace replace=\"INT\" with=\"BIGINT\"/></modifySql>";
+    let kind = |contexts: &[&str]| {
+        let folder = Folder::new(&[("log.xml", &changes(edit))]);
+        let (catalog, _) = read(&folder, "log.xml", &MYSQL, contexts).unwrap();
+        catalog
+            .table("t")
+            .unwrap()
+            .column("n")
+            .unwrap()
+            .data_type
+            .clone()
+    };
+    assert_eq!(
+        (kind(&["test"]), kind(&["prod"])),
+        ("int".into(), "bigint".into())
+    );
+}
+
+#[test]
+fn a_whole_changelog_can_have_a_context() {
+    let log = xml(&set("1", "", &table("t"))).replace(
+        "<databaseChangeLog",
+        "<databaseChangeLog contextFilter=\"prod\"",
+    );
+    let files = [("log.xml", log.as_str())];
+    assert!(tables(&files, &MYSQL, &["test"]).is_empty());
+    assert_eq!(tables(&files, &MYSQL, &["prod"]), ["t"]);
+    let needed = xml(&set("1", "context=\"@test\"", &table("t")));
+    let files = [("log.xml", needed.as_str())];
+    assert!(tables(&files, &MYSQL, &[]).is_empty());
+    assert_eq!(tables(&files, &MYSQL, &["test"]), ["t"]);
+}
+
+#[test]
+fn a_key_can_take_an_index_that_is_there() {
+    let start = "<createTable tableName=\"t\"><column name=\"a\" type=\"int\"/></createTable><createIndex tableName=\"t\" indexName=\"ix\" unique=\"true\"><column name=\"a\"/></createIndex>";
+    let start = set("1", "", start);
+    let key = "<addUniqueConstraint tableName=\"t\" columnNames=\"a\" constraintName=\"uq\" forIndexName=\"ix\"/>";
+    let more = xml(&(start.clone() + &set("2", "", key)));
+    let (places, said) = new_problems(
+        &[("log.xml", &xml(&start))],
+        &[("log.xml", &more)],
+        &["--database", "postgresql"],
+    );
+    assert!(places.is_empty() && said.is_empty(), "{places:?} {said}");
+}
+
+#[test]
+fn a_changelog_can_be_in_the_current_folder() {
+    let log = xml("<include file=\"db/changelog/changes/1.xml\"/>");
+    let folder = Folder::new(&[
+        ("db/changelog/log.xml", &log),
+        (
+            "db/changelog/changes/1.xml",
+            &xml(&set("1", "", &table("t"))),
+        ),
+    ]);
+    let done = Command::new(env!("CARGO_BIN_EXE_weir"))
+        .args(["map", "--schema", "log.xml"])
+        .current_dir(folder.0.join("db/changelog"))
+        .output()
+        .unwrap();
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+}
+
+#[test]
+fn other_forms_of_yaml_are_read() {
+    let yaml = "databaseChangeLog:
+  - changeSet:
+      id: 1
+      author: a
+      changes:
+        - createTable: { tableName: t, columns: [ { column: { name: a, type: int } } ] }
+          createIndex: { tableName: t, indexName: i, columns: [ { column: { name: a } } ] }
+        - rollback:
+            - dropTable: { tableName: t }
+      modifySql:
+        - dbms: mysql
+        - replace: { replace: INT, with: BIGINT }
+";
+    let folder = Folder::new(&[("log.yaml", yaml)]);
+    let (catalog, _) = read(&folder, "log.yaml", &MYSQL, &[]).unwrap();
+    let table = catalog.table("t").unwrap();
+    assert_eq!(
+        (table.columns[0].data_type.as_str(), table.indexes.len()),
+        ("bigint", 1)
+    );
+    let (catalog, _) = read(&folder, "log.yaml", &POSTGRESQL, &[]).unwrap();
+    assert_eq!(catalog.table("t").unwrap().columns[0].data_type, "integer");
+}
+
+#[test]
+fn comments_and_ignored_lines_of_sql() {
+    let sql = "--liquibase formatted sql
+--changeset a:1
+create table t (
+  id int, --the id, it's one
+  b varchar(20) default 'x--y' --other
+);
+--ignoreLines:start
+drop table t;
+--ignoreLines:end
+create table u (id int);
+--ignoreLines:1
+drop table u;
+--property name:late value:v
+create table ${late} (id int);
+";
+    assert_eq!(tables(&[("log.sql", sql)], &MYSQL, &[]), ["t", "u", "v"]);
+}
+
+#[test]
+fn properties_can_use_each_other() {
+    let log = xml(&format!(
+        "<property name=\"Whole.Name\" value=\"${{first}}_${{second}}\"/><property name=\"first\" value=\"a\"/><property name=\"second\" value=\"b\"/>{}",
+        set("1", "", &table("${ whole.name }"))
+    ));
+    assert_eq!(tables(&[("log.xml", &log)], &MYSQL, &[]), ["a_b"]);
+}
+
+#[test]
+fn files_can_be_in_latin_1() {
+    let folder = Folder::new(&[("log.xml", &xml(&set("1", "", "<sqlFile path=\"s.sql\"/>")))]);
+    let mut sql = b"-- gr\xfc\xdfe\ncreate table t (id int default 1);".to_vec();
+    std::fs::write(folder.0.join("s.sql"), &sql).unwrap();
+    assert!(read(&folder, "log.xml", &MYSQL, &[]).is_ok());
+    sql.splice(0..0, *b"\xef\xbb\xbf");
+    std::fs::write(folder.0.join("s.sql"), "\u{feff}create table t (id int)").unwrap();
+    assert!(read(&folder, "log.xml", &MYSQL, &[]).is_ok());
+}
+
+#[test]
+fn views_can_be_renamed_and_come_from_files() {
+    let changes = "<createTable tableName=\"t\"><column name=\"a\" type=\"int\"/></createTable><createView viewName=\"v\" path=\"v.sql\"/>
+        <renameView oldViewName=\"v\" newViewName=\"w\"/>";
+    let log = xml(&set("1", "", changes));
+    for rules in [&MYSQL, &POSTGRESQL] {
+        let folder = Folder::new(&[
+            ("log.xml", log.as_str()),
+            ("v.sql", "select a from t where a > 1"),
+        ]);
+        let (catalog, _) = read(&folder, "log.xml", rules, &[]).unwrap();
+        assert_eq!(catalog.views.keys().collect::<Vec<_>>(), ["w"]);
+        assert!(catalog.views["w"].query.is_some());
+    }
+}
+
+#[test]
+fn smaller_forms_are_read() {
+    let changes = "<createTable tableName=\"p\"><column name=\"id\" type=\"int\"><constraints primaryKey=\"true\" primaryKeyName=\"own\"/></column></createTable>
+        <createTable tableName=\"t\"><column name=\"a\" type=\"timestamp\" defaultValueComputed=\"CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP\"/></createTable>
+        <dropPrimaryKey tableName=\"p\"/>";
+    let log = xml(&format!(
+        "<include file=\"sub\\x.xml\"/><include file=\"none.xml\" errorIfMissing=\"false\"/>{}",
+        set("1", "", changes)
+    ));
+    let folder = Folder::new(&[("log.xml", &log), ("sub/x.xml", &xml(""))]);
+    let (catalog, _) = read(&folder, "log.xml", &POSTGRESQL, &[]).unwrap();
+    assert!(catalog.table("p").unwrap().primary().is_none());
+    assert!(catalog.table("t").unwrap().column("a").unwrap().has_default);
+}
+
+#[test]
+fn only_folders_of_a_depth_are_included() {
+    let log = xml("<includeAll path=\"all\" minDepth=\"2\" maxDepth=\"2\"/>");
+    let file = |name: &str| xml(&set("1", "", &table(name)));
+    let (one, two, three) = (file("one"), file("two"), file("three"));
+    let files = [
+        ("log.xml", log.as_str()),
+        ("all/a.xml", &one),
+        ("all/b/a.xml", &two),
+        ("all/b/c/a.xml", &three),
+    ];
+    assert_eq!(tables(&files, &MYSQL, &[]), ["two"]);
+}
+
+#[test]
+fn an_end_of_statements_can_be_a_pattern() {
+    let sql = "create index i on t (a)\n/\ncreate index j on t (b)\n/\n";
+    let start = set("1", "", "<sql>create table t (a number, b number)</sql>");
+    let change = format!("<sql endDelimiter=\"\\n/\\s*\\n|\\n/\\s*$\">{sql}</sql>");
+    let folder = Folder::new(&[
+        ("log.xml", &xml(&(start.clone() + &set("2", "", &change)))),
+        ("old.xml", &xml(&start)),
+        ("s.sql", "create table t (a number, b number);"),
+    ]);
+    let done = Command::new(env!("CARGO_BIN_EXE_weir"))
+        .args([
+            "migration",
+            "--database",
+            "oracle",
+            "--schema",
+            "s.sql",
+            "--known",
+            "old.xml",
+            "log.xml",
+        ])
+        .current_dir(&folder.0)
+        .output()
+        .unwrap();
+    let out = String::from_utf8(done.stdout).unwrap();
+    // The two files have different names, so the first set counts as new here.
+    assert_eq!(
+        out.matches("CREATE INDEX without ONLINE").count(),
+        2,
+        "{out}"
+    );
+}
+
+#[test]
+fn the_first_option_of_formatted_sql_counts() {
+    let sql = "--liquibase formatted sql\n--changeset a:1 endDelimiter:/\ncreate table t (id int)\n/\ncreate table u (id int)\n/\n";
+    assert_eq!(tables(&[("log.sql", sql)], &MYSQL, &[]), ["t", "u"]);
+    let log = |sql: &str| {
+        format!(
+            "--liquibase formatted sql\n--changeset a:0\ncreate table t (id int, a varchar(20));\n--changeset a:1 runOnChange:true\n{sql};\n"
+        )
+    };
+    let (old, new) = (log("select 1"), log(LONGER));
+    assert_eq!(
+        new_problems(&[("log.sql", &old)], &[("log.sql", &new)], &[]).0,
+        ["log.sql:5"]
     );
 }

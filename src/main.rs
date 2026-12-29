@@ -281,10 +281,13 @@ fn schema(path: &str, rules: &'static Rules, contexts: &[String]) -> Result<Stri
         let mut replay = Replay::new(rules)?;
         let mut assumed = vec![];
         for set in changelog::read(Path::new(path), rules, contexts)? {
-            let sql = set.sql(rules, &replay, &mut assumed)?;
-            replay
-                .read(&sql)
-                .map_err(|e| format!("{}: {e}", set.file))?;
+            if !set.starts(rules, &replay, &mut assumed)? {
+                continue;
+            }
+            for change in &set.changes {
+                let (file, sql) = set.sql(change, rules, &replay)?;
+                replay.read(&sql).map_err(|e| format!("{file}: {e}"))?;
+            }
         }
         assumed.iter().for_each(|a| eprintln!("{a}"));
         return Ok(replay.script());
@@ -447,10 +450,10 @@ fn migrate(args: Args) -> Result<ExitCode, String> {
     // Change sets that ran before, from the changelog that the schema comes from.
     let logs = [Some(&path), args.known.as_ref()].into_iter().flatten();
     let logs = logs.filter(|p| changelog::is_changelog(Path::new(p)));
-    let mut ran = BTreeSet::new();
+    let mut ran = BTreeMap::new();
     for log in logs {
         let sets = changelog::read(Path::new(log), rules, &args.contexts)?;
-        ran.extend(sets.into_iter().map(|s| s.key));
+        ran.extend(sets.into_iter().map(|s| (s.key.clone(), s.content())));
     }
     let known = args.known.as_ref();
     if let Some(path) = known.filter(|p| !changelog::is_changelog(Path::new(p))) {
@@ -460,7 +463,13 @@ fn migrate(args: Args) -> Result<ExitCode, String> {
     }
     let mut files = vec![];
     for file in &args.files {
+        let before = files.len();
         migration_files(Path::new(file), &mut files)?;
+        if files.len() == before {
+            return Err(format!(
+                "{file}: there are no .sql files in it, and a changelog has to be given itself"
+            ));
+        }
     }
     let mut found = vec![];
     for file in &files {
@@ -472,12 +481,25 @@ fn migrate(args: Args) -> Result<ExitCode, String> {
         }
         let mut assumed = vec![];
         for set in changelog::read(file, rules, &args.contexts)? {
-            if ran.contains(&set.key) {
+            let before = ran.get(&set.key);
+            let same = before.is_some_and(|b| *b == set.content());
+            if before.is_some() && !set.always && (same || !set.on_change) {
+                if !same {
+                    eprintln!(
+                        "{}: line {}: this change set ran before and is another now, which stops Liquibase unless validCheckSum allows it",
+                        set.file, set.line
+                    );
+                }
                 continue;
             }
-            let sql = set.sql(rules, &migrations, &mut assumed)?;
-            let new = migrations.read(&sql, &set.file);
-            found.extend(new.map_err(|e| format!("{}: {e}", set.file))?);
+            if !set.starts(rules, &migrations, &mut assumed)? {
+                continue;
+            }
+            for change in &set.changes {
+                let (file, sql) = set.sql(change, rules, &migrations)?;
+                let new = migrations.read(&sql, &file);
+                found.extend(new.map_err(|e| format!("{file}: {e}"))?);
+            }
         }
         assumed.iter().for_each(|a| eprintln!("{a}"));
     }

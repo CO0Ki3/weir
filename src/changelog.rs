@@ -35,8 +35,7 @@ impl Element {
     }
 
     pub fn is(&self, name: &str) -> bool {
-        self.get(name)
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        self.get(name).is_some_and(is_yes)
     }
 
     pub fn child(&self, name: &str) -> Option<&Element> {
@@ -59,6 +58,30 @@ impl Element {
         self.text = replace(&self.text);
         self.children.iter_mut().for_each(|c| c.expand(replace));
     }
+}
+
+/// XML allows `1`, and YAML several words.
+pub fn is_yes(value: &str) -> bool {
+    let yes = ["true", "yes", "on", "1", "y", "t"];
+    yes.contains(&value.to_lowercase().as_str())
+}
+
+pub fn is_no(value: &str) -> bool {
+    let no = ["false", "no", "off", "0", "n", "f"];
+    no.contains(&value.to_lowercase().as_str())
+}
+
+/// Reads a text that can start with a mark, or be in Latin-1.
+fn read_text(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => e.into_bytes().into_iter().map(char::from).collect(),
+    };
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    })
 }
 
 fn read_xml(text: &str) -> Result<Element, String> {
@@ -87,7 +110,21 @@ fn read_xml(text: &str) -> Result<Element, String> {
                 .filter(|c| c.is_element())
                 .map(convert)
                 .collect(),
-            text: texts.filter_map(|t| t.text()).collect(),
+            text: {
+                // A comment in between takes lines, too.
+                let (mut text, mut at) = (String::new(), first.map_or(0, line));
+                for part in texts {
+                    let start = line(part.range().start);
+                    while at < start {
+                        text.push('\n');
+                        at += 1;
+                    }
+                    let own = part.text().unwrap_or_default();
+                    text.push_str(own);
+                    at += own.matches('\n').count() as u64;
+                }
+                text
+            },
             text_line: line(first.unwrap_or(node.range().start)),
         }
     }
@@ -223,11 +260,13 @@ fn element(name: String, value: Value) -> Element {
             found.line = line;
             for item in items {
                 match item {
-                    Value::Map(at, mut entries) if entries.len() == 1 => {
-                        let (key, value) = entries.remove(0);
-                        let mut child = element(key, value);
-                        child.line = at;
-                        found.children.push(child);
+                    // Mostly one key, but several mean the same as several items.
+                    Value::Map(at, entries) => {
+                        for (key, value) in entries {
+                            let mut child = element(key, value);
+                            child.line = child.line.max(at);
+                            found.children.push(child);
+                        }
                     }
                     item => found.children.push(element("item".into(), item)),
                 }
@@ -245,10 +284,34 @@ pub struct ChangeSet {
     /// What Liquibase knows it by: the id, the author, and the file.
     pub key: (String, String, String),
     pub changes: Vec<Element>,
+    /// `runAlways`, and `runOnChange`
+    pub always: bool,
+    pub on_change: bool,
     pub modify: Vec<Element>,
     pub preconditions: Option<Element>,
     /// `runOrder` moves it to the start or the end.
     order: u8,
+}
+
+impl ChangeSet {
+    /// What it does, without where that stands.
+    pub fn content(&self) -> String {
+        fn write(e: &Element, out: &mut String) {
+            let mut attributes = e.attributes.clone();
+            attributes.retain(|(n, _)| n != "file");
+            attributes.sort();
+            let text: Vec<&str> = e.text.split_whitespace().collect();
+            out.push_str(&format!("<{} {attributes:?} {}", e.name, text.join(" ")));
+            e.children.iter().for_each(|c| write(c, out));
+            out.push('>');
+        }
+        let mut out = String::new();
+        self.changes
+            .iter()
+            .chain(&self.modify)
+            .for_each(|e| write(e, &mut out));
+        out
+    }
 }
 
 struct Property {
@@ -304,31 +367,36 @@ pub fn read(
     let mut reader = Reader {
         rules,
         contexts,
-        root: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+        root: match path.parent() {
+            Some(folder) if folder != Path::new("") => folder.to_path_buf(),
+            _ => PathBuf::from("."),
+        },
         properties: vec![],
         sets: vec![],
         open: vec![],
     };
-    reader.file(path)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    reader.file(path, &name)?;
     reader.sets.sort_by_key(|s| s.order);
     Ok(reader.sets)
 }
 
 impl Reader<'_> {
-    fn file(&mut self, path: &Path) -> Result<(), String> {
+    /// `known` is the path that Liquibase knows the file by.
+    fn file(&mut self, path: &Path, known: &str) -> Result<(), String> {
         let name = path.display().to_string();
         let fail = |e: String| format!("{name}: {e}");
         if self.open.iter().any(|p| p == path) {
             return Err(fail("it includes itself".into()));
         }
-        let text = std::fs::read_to_string(path).map_err(|e| fail(e.to_string()))?;
-        let text = text.trim_start_matches('\u{feff}');
+        let text = read_text(path)?;
+        let text = text.as_str();
         let root = match extension(path).as_str() {
             "xml" => read_xml(text),
             "yaml" | "yml" | "json" => read_yaml(text),
             "sql" => {
                 self.open.push(path.to_path_buf());
-                let done = self.sql_file(path, text);
+                let done = self.sql_file(path, known, text);
                 self.open.pop();
                 return done;
             }
@@ -338,11 +406,14 @@ impl Reader<'_> {
         if root.name != "databaseChangeLog" {
             return Err(fail("there is no databaseChangeLog in it".into()));
         }
+        if !self.runs(&root) {
+            return Ok(());
+        }
         self.open.push(path.to_path_buf());
-        let logical = root.get("logicalFilePath").map(String::from);
+        let logical = root.get("logicalFilePath").unwrap_or(known).to_string();
         for entry in root.children {
             let line = entry.line;
-            let done = self.entry(path, logical.as_deref(), entry);
+            let done = self.entry(path, &logical, entry);
             // Files that are included name themselves.
             done.map_err(|e| match e.contains(": line ") || e.contains(": it ") {
                 true => e,
@@ -353,28 +424,39 @@ impl Reader<'_> {
         Ok(())
     }
 
-    fn entry(&mut self, path: &Path, logical: Option<&str>, entry: Element) -> Result<(), String> {
+    fn entry(&mut self, path: &Path, known: &str, entry: Element) -> Result<(), String> {
         let mut entry = entry;
         entry.expand(&|t| self.replaced(t, path));
         match entry.name.as_str() {
             "property" => self.property(path, &entry),
-            "changeSet" => self.change_set(path, logical, entry),
+            "changeSet" => self.change_set(path, known, entry),
             "include" => {
                 let file = entry.get("file").ok_or("include without a file")?;
                 let relative = entry.is("relativeToChangelogFile");
-                let found = self.find(file, relative, path)?;
-                if self.runs(&entry) {
-                    self.file(&found)?;
+                if !self.runs(&entry) {
+                    return Ok(());
                 }
-                Ok(())
+                let found = match self.find(file, relative, path) {
+                    Ok(found) => found,
+                    Err(_) if entry.get("errorIfMissing").is_some_and(is_no) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                let own = known_path(file, relative, known);
+                let own = entry.get("logicalFilePath").unwrap_or(&own).to_string();
+                self.file(&found, &own)
             }
-            "includeAll" => self.include_all(path, &entry),
+            "includeAll" => self.include_all(path, known, &entry),
             // Checks of the server, and what nothing here depends on.
             _ => Ok(()),
         }
     }
 
     fn replaced(&self, text: &str, file: &Path) -> String {
+        self.replaced_in(text, file, 0)
+    }
+
+    /// A value can use other properties, even those that come later.
+    fn replaced_in(&self, text: &str, file: &Path, depth: usize) -> String {
         let mut out = String::new();
         let mut rest = text;
         while let Some(at) = rest.find("${") {
@@ -382,12 +464,13 @@ impl Reader<'_> {
             let Some(end) = rest[at..].find('}') else {
                 break;
             };
-            let name = &rest[at + 2..at + end];
+            let name = rest[at + 2..at + end].trim();
             let own = |p: &&Property| {
-                p.name == name && p.file.as_ref().is_none_or(|f| f.as_path() == file)
+                p.name.eq_ignore_ascii_case(name)
+                    && p.file.as_ref().is_none_or(|f| f.as_path() == file)
             };
-            match self.properties.iter().find(own) {
-                Some(p) => out.push_str(&p.value),
+            match self.properties.iter().find(own).filter(|_| depth < 9) {
+                Some(p) => out.push_str(&self.replaced_in(&p.value, file, depth + 1)),
                 None => out.push_str(&rest[at..at + end + 1]),
             }
             rest = &rest[at + end + 1..];
@@ -400,9 +483,7 @@ impl Reader<'_> {
         if !self.runs(entry) {
             return Ok(());
         }
-        let local = entry
-            .get("global")
-            .is_some_and(|g| g.eq_ignore_ascii_case("false"));
+        let local = entry.get("global").is_some_and(is_no);
         let mut add = |name: &str, value: &str| {
             // The first one counts.
             self.properties.push(Property {
@@ -416,7 +497,7 @@ impl Reader<'_> {
             add(name, value.map_or("", |(_, v)| v.as_str()));
         } else if let Some(file) = entry.get("file") {
             let found = self.find(file, entry.is("relativeToChangelogFile"), path);
-            let text = std::fs::read_to_string(found?).map_err(|e| format!("{file}: {e}"))?;
+            let text = read_text(&found?)?;
             let lines = text.lines().map(str::trim);
             for line in lines.filter(|l| !l.starts_with(['#', '!'])) {
                 if let Some((name, value)) = line.split_once(['=', ':']) {
@@ -434,9 +515,8 @@ impl Reader<'_> {
     /// Finds an included file. Its path starts at the class path or a folder that only
     /// the application knows, so the folders around the first file are tried.
     fn find(&self, file: &str, relative: bool, from: &Path) -> Result<PathBuf, String> {
-        let file = file.trim_start_matches("classpath*:");
-        let file = file.trim_start_matches("classpath:");
-        let file = file.trim_start_matches('/');
+        let file = plain_path(file);
+        let file = file.as_str();
         let own = from.parent().unwrap_or(Path::new(""));
         if relative {
             let found = own.join(file);
@@ -462,7 +542,7 @@ impl Reader<'_> {
         ))
     }
 
-    fn include_all(&mut self, path: &Path, entry: &Element) -> Result<(), String> {
+    fn include_all(&mut self, path: &Path, known: &str, entry: &Element) -> Result<(), String> {
         let folder = entry.get("path").ok_or("includeAll without a path")?;
         if entry
             .get("filter")
@@ -471,9 +551,10 @@ impl Reader<'_> {
         {
             return Err("includeAll with a filter in Java is not understood".into());
         }
-        let found = match self.find(folder, entry.is("relativeToChangelogFile"), path) {
+        let relative = entry.is("relativeToChangelogFile");
+        let found = match self.find(folder, relative, path) {
             Ok(found) => found,
-            Err(_) if entry.get("errorIfMissingOrEmpty") == Some("false") => return Ok(()),
+            Err(_) if entry.get("errorIfMissingOrEmpty").is_some_and(is_no) => return Ok(()),
             Err(e) => return Err(e),
         };
         if !self.runs(entry) {
@@ -481,14 +562,28 @@ impl Reader<'_> {
         }
         let mut files = vec![];
         list(&found, &mut files).map_err(|e| format!("{}: {e}", found.display()))?;
-        let known = ["xml", "yaml", "yml", "json", "sql"];
-        files.retain(|f| known.contains(&extension(f).as_str()));
+        let kinds = ["xml", "yaml", "yml", "json", "sql"];
+        files.retain(|f| kinds.contains(&extension(f).as_str()));
         if let Some(end) = entry.get("endsWithFilter") {
             files.retain(|f| f.to_string_lossy().ends_with(end));
         }
+        // Files of the folder itself are at depth 1.
+        let depth = |f: &PathBuf| f.strip_prefix(&found).map_or(0, |p| p.components().count());
+        let limit = |name: &str| entry.get(name).and_then(|d| d.parse::<usize>().ok());
+        if let Some(least) = limit("minDepth") {
+            files.retain(|f| depth(f) >= least);
+        }
+        if let Some(most) = limit("maxDepth") {
+            files.retain(|f| depth(f) <= most);
+        }
         // By the whole path, whatever the folder.
         files.sort_by_key(|f| f.to_string_lossy().replace('\\', "/"));
-        files.iter().try_for_each(|f| self.file(f))
+        let folder = known_path(folder, relative, known);
+        files.iter().try_for_each(|f| {
+            let inside = f.strip_prefix(&found).unwrap_or(f);
+            let inside = inside.to_string_lossy().replace('\\', "/");
+            self.file(f, &format!("{}/{inside}", folder.trim_end_matches('/')))
+        })
     }
 
     /// Whether something is for this database and these contexts.
@@ -497,23 +592,16 @@ impl Reader<'_> {
         entry
             .get("dbms")
             .is_none_or(|d| is_for(d, self.rules.engine))
-            && context.is_none_or(|c| self.contexts.is_empty() || holds(c, self.contexts))
+            && context.is_none_or(|c| holds(c, self.contexts))
     }
 
-    fn change_set(
-        &mut self,
-        path: &Path,
-        logical: Option<&str>,
-        entry: Element,
-    ) -> Result<(), String> {
+    fn change_set(&mut self, path: &Path, known: &str, entry: Element) -> Result<(), String> {
         if !self.runs(&entry) || entry.is("ignore") {
             return Ok(());
         }
-        let own = entry.get("logicalFilePath").or(logical);
-        let file = path.strip_prefix(&self.root).unwrap_or(path);
-        let file = file.to_string_lossy().replace('\\', "/");
+        let file = entry.get("logicalFilePath").unwrap_or(known).to_string();
         let text = |name: &str| entry.get(name).unwrap_or_default().to_string();
-        let key = (text("id"), text("author"), own.map_or(file, String::from));
+        let key = (text("id"), text("author"), file);
         let about = [
             "preConditions",
             "rollback",
@@ -522,12 +610,18 @@ impl Reader<'_> {
             "comment",
             "changes",
         ];
+        let (always, on_change) = (entry.is("runAlways"), entry.is("runOnChange"));
         let (line, mut changes) = (entry.line, vec![]);
         let (mut modify, mut preconditions) = (vec![], None);
-        for child in entry.children {
+        // YAML can have `rollback` and `modifySql` among the changes.
+        let children = entry.children.into_iter();
+        let children = children.flat_map(|c| match c.name.as_str() {
+            "changes" => c.children,
+            _ => vec![c],
+        });
+        for child in children {
             match child.name.as_str() {
-                "changes" => changes.extend(child.children),
-                "modifySql" => modify.push(child),
+                "modifySql" if self.runs(&child) => modify.push(child),
                 "preConditions" => preconditions = Some(child),
                 name if about.contains(&name) => {}
                 _ => changes.push(child),
@@ -538,13 +632,17 @@ impl Reader<'_> {
             Some((_, o)) if o.eq_ignore_ascii_case("last") => 2,
             _ => 1,
         };
-        for change in changes.iter_mut().filter(|c| c.name == "sqlFile") {
+        for change in &mut changes {
+            let views = change.name == "createView" && change.get("path").is_some();
+            if change.name != "sqlFile" && !views {
+                continue;
+            }
             let file = change.get("path").ok_or("sqlFile without a path")?;
             let found = self.find(file, change.is("relativeToChangelogFile"), path)?;
-            let text = std::fs::read_to_string(&found);
-            let text = text.map_err(|e| format!("{}: {e}", found.display()))?;
+            let text = read_text(&found)?;
             change.children.push(Element {
                 name: "sql".into(),
+                attributes: vec![("file".into(), found.display().to_string())],
                 text: self.replaced(&text, path),
                 ..Element::default()
             });
@@ -554,6 +652,8 @@ impl Reader<'_> {
             line,
             key,
             changes,
+            always,
+            on_change,
             modify,
             preconditions,
             order,
@@ -563,7 +663,7 @@ impl Reader<'_> {
 
     /// Reads SQL, which can hold change sets behind comments such as
     /// `--changeset bob:1 dbms:mysql`. Any other file is one change set.
-    fn sql_file(&mut self, path: &Path, text: &str) -> Result<(), String> {
+    fn sql_file(&mut self, path: &Path, known: &str, text: &str) -> Result<(), String> {
         let body = |line: u64, text: String| Element {
             name: "sql".into(),
             line,
@@ -582,10 +682,12 @@ impl Reader<'_> {
                 children: vec![body(1, self.replaced(text, path))],
                 ..Element::default()
             };
-            return self.change_set(path, None, entry);
+            return self.change_set(path, known, entry);
         }
         let mut set: Option<Element> = None;
-        let mut logical = None;
+        let mut logical = known.to_string();
+        // Up to a line, or up to `--ignoreLines:end`
+        let mut ignored = 0;
         for (i, line) in text.lines().enumerate() {
             let at = i as u64 + 1;
             let comment = line.trim().strip_prefix("--").unwrap_or_default().trim();
@@ -593,20 +695,39 @@ impl Reader<'_> {
                 Some(end) => (&comment[..end], comment[end..].trim_start_matches(':')),
                 None => (comment, ""),
             };
+            if ignored > i && !comment.to_lowercase().starts_with("ignorelines:end") {
+                if let Some(sql) = set.as_mut().and_then(|s| s.children.first_mut()) {
+                    sql.text.push('\n');
+                }
+                continue;
+            }
             let own = |rest: &str| {
                 let rest = self.replaced(rest, path);
                 let mut found = Element {
                     line: at,
                     ..Element::default()
                 };
-                (found.attributes, found.text) = options(&rest);
+                (found.attributes, found.text) =
+                    options(&rest, word.eq_ignore_ascii_case("changeset"));
                 found
             };
             match word.to_lowercase().as_str() {
-                "liquibase" => logical = own(rest).get("logicalFilePath").map(String::from),
+                "liquibase" => {
+                    let own = own(rest);
+                    logical = own.get("logicalFilePath").unwrap_or(known).to_string();
+                }
+                "ignorelines" => {
+                    ignored = match rest.trim() {
+                        "start" => usize::MAX,
+                        "end" => 0,
+                        count => i + 1 + count.parse::<usize>().unwrap_or(0),
+                    };
+                }
                 "changeset" => {
-                    let mut entry = own(rest);
-                    let (author, id) = split_name(&entry.text);
+                    let rest = self.replaced(rest, path);
+                    let (name, rest) = change_set_name(&rest);
+                    let mut entry = own(&rest);
+                    let (author, id) = split_name(&name);
                     entry.name = "changeSet".into();
                     entry
                         .attributes
@@ -618,19 +739,19 @@ impl Reader<'_> {
                     entry.text.clear();
                     entry.children.push(sql);
                     if let Some(done) = set.replace(entry) {
-                        self.change_set(path, logical.as_deref(), done)?;
+                        self.change_set(path, &logical, done)?;
                     }
                 }
-                "property" if set.is_none() => self.property(path, &own(rest))?,
+                "property" => self.property(path, &own(rest))?,
                 "include" if set.is_none() => {
                     let mut entry = own(rest);
                     entry.name = "include".into();
-                    self.entry(path, None, entry)?;
+                    self.entry(path, &logical, entry)?;
                 }
                 "includeall" if set.is_none() => {
                     let mut entry = own(rest);
                     entry.name = "includeAll".into();
-                    self.entry(path, None, entry)?;
+                    self.entry(path, &logical, entry)?;
                 }
                 "preconditions" => {
                     let mut entry = own(rest);
@@ -664,11 +785,7 @@ impl Reader<'_> {
                 // The way back
                 "rollback" => {}
                 _ => {
-                    // MySQL takes `--x` for no comment, unlike Liquibase.
-                    let line = match line.trim_start().strip_prefix("--") {
-                        Some(comment) => format!("-- {comment}"),
-                        None => self.replaced(line, path),
-                    };
+                    let line = self.replaced(line, path);
                     if let Some(sql) = set.as_mut().and_then(|s| s.children.first_mut()) {
                         sql.text.push_str(&line);
                     }
@@ -681,10 +798,56 @@ impl Reader<'_> {
             }
         }
         if let Some(done) = set {
-            self.change_set(path, logical.as_deref(), done)?;
+            self.change_set(path, &logical, done)?;
         }
         Ok(())
     }
+}
+
+/// Splits a path in the way of Liquibase: without a class path and `..`.
+fn known_path(file: &str, relative: bool, from: &str) -> String {
+    let file = plain_path(file);
+    let whole = match (relative, from.rsplit_once('/')) {
+        (true, Some((folder, _))) => format!("{folder}/{file}"),
+        _ => file,
+    };
+    let mut parts: Vec<&str> = vec![];
+    for part in whole.split('/') {
+        match part {
+            "." | "" => {}
+            ".." if parts.last().is_some_and(|p| *p != "..") => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+fn plain_path(file: &str) -> String {
+    let file = file.trim_start_matches("classpath*:");
+    let file = file.trim_start_matches("classpath:");
+    file.replace('\\', "/").trim_start_matches('/').to_string()
+}
+
+/// The name of a change set in front of its options. An author can have spaces, as in
+/// `kim (generated):1700000000000-1 dbms:mysql`.
+fn change_set_name(text: &str) -> (String, String) {
+    let mut quoted = false;
+    let colon = text.char_indices().find(|(_, c)| {
+        quoted ^= *c == '"';
+        *c == ':' && !quoted
+    });
+    let Some((colon, _)) = colon else {
+        return (text.to_string(), String::new());
+    };
+    quoted = false;
+    let end = text[colon..].char_indices().find(|(_, c)| {
+        quoted ^= *c == '"';
+        c.is_whitespace() && !quoted
+    });
+    let end = end.map_or(text.len(), |(i, _)| colon + i);
+    (text[..end].to_string(), text[end..].to_string())
 }
 
 /// `bob:1`, or `"bob b":"4 x"`
@@ -701,9 +864,9 @@ fn split_name(text: &str) -> (String, String) {
     }
 }
 
-/// Options such as `dbms:mysql context:"a b"`, and what is none, such as the name of a
-/// change set or a query.
-fn options(text: &str) -> (Vec<(String, String)>, String) {
+/// Options such as `dbms:mysql context:"a b"`, and what is none, such as a query. With
+/// `all`, there is nothing else.
+fn options(text: &str, all: bool) -> (Vec<(String, String)>, String) {
     let mut words: Vec<String> = vec![];
     let mut quote = None;
     let mut word = String::new();
@@ -724,8 +887,8 @@ fn options(text: &str) -> (Vec<(String, String)>, String) {
     let mut other: Vec<String> = vec![];
     for (i, word) in words.into_iter().filter(|w| !w.is_empty()).enumerate() {
         match word.split_once(':') {
-            // The first is the name.
-            Some((key, value)) if i > 0 || is_option(key) => {
+            // The first can also belong to a query or a comment.
+            Some((key, value)) if all || i > 0 || is_option(key) => {
                 let value = value.trim_matches(['"', '\'']);
                 found.push((key.to_string(), value.to_string()));
             }
@@ -808,7 +971,7 @@ pub fn holds(expression: &str, contexts: &[String]) -> bool {
         .replace('!', " not ")
         .replace(',', " , ");
     let words: Vec<&str> = spaced.split_whitespace().collect();
-    if words.is_empty() {
+    if words.is_empty() || contexts.is_empty() && !expression.contains('@') {
         return true;
     }
     fn any(words: &mut &[&str], contexts: &[String]) -> bool {
@@ -832,14 +995,23 @@ pub fn holds(expression: &str, contexts: &[String]) -> bool {
             return false;
         };
         *words = rest;
-        match *word {
+        let word = *word;
+        match word {
             "not" => !one(words, contexts),
             "(" => {
                 let found = any(words, contexts);
                 *words = words.strip_prefix(&[")"]).unwrap_or(words);
                 found
             }
-            word => contexts.iter().any(|c| c.trim().eq_ignore_ascii_case(word)),
+            word => {
+                let (needed, word) = match word.strip_prefix('@') {
+                    Some(word) => (true, word),
+                    None => (false, word),
+                };
+                // Without contexts all run, except behind `@`.
+                !needed && contexts.is_empty()
+                    || contexts.iter().any(|c| c.trim().eq_ignore_ascii_case(word))
+            }
         }
     }
     any(&mut words.as_slice(), contexts)

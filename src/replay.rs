@@ -347,6 +347,14 @@ impl Replay {
                 }
                 return Ok(());
             }
+            let mut view = words.clone();
+            if view.eat_any(&["VIEW", "MATERIALIZED VIEW"]) {
+                view.eat("IF EXISTS");
+                let old = self.known(&mut view).ok_or("no name")?;
+                if view.eat("RENAME TO") {
+                    return self.rename_view(&old, view.left);
+                }
+            }
             if words.eat_any(&["VIEW", "MATERIALIZED VIEW", "SCHEMA"])
                 || OTHERS.iter().any(|o| words.clone().eat(o))
             {
@@ -671,6 +679,35 @@ impl Replay {
         let first = [current, ""].into_iter().find(|s| homes.contains(s));
         let first = first.or(homes.first().copied());
         first.unwrap_or_default().to_string()
+    }
+
+    /// Gives a view another name, also in the statement that made it.
+    fn rename_view(&mut self, old: &str, to: &[Token]) -> Result<(), String> {
+        let last = to.iter().rev().find(|t| matches!(t, Token::Word(_)));
+        let last = last.ok_or("no new name")?.clone();
+        let new = Words { left: to }.name().ok_or("no new name")?;
+        let new = match old.rsplit_once('.') {
+            Some((schema, _)) => format!("{schema}.{new}"),
+            None => new,
+        };
+        let view = self.views.iter_mut().find(|v| v.0 == old);
+        let view = view.ok_or(format!("view `{old}` is not known at this point"))?;
+        let chunks = split_definitions(&view.1, self.rules)?;
+        let mut tokens = chunks.first().ok_or("no view")?.code();
+        let at = tokens.iter().position(|t| is(t, "VIEW")).ok_or("no view")?;
+        let mut end = at + 1;
+        while ["IF", "NOT", "EXISTS"].iter().any(|w| is(&tokens[end], w)) {
+            end += 1;
+        }
+        while tokens.get(end + 1) == Some(&Token::Period) {
+            end += 2;
+        }
+        tokens[end] = last;
+        *view = (new.clone(), text(&tokens));
+        for index in self.indexes.iter_mut().filter(|i| i.table == old) {
+            index.table = new.clone();
+        }
+        Ok(())
     }
 
     fn rename_index(&mut self, home: &str, old: &str, new: &str) {
@@ -2341,9 +2378,11 @@ impl Known for Replay {
                 .any(|i| of(&i.table) && i.name.eq_ignore_ascii_case(name))
     }
 
-    fn has_primary_key(&self, table: &str) -> bool {
-        let mut tables = self.tables.iter().filter(|t| goes_by(&t.name, table));
-        tables.any(|t| t.items.iter().any(|i| i.kind == Kind::Primary))
+    fn primary_key(&self, table: &str) -> Option<String> {
+        let tables = self.tables.iter().filter(|t| goes_by(&t.name, table));
+        let mut items = tables.flat_map(|t| &t.items);
+        let key = items.find(|i| i.kind == Kind::Primary);
+        key.map(|i| i.name.clone())
     }
 
     fn foreign_keys(&self, table: &str) -> Vec<String> {
