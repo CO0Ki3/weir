@@ -26,6 +26,8 @@ pub mod plan;
 pub mod postgres;
 pub mod print;
 pub mod redundant;
+pub mod replay;
 pub mod rules;
 pub mod shape;
 pub mod suggest;
+mod words;

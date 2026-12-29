@@ -10,6 +10,7 @@ use crate::ignore::Ignores;
 use crate::plan::Loc;
 use crate::rules::{Engine, Rules};
 use crate::suggest;
+use crate::words::{Words, is, is_name};
 use serde::Serialize;
 use sqlparser::ast::Statement;
 use sqlparser::tokenizer::Token;
@@ -63,132 +64,6 @@ impl Effect {
             advice: Some(advice.into()),
             ..self
         }
-    }
-}
-
-/// The words and signs of a statement, one after another.
-#[derive(Clone)]
-struct Words<'a> {
-    left: &'a [Token],
-}
-
-fn is(token: &Token, word: &str) -> bool {
-    matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
-}
-
-fn is_name(token: &Token, name: &str) -> bool {
-    matches!(token, Token::Word(w) if w.value.eq_ignore_ascii_case(name))
-}
-
-impl<'a> Words<'a> {
-    /// Takes these words if they come next.
-    fn eat(&mut self, words: &str) -> bool {
-        let mut rest = self.left;
-        for word in words.split(' ') {
-            match rest.split_first() {
-                Some((first, after)) if is(first, word) => rest = after,
-                _ => return false,
-            }
-        }
-        self.left = rest;
-        true
-    }
-
-    fn eat_any(&mut self, options: &[&str]) -> bool {
-        options.iter().any(|o| self.eat(o))
-    }
-
-    fn eat_sign(&mut self, sign: &Token) -> bool {
-        let found = self.left.first() == Some(sign);
-        if found {
-            self.left = &self.left[1..];
-        }
-        found
-    }
-
-    /// The last part of the name that comes next.
-    fn name(&mut self) -> Option<String> {
-        let mut name = None;
-        while let Some((Token::Word(w), rest)) = self.left.split_first() {
-            name = Some(w.value.to_lowercase());
-            self.left = rest;
-            if !self.eat_sign(&Token::Period) {
-                break;
-            }
-        }
-        name
-    }
-
-    /// What is inside the parentheses that come next.
-    fn group(&mut self) -> Option<Words<'a>> {
-        if self.left.first() != Some(&Token::LParen) {
-            return None;
-        }
-        let mut depth = 0;
-        for (i, t) in self.left.iter().enumerate() {
-            match t {
-                Token::LParen => depth += 1,
-                Token::RParen => depth -= 1,
-                _ => {}
-            }
-            if depth == 0 {
-                let inside = &self.left[1..i];
-                self.left = &self.left[i + 1..];
-                return Some(Words { left: inside });
-            }
-        }
-        None
-    }
-
-    /// The parts between commas that are in no parentheses.
-    fn parts(&self) -> Vec<Words<'a>> {
-        let mut depth = 0;
-        let split = self.left.split(|t| {
-            match t {
-                Token::LParen => depth += 1,
-                Token::RParen => depth -= 1,
-                _ => {}
-            }
-            depth == 0 && *t == Token::Comma
-        });
-        split.map(|left| Words { left }).collect()
-    }
-
-    /// Where a word stands that is in no parentheses.
-    fn position(&self, words: &[&str]) -> Option<usize> {
-        let mut depth = 0;
-        self.left.iter().position(|t| {
-            match t {
-                Token::LParen => depth += 1,
-                Token::RParen => depth -= 1,
-                _ => {}
-            }
-            depth == 0 && words.iter().any(|w| is(t, w))
-        })
-    }
-
-    fn has(&self, word: &str) -> bool {
-        self.position(&[word]).is_some()
-    }
-
-    fn has_all(&self, words: &str) -> bool {
-        (0..self.left.len()).any(|i| {
-            let mut rest = Words {
-                left: &self.left[i..],
-            };
-            rest.eat(words)
-        })
-    }
-
-    /// Column names in a list, or nothing for an expression.
-    fn columns(&self) -> Vec<String> {
-        let parts = self.parts().into_iter();
-        parts.filter_map(|mut p| p.name()).collect()
-    }
-
-    fn text(&self) -> String {
-        let words: Vec<String> = self.left.iter().map(spell).collect();
-        words.join(" ")
     }
 }
 
@@ -1890,7 +1765,9 @@ fn shown(column: &Column, other: &Column) -> String {
 }
 
 /// Leaves out what takes a migration back, which some tools keep in the same file.
-fn without_undo(sql: &str) -> String {
+pub fn without_undo(sql: &str) -> String {
+    // Drizzle splits its files at this mark, which MySQL takes for no comment.
+    let sql = &sql.replace("--> statement-breakpoint", "-- statement-breakpoint");
     let marks = [
         "-- +goose down",
         "-- +migrate down",

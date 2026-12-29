@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use weir::chunk::terminated;
 use weir::plan::Statement;
+use weir::replay::Replay;
 use weir::rules::{MYSQL, Rules};
 use weir::suggest::Suggester;
 use weir::{
@@ -27,6 +28,7 @@ sqlserver, sqlite or oracle.
 A schema file holds CREATE TABLE statements or the output of mysqldump --no-data
 or pg_dump --schema-only, of scripts/mssql-schema.sql, or of .schema in sqlite3.
 Queries given to map add the relations that their joins suggest.
+A folder of SQL migrations works too, for mysql, mariadb and postgresql.
 
 migration tells which statements block a table, given the schema before them. It
 exits with 1 for those only with --strict. A folder is read in the order of its
@@ -247,9 +249,29 @@ fn read(path: &str) -> Result<String, String> {
         .unwrap_or(text))
 }
 
+/// A schema as a dump. A folder holds the migrations that lead to it.
+fn schema(path: &str, rules: &'static Rules) -> Result<String, String> {
+    if !Path::new(path).is_dir() {
+        return read(path);
+    }
+    let mut files = vec![];
+    migration_files(Path::new(path), &mut files)?;
+    if files.is_empty() {
+        return Err(format!("{path}: there are no .sql files in it"));
+    }
+    let mut replay = Replay::new(rules)?;
+    for file in files {
+        let name = file.display().to_string();
+        replay
+            .read(&read(&name)?)
+            .map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(replay.script())
+}
+
 fn load(path: Option<String>, flag: &str, rules: &'static Rules) -> Result<Catalog, String> {
     let path = path.ok_or(format!("{flag} is required\n{USAGE}"))?;
-    Catalog::read(&read(&path)?, rules).map_err(|e| format!("{path}: {e}"))
+    Catalog::read(&schema(&path, rules)?, rules).map_err(|e| format!("{path}: {e}"))
 }
 
 fn lower(file: &str, catalog: &Catalog) -> Result<Vec<Statement>, String> {
@@ -372,9 +394,9 @@ fn migrate(args: Args) -> Result<ExitCode, String> {
         .schema
         .clone()
         .ok_or(format!("--schema is required\n{USAGE}"))?;
-    let schema = load(args.schema.clone(), "--schema", rules)?;
-    let ignores = ignores(&args, &schema)?;
-    let mut migrations = Migrations::new(&read(&path)?, rules, &ignores)?;
+    let catalog = load(args.schema.clone(), "--schema", rules)?;
+    let ignores = ignores(&args, &catalog)?;
+    let mut migrations = Migrations::new(&schema(&path, rules)?, rules, &ignores)?;
     if let Some(path) = &args.known {
         migrations
             .know(&read(path)?)

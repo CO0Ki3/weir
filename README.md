@@ -43,6 +43,22 @@ schema in a form that Weir reads. `--database sqlite` takes the output of
 `sqlite3 app.db .schema`, and `--database oracle` that of `scripts/oracle-schema.sql`
 in SQL*Plus. Without query files only the schemas are compared.
 
+### Without a database
+
+For MySQL, MariaDB and PostgreSQL, a schema can also be a folder of SQL migrations, as
+Flyway, Prisma, Drizzle, goose and others keep them. Weir works out what they lead to:
+
+```
+mkdir base && git archive main db/migration | tar -x -C base
+weir diff --before base/db/migration --after db/migration queries.sql
+```
+
+Files are read in the order of their versions or names. A statement that could change a
+table and is not understood stops Weir with its line, since a guessed schema would give
+wrong reports. That happens with changes inside of `DO` blocks and procedures, with
+`CREATE TABLE ... AS SELECT`, and with `${...}`, which only the migration tool can fill
+in. Take a dump then. A table without a character set gets the default of the server.
+
 Only problems that the new schema adds are listed, so existing ones do not block
 anyone. The exit code is 1 if a query got worse, 0 if none did, and 2 on errors.
 
@@ -383,7 +399,8 @@ Query files and the JSON output are described in [docs/queries.md](docs/queries.
 
 ## Not supported yet
 
-- Schemas given as migrations. Run them against an empty database and dump the result.
+- Schemas given as migrations of SQL Server, SQLite and Oracle, or in a form other than
+  SQL. Run them against an empty database and dump the result.
 - Two databases that share a table name.
 - The extra cost of a lookup that has to try every partition.
 - Migrations of SQL Server, SQLite and Oracle.

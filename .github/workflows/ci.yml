@@ -59,6 +59,7 @@ jobs:
           python3 scripts/fuzz_breaks.py --database ${{ matrix.breaks }}
           # Always the same changes, since servers have rare exceptions to every rule.
           python3 scripts/fuzz_migration.py --database ${{ matrix.breaks }} --count 2000 --seed 18
+          python3 scripts/fuzz_replay.py --database ${{ matrix.breaks }} --count 150
 
   # The whole path with real applications. The branch side shortens an index,
   # so the action has to fail.

@@ -21,6 +21,7 @@ the SQL that reached it.
 | Compare the same queries across two schemas | Done |
 | Load partitioned tables and invisible indexes | Done |
 | Schema map | Done |
+| Read a schema from SQL migrations | Done for MySQL, MariaDB and PostgreSQL |
 | Compare changed queries, not only changed schemas | Done |
 | Collect queries from an application | Done for any client of MySQL |
 | Run on pull requests | Done |
