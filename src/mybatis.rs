@@ -3,6 +3,7 @@
 //! its optional parts in place, and once for each branch of a choice.
 
 use crate::rules::{Engine, Rules};
+use crate::words::Lines;
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -100,13 +101,14 @@ pub fn extract(sources: &[Source], rules: &'static Rules, bare: bool) -> Extract
     let mut homes_of = vec![];
     for (source, document) in &documents {
         let root = document.root_element();
+        let lines = Lines::new(document.input_text());
         let space = root.attribute("namespace").unwrap_or_default();
         for node in for_database(root, &kinds, rules) {
             let name = format!("{space}.{}", node.attribute("id").unwrap_or("?"));
             let keys = for_database(node, &["selectKey"], rules);
             let keys = keys.into_iter().map(|k| (k, format!("{name}!selectKey")));
             for (node, name) in std::iter::once((node, name.clone())).chain(keys) {
-                let line = document.text_pos_at(node.range().start).row;
+                let line = lines.of(node.range().start);
                 let written = Written {
                     node,
                     space,

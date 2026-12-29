@@ -7,6 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use weir::catalog::Catalog;
 use weir::changelog;
+use weir::liquibase::{History, follow};
 use weir::replay::Replay;
 use weir::rules::{MARIADB, MYSQL, POSTGRESQL, Rules};
 
@@ -57,17 +58,10 @@ fn read(
 ) -> Result<(Catalog, Vec<String>), String> {
     let contexts: Vec<String> = contexts.iter().map(|c| c.to_string()).collect();
     let mut replay = Replay::new(rules)?;
-    let mut assumed = vec![];
-    for set in changelog::read(&folder.0.join(file), rules, &contexts)? {
-        if !set.starts(rules, &replay, &mut assumed)? {
-            continue;
-        }
-        for change in &set.changes {
-            let (file, sql) = set.sql(change, rules, &replay)?;
-            replay.read(&sql).map_err(|e| format!("{file}: {e}"))?;
-        }
-    }
-    Ok((Catalog::read(&replay.script(), rules)?, assumed))
+    let mut history = History::default();
+    let sets = changelog::read(&folder.0.join(file), rules, &contexts)?;
+    follow(&sets, rules, &mut replay, &mut history)?;
+    Ok((Catalog::read(&replay.script(), rules)?, history.notes()))
 }
 
 fn tables(files: &[(&str, &str)], rules: &'static Rules, contexts: &[&str]) -> Vec<String> {
@@ -76,8 +70,12 @@ fn tables(files: &[(&str, &str)], rules: &'static Rules, contexts: &[&str]) -> V
 }
 
 fn error(files: &[(&str, &str)]) -> String {
+    error_in(files, files[0].0)
+}
+
+fn error_in(files: &[(&str, &str)], file: &str) -> String {
     let folder = Folder::new(files);
-    let error = read(&folder, files[0].0, &MYSQL, &[]).unwrap_err();
+    let error = read(&folder, file, &MYSQL, &[]).unwrap_err();
     error.replace(&format!("{}/", folder.0.display()), "")
 }
 
@@ -334,10 +332,10 @@ fn yaml_can_repeat_parts() {
 
 #[test]
 fn mistakes_name_their_place() {
-    let custom = xml(&("\n".to_string() + &set("1", "", "\n<customChange class=\"demo.X\"/>")));
+    let other = xml(&("\n".to_string() + &set("1", "", "\n<ownChange a=\"b\"/>")));
     assert!(
-        error(&[("log.xml", &custom)])
-            .starts_with("log.xml: line 5: the change `customChange` is not known")
+        error(&[("log.xml", &other)])
+            .starts_with("log.xml: line 5: the change `ownChange` is not known")
     );
     let include = xml("<include file=\"b.xml\"/>");
     let wrong = xml(&set("1", "", "<dropTable tableName=\"t\"/>"));
@@ -887,4 +885,194 @@ fn a_foreign_key_can_cascade_in_two_ways() {
     };
     assert_eq!(key("deleteCascade=\"true\""), key("onDelete=\"CASCADE\""));
     assert!(!key("").contains("CASCADE"));
+}
+
+#[test]
+fn change_sets_can_ask_what_ran() {
+    let when = |id: &str, condition: &str| {
+        let conditions = format!("<preConditions onFail=\"MARK_RAN\">{condition}</preConditions>");
+        set(id, "", &(conditions + &table(id)))
+    };
+    let ran =
+        |id: &str, more: &str| format!("<changeSetExecuted id=\"{id}\" author=\"A\" {more}/>");
+    let log = xml(&[
+        set("first", "", ""),
+        when("marked", "<tableExists tableName=\"none\"/>"),
+        set(
+            "waits",
+            "",
+            "<preConditions onFail=\"CONTINUE\"><tableExists tableName=\"none\"/></preConditions>",
+        ),
+        set("other", "dbms=\"oracle\"", ""),
+        when("a", &ran("FIRST", "")),
+        when("b", &ran("first", "changeLogFile=\"classpath:./log.xml\"")),
+        when("c", &ran("marked", "")),
+        when("no_1", &ran("waits", "")),
+        when("no_2", &ran("other", "")),
+        when("no_3", &ran("first", "changeLogFile=\"b.xml\"")),
+        when("no_4", &ran("later", "")),
+        when("d", &format!("<not>{}</not>", ran("later", ""))),
+        set("later", "", ""),
+    ]
+    .concat());
+    let folder = Folder::new(&[("log.xml", &log)]);
+    let (catalog, notes) = read(&folder, "log.xml", &MYSQL, &[]).unwrap();
+    let names: Vec<&str> = catalog.tables().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["a", "b", "c", "d"]);
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// They mostly change rows, and projects have many of them.
+#[test]
+fn changes_in_java_are_noted() {
+    let custom = "<customChange class=\"demo.X\"/>";
+    let log = xml(&(set("1", "", &table("t")) + &set("2", "", custom) + &set("3", "", custom)));
+    let folder = Folder::new(&[("log.xml", &log)]);
+    let (catalog, notes) = read(&folder, "log.xml", &MYSQL, &[]).unwrap();
+    assert!(catalog.table("t").is_some());
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("log.xml: line 4 (and 1 more): a change in Java"),
+        "{notes:?}"
+    );
+}
+
+/// The resources of all modules are one class path.
+#[test]
+fn files_can_be_in_another_module() {
+    let log = xml(
+        "<include file=\"db/loan/log.xml\"/><include file=\"db/none.xml\" errorIfMissing=\"false\"/>",
+    );
+    let loan = xml(&set("1", "", &table("loan")));
+    let files = |build: bool| {
+        let mut files = vec![
+            ("app/src/main/resources/db/log.xml", log.as_str()),
+            ("parts/loan/src/main/resources/db/loan/log.xml", &loan),
+            (
+                "parts/loan/target/x/src/main/resources/db/loan/log.xml",
+                "old",
+            ),
+        ];
+        if build {
+            files.extend([("pom.xml", ""), ("app/pom.xml", ""), ("parts/pom.xml", "")]);
+        }
+        files
+    };
+    for build in [true, false] {
+        let folder = Folder::new(&files(build));
+        for (from, path) in [
+            ("", "app/src/main/resources/db/log.xml"),
+            ("app/src/main/resources/db", "log.xml"),
+        ] {
+            let done = Command::new(env!("CARGO_BIN_EXE_weir"))
+                .args(["map", "--schema", path])
+                .current_dir(folder.0.join(from))
+                .output()
+                .unwrap();
+            assert!(
+                done.status.success(),
+                "{}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+        }
+    }
+    let mut twice = files(true);
+    twice.push(("other/src/main/resources/db/loan/log.xml", &loan));
+    assert!(error_in(&twice, "app/src/main/resources/db/log.xml").contains("is in two modules"));
+    // A project of its own does not look into its neighbours.
+    let alone = [&files(false)[..], &[("app/pom.xml", "")]].concat();
+    assert!(error_in(&alone, "app/src/main/resources/db/log.xml").contains("is not there"));
+}
+
+#[test]
+fn names_of_attributes_ignore_capital_letters() {
+    let yaml = "databaseChangeLog:
+  - changeSet:
+      ID: 1
+      author: a
+      changes:
+        - createTable: { tablename: t, columns: [ { column: { Name: a, Type: int } } ] }
+        - addNotNullConstraint: { tableName: t, columnName: a, columnDatatype: bigint, defaultNullvalue: 7 }
+        - sql: { DBMS: oracle, SQL: drop table t }
+        - addUniqueConstraint: { tableName: DATABASECHANGELOG, columnNames: id }
+";
+    let a = column(yaml, "log.yaml", &MYSQL, "a");
+    assert_eq!((a.data_type.as_str(), a.nullable), ("bigint", false));
+}
+
+#[test]
+fn what_would_fail_is_left_out_where_liquibase_goes_on() {
+    let start = set("1", "", "<sql>create table t (a int)</sql>");
+    let rename = "<renameColumn tableName=\"t\" oldColumnName=\"no\" newColumnName=\"b\" columnDataType=\"int\"/><sql>create table u (a int)</sql>";
+    let check = |then: &str| {
+        format!(
+            "<preConditions onFail=\"{then}\"><sqlCheck expectedResult=\"1\">select 1 from x</sqlCheck></preConditions>"
+        )
+    };
+    let run = |more: &str, before: &str| {
+        let log = xml(&(start.clone()
+            + &set("2", more, &format!("{before}{rename}"))
+            + &set("3", "", &table("v"))));
+        let folder = Folder::new(&[("log.xml", &log)]);
+        read(&folder, "log.xml", &MYSQL, &[]).map(|(c, notes)| {
+            let names: Vec<String> = c.tables().map(|(n, _)| n.clone()).collect();
+            (names.join(" "), notes.len())
+        })
+    };
+    assert_eq!(run("failOnError=\"false\"", ""), Ok(("t v".into(), 0)));
+    assert_eq!(run("", &check("MARK_RAN")), Ok(("t v".into(), 0)));
+    assert!(run("", &check("HALT")).is_err());
+    assert!(run("", "").is_err());
+}
+
+#[test]
+fn an_index_can_be_asked_for_by_its_columns() {
+    let when = |id: &str, columns: &str| {
+        let condition = format!("<indexExists tableName=\"t\" columnNames=\"{columns}\"/>");
+        set(
+            id,
+            "",
+            &format!(
+                "<preConditions onFail=\"MARK_RAN\">{condition}</preConditions>{}",
+                table(id)
+            ),
+        )
+    };
+    let start = "create table p (id int primary key);
+        create table t (id int primary key, a int, b int, r int, u int unique, constraint fk foreign key (r) references p (id));
+        create index i on t (a, b)";
+    let log = xml(&[
+        set("1", "", &format!("<sql>{start}</sql>")),
+        when("both", "a, b"),
+        when("no_1", "a"),
+        when("no_2", "b,a"),
+        when("key", "id"),
+        when("only", "u"),
+        when("foreign_1", "r"),
+    ]
+    .concat());
+    let files = [("log.xml", log.as_str())];
+    // Only MySQL makes an index for a foreign key.
+    assert_eq!(
+        tables(&files, &MYSQL, &[]),
+        ["both", "foreign_1", "key", "only", "p", "t"]
+    );
+    assert_eq!(
+        tables(&files, &POSTGRESQL, &[]),
+        ["both", "key", "only", "p", "t"]
+    );
+}
+
+#[test]
+fn an_index_on_a_column_that_is_not_there_names_its_line() {
+    let log = xml(&(set("1", "", &table("t"))
+        + &set(
+            "2",
+            "",
+            "<createIndex tableName=\"t\" indexName=\"i\"><column name=\"x\"/></createIndex>",
+        )));
+    assert_eq!(
+        error(&[("log.xml", &log)]),
+        "log.xml: line 4: column `t.x` is not known at this point"
+    );
 }

@@ -208,3 +208,43 @@ fn a_table_can_refer_to_itself_early() {
     let found = replay(&POSTGRESQL, &[sql]).unwrap();
     assert_eq!(found.table("t").unwrap().foreign_keys[0].references, ["id"]);
 }
+
+/// Dumps drop each table before they create it, whatever refers to it by then.
+#[test]
+fn keys_to_a_table_outlive_it_on_mysql() {
+    let sql = "create table p (id int primary key, r_id int, constraint fk foreign key (r_id) references r (id));
+        drop table if exists r;
+        create table r (id int primary key);
+        alter table p drop foreign key fk;";
+    assert!(replay(&MYSQL, &[sql]).is_ok());
+    let cascade = "create table r (id int primary key);
+        create table p (id int primary key, r_id int, constraint fk foreign key (r_id) references r (id));
+        drop table r cascade;
+        alter table p drop constraint fk;";
+    assert!(error(&POSTGRESQL, cascade).contains("`fk` is not known"));
+}
+
+#[test]
+fn an_index_needs_its_columns() {
+    let sql = |index: &str| {
+        format!("create table t (id int, a varchar(20));\ncreate index i on t {index};")
+    };
+    for index in [
+        "(lower(a), id)",
+        "(id desc)",
+        "using gin (a gin_trgm_ops)",
+        "((id + 1))",
+        "(a collate \"C\")",
+        "(id) include (a)",
+    ] {
+        assert!(replay(&POSTGRESQL, &[&sql(index)]).is_ok(), "{index}");
+    }
+    assert!(replay(&MYSQL, &[&sql("(a(5), id)")]).is_ok());
+    assert!(replay(&MYSQL, &[&sql("((lower(a)))")]).is_ok());
+    for (rules, index) in [(&MYSQL, "(b(5))"), (&POSTGRESQL, "using btree (id, b)")] {
+        assert_eq!(
+            error(rules, &sql(index)),
+            "line 2: column `t.b` is not known at this point"
+        );
+    }
+}

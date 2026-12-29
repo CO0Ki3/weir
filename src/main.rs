@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use weir::chunk::terminated;
+use weir::liquibase::{History, follow};
 use weir::plan::Statement;
 use weir::replay::Replay;
 use weir::rules::{MYSQL, Rules};
@@ -277,19 +278,23 @@ fn read(path: &str) -> Result<String, String> {
 /// A schema as a dump. A folder holds the migrations that lead to it, and so does a
 /// changelog of Liquibase.
 fn schema(path: &str, rules: &'static Rules, contexts: &[String]) -> Result<String, String> {
+    let mut history = History::default();
+    let schema = schema_after(path, rules, contexts, &mut history);
+    // They can also be the reason for a mistake.
+    history.notes().iter().for_each(|n| eprintln!("{n}"));
+    schema
+}
+
+fn schema_after(
+    path: &str,
+    rules: &'static Rules,
+    contexts: &[String],
+    history: &mut History,
+) -> Result<String, String> {
     if changelog::is_changelog(Path::new(path)) {
         let mut replay = Replay::new(rules)?;
-        let mut assumed = vec![];
-        for set in changelog::read(Path::new(path), rules, contexts)? {
-            if !set.starts(rules, &replay, &mut assumed)? {
-                continue;
-            }
-            for change in &set.changes {
-                let (file, sql) = set.sql(change, rules, &replay)?;
-                replay.read(&sql).map_err(|e| format!("{file}: {e}"))?;
-            }
-        }
-        assumed.iter().for_each(|a| eprintln!("{a}"));
+        let sets = changelog::read(Path::new(path), rules, contexts)?;
+        follow(&sets, rules, &mut replay, history)?;
         return Ok(replay.script());
     }
     if !Path::new(path).is_dir() {
@@ -438,22 +443,36 @@ fn migration_files(path: &Path, found: &mut Vec<PathBuf>) -> Result<(), String> 
 }
 
 fn migrate(args: Args) -> Result<ExitCode, String> {
+    let mut history = History::default();
+    let done = migrate_after(args, &mut history);
+    history.notes().iter().for_each(|n| eprintln!("{n}"));
+    done
+}
+
+fn migrate_after(args: Args, history: &mut History) -> Result<ExitCode, String> {
     let rules = args.database.unwrap_or(&MYSQL);
     let path = args
         .schema
         .clone()
         .ok_or(format!("--schema is required\n{USAGE}"))?;
-    let dump = schema(&path, rules, &args.contexts)?;
+    let dump = schema_after(&path, rules, &args.contexts, history)?;
     let catalog = Catalog::read(&dump, rules).map_err(|e| format!("{path}: {e}"))?;
     let ignores = ignores(&args, &catalog)?;
     let mut migrations = Migrations::from(&dump, catalog, &ignores)?;
     // Change sets that ran before, from the changelog that the schema comes from.
-    let logs = [Some(&path), args.known.as_ref()].into_iter().flatten();
-    let logs = logs.filter(|p| changelog::is_changelog(Path::new(p)));
     let mut ran = BTreeMap::new();
-    for log in logs {
-        let sets = changelog::read(Path::new(log), rules, &args.contexts)?;
+    let is_log = |p: &&String| changelog::is_changelog(Path::new(p));
+    if let Some(log) = Some(&path).filter(is_log) {
+        // Some of its change sets can still wait for their preconditions.
+        let mut sets = changelog::read(Path::new(log), rules, &args.contexts)?;
+        sets.retain(|s| history.has(&s.key));
         ran.extend(sets.into_iter().map(|s| (s.key.clone(), s.content())));
+    }
+    if let Some(log) = args.known.as_ref().filter(is_log) {
+        for set in changelog::read(Path::new(log), rules, &args.contexts)? {
+            history.add(&set.key);
+            ran.insert(set.key.clone(), set.content());
+        }
     }
     let known = args.known.as_ref();
     if let Some(path) = known.filter(|p| !changelog::is_changelog(Path::new(p))) {
@@ -479,7 +498,6 @@ fn migrate(args: Args) -> Result<ExitCode, String> {
             found.extend(new.map_err(|e| format!("{name}: {e}"))?);
             continue;
         }
-        let mut assumed = vec![];
         for set in changelog::read(file, rules, &args.contexts)? {
             let before = ran.get(&set.key);
             let same = before.is_some_and(|b| *b == set.content());
@@ -492,7 +510,7 @@ fn migrate(args: Args) -> Result<ExitCode, String> {
                 }
                 continue;
             }
-            if !set.starts(rules, &migrations, &mut assumed)? {
+            if !set.starts(rules, &migrations, history)? {
                 continue;
             }
             for change in &set.changes {
@@ -501,7 +519,6 @@ fn migrate(args: Args) -> Result<ExitCode, String> {
                 found.extend(new.map_err(|e| format!("{file}: {e}"))?);
             }
         }
-        assumed.iter().for_each(|a| eprintln!("{a}"));
     }
     let blocks =
         |d: &analyze::Diagnostic| d.severity == analyze::Severity::Warning && d.ignored.is_none();

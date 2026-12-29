@@ -166,6 +166,11 @@ const OTHERS: &[&str] = &[
     "INSTANCE",
 ];
 
+/// Whether a mistake says that the statement would fail, and not that it was not understood.
+pub fn is_conflict(error: &str) -> bool {
+    error.contains("is not known at this point") || error.contains("is there already")
+}
+
 impl Replay {
     pub fn new(rules: &'static Rules) -> Result<Replay, String> {
         if !rules.is_mysql() && !rules.is_postgres() {
@@ -557,7 +562,8 @@ impl Replay {
                 if self.temporary.contains(&name) && !self.has(&name) {
                     continue;
                 }
-                if !self.has(&name) && !maybe {
+                let there = self.has(&name);
+                if !there && !maybe {
                     return Some(Err(format!("table `{name}` is not known at this point")));
                 }
                 self.tables
@@ -567,9 +573,12 @@ impl Replay {
                     tables.contains(&i.table)
                         || i.table != name && self.views.iter().any(|v| v.0 == i.table)
                 });
-                // CASCADE of PostgreSQL. Elsewhere such keys prevent the DROP.
-                for table in &mut self.tables {
-                    table.items.retain(|i| i.target.as_ref() != Some(&name));
+                // CASCADE of PostgreSQL. In MySQL such keys prevent the DROP, or stay if
+                // they are not checked, as in a dump, which drops tables before it has them.
+                if there && self.rules.engine == Engine::PostgreSql {
+                    for table in &mut self.tables {
+                        table.items.retain(|i| i.target.as_ref() != Some(&name));
+                    }
                 }
             }
             return Some(Ok(()));
@@ -768,6 +777,7 @@ impl Replay {
             if !self.has(&table) && !self.views.iter().any(|v| v.0 == table) {
                 return Err(format!("table `{table}` is not known at this point"));
             }
+            self.has_all(&table, words.left)?;
             let children: Vec<String> = self
                 .tables
                 .iter()
@@ -787,6 +797,7 @@ impl Replay {
             return Ok(());
         }
         let name = name.ok_or("an index needs a name")?;
+        self.has_all(&table, words.left)?;
         if self
             .table(&table)?
             .items
@@ -1374,6 +1385,33 @@ impl Replay {
     fn has_index(&self, home: &str, name: &str) -> bool {
         let same = |i: &Index| i.name == name && schema_part(&i.table) == home;
         self.used.contains(name) && self.indexes.iter().any(same)
+    }
+
+    /// Whether the table has the columns of an index.
+    fn has_all(&self, table: &str, index: &[Token]) -> Result<(), String> {
+        let Some(own) = self.tables.iter().find(|t| t.name == table) else {
+            return Ok(());
+        };
+        let has = |c: &String| {
+            let mut items = own.items.iter();
+            items.any(|i| i.kind == Kind::Column && i.name == *c)
+        };
+        // `lower(name)` is a function, but on MySQL `name(20)` is a part of a column.
+        let open = index.iter().position(|t| *t == Token::LParen);
+        let left = &index[open.unwrap_or(index.len())..];
+        let group = Words { left }.group();
+        let parts = group.map_or(vec![], |g| g.parts()).into_iter();
+        let columns: Vec<String> = parts
+            .filter_map(|mut p| {
+                let name = p.name()?;
+                let call = p.left.first() == Some(&Token::LParen);
+                (!call || !self.rules.is_postgres()).then_some(name)
+            })
+            .collect();
+        match columns.iter().find(|c| !has(c)) {
+            Some(c) => Err(format!("column `{table}.{c}` is not known at this point")),
+            None => Ok(()),
+        }
     }
 
     fn add_index(&mut self, index: Index) {
@@ -2376,6 +2414,25 @@ impl Known for Replay {
                 .indexes
                 .iter()
                 .any(|i| of(&i.table) && i.name.eq_ignore_ascii_case(name))
+    }
+
+    fn has_index_on(&self, table: &str, columns: &[String]) -> bool {
+        let on = |text: &[Token]| {
+            let own = columns_of(text);
+            own.len() == columns.len()
+                && own
+                    .iter()
+                    .zip(columns)
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        };
+        let tables = self.tables.iter().filter(|t| goes_by(&t.name, table));
+        let mut items = tables.flat_map(|t| &t.items);
+        let keys = [Kind::Primary, Kind::Unique, Kind::Index];
+        items.any(|i| keys.contains(&i.kind) && on(&i.text))
+            || self
+                .indexes
+                .iter()
+                .any(|i| goes_by(&i.table, table) && on(&i.text))
     }
 
     fn primary_key(&self, table: &str) -> Option<String> {

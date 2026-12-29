@@ -1909,6 +1909,16 @@ impl Known for Migrations<'_> {
         }
     }
 
+    fn has_index_on(&self, table: &str, columns: &[String]) -> bool {
+        let on = |i: &Index| {
+            let names = i.parts.iter().map(|p| p.column.as_str());
+            i.parts.len() == columns.len()
+                && names.zip(columns).all(|(a, b)| a.eq_ignore_ascii_case(b))
+        };
+        self.called(table)
+            .any(|t| t.indexes.iter().chain(&t.invisible).any(on))
+    }
+
     fn primary_key(&self, table: &str) -> Option<String> {
         let key = self.called(table).find_map(|t| t.primary());
         key.map(|i| i.name.clone())

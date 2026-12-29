@@ -3,9 +3,11 @@
 //! and the default. Each statement stands on the line of its change, so that problems
 //! point to the changelog.
 
-use crate::changelog::{ChangeSet, Element, is_for, is_no, is_yes};
+use crate::changelog::{ChangeSet, Element, Key, is_for, is_no, is_yes, known_path};
 use crate::chunk::{split_statements, terminated};
+use crate::replay::{Replay, is_conflict};
 use crate::rules::{Engine, Rules};
+use std::collections::BTreeSet;
 
 /// What a precondition can ask about the schema so far.
 pub trait Known {
@@ -14,15 +16,98 @@ pub trait Known {
     fn has_column(&self, table: &str, column: &str) -> bool;
     /// Whether there is an index, a key or a constraint of this name.
     fn has_key(&self, table: Option<&str>, name: &str) -> bool;
+    /// Whether an index or a key has exactly these columns, in this order.
+    fn has_index_on(&self, table: &str, columns: &[String]) -> bool;
     /// The name of the primary key, if the table has one.
     fn primary_key(&self, table: &str) -> Option<String>;
     fn foreign_keys(&self, table: &str) -> Vec<String>;
+}
+
+/// What ran so far, and what had to be assumed on the way.
+#[derive(Default)]
+pub struct History {
+    ran: BTreeSet<Key>,
+    /// Places and what was assumed there.
+    pub assumed: Vec<(String, &'static str)>,
+    /// Whether the last change set started only because of what was assumed.
+    unsure: bool,
+}
+
+/// Follows a changelog, so that `replay` has the schema after it.
+pub fn follow(
+    sets: &[ChangeSet],
+    rules: &'static Rules,
+    replay: &mut Replay,
+    history: &mut History,
+) -> Result<(), String> {
+    for set in sets {
+        if !set.starts(rules, replay, history)? {
+            continue;
+        }
+        for (i, change) in set.changes.iter().enumerate() {
+            let done = set.sql(change, rules, replay).and_then(|(file, sql)| {
+                let done = replay.read(&sql);
+                done.map_err(|e| format!("{file}: {e}"))
+            });
+            let Err(e) = done else {
+                continue;
+            };
+            let conflict = is_conflict(&e);
+            if conflict && set.can_fail {
+                break;
+            }
+            // What cannot be done was not meant to be, so the condition was not met.
+            if conflict && i == 0 && history.unsure && set.can_be_left_out() {
+                history.assumed.pop();
+                break;
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+impl History {
+    /// Names are the same in capital letters, and for paths the class path makes no
+    /// difference.
+    fn plain((id, author, file): &Key) -> Key {
+        let file = known_path(file, false, "");
+        (id.to_lowercase(), author.to_lowercase(), file)
+    }
+
+    pub fn has(&self, key: &Key) -> bool {
+        self.ran.contains(&History::plain(key))
+    }
+
+    pub fn add(&mut self, key: &Key) {
+        self.ran.insert(History::plain(key));
+    }
+
+    /// A line for each assumption, with the first place of it.
+    pub fn notes(&self) -> Vec<String> {
+        let mut found: Vec<(&str, &str, usize)> = vec![];
+        for (place, what) in &self.assumed {
+            match found.iter_mut().find(|(_, w, _)| w == what) {
+                Some((_, _, count)) => *count += 1,
+                None => found.push((place, what, 1)),
+            }
+        }
+        let more = |count: usize| match count {
+            1 => String::new(),
+            n => format!(" (and {} more)", n - 1),
+        };
+        let lines = found.into_iter();
+        lines
+            .map(|(place, what, count)| format!("{place}{}: {what}", more(count)))
+            .collect()
+    }
 }
 
 struct Writer<'a> {
     rules: &'static Rules,
     set: &'a ChangeSet,
     known: &'a dyn Known,
+    history: Option<&'a History>,
     /// Statements with their line.
     out: Vec<(u64, String)>,
     /// The file that they come from, if it is not that of the change set.
@@ -41,36 +126,69 @@ impl ChangeSet {
             rules,
             set: self,
             known,
+            history: None,
             out: vec![],
             file: None,
         }
     }
 
-    /// Whether the preconditions let it run. `assumed` gets those that only a server
-    /// could answer and that count as met.
+    /// Whether the preconditions let it run, given what ran before. What only a server
+    /// could answer counts as met.
     pub fn starts(
         &self,
         rules: &'static Rules,
         known: &dyn Known,
-        assumed: &mut Vec<String>,
+        history: &mut History,
+    ) -> Result<bool, String> {
+        history.unsure = false;
+        let starts = self.preconditions_hold(rules, known, history)?;
+        if starts {
+            history.add(&self.key);
+            for change in self.changes.iter().filter(|c| c.name == "customChange") {
+                let place = format!("{}: line {}", self.file, change.line);
+                let what = "a change in Java, taken to leave tables and indexes as they are";
+                history.assumed.push((place, what));
+            }
+        }
+        Ok(starts)
+    }
+
+    /// Whether the ones behind it run if its preconditions do not hold.
+    fn can_be_left_out(&self) -> bool {
+        let then = self.preconditions.as_ref().and_then(|p| p.get("onFail"));
+        then.is_some_and(|t| ["MARK_RAN", "CONTINUE"].contains(&t.to_uppercase().as_str()))
+    }
+
+    fn preconditions_hold(
+        &self,
+        rules: &'static Rules,
+        known: &dyn Known,
+        history: &mut History,
     ) -> Result<bool, String> {
         let Some(conditions) = &self.preconditions else {
             return Ok(true);
         };
-        match self.writer(rules, known).all_hold(conditions) {
+        let mut writer = self.writer(rules, known);
+        writer.history = Some(history);
+        let hold = writer.all_hold(conditions);
+        match hold {
             Some(true) => return Ok(true),
             None => {
-                assumed.push(format!(
-                    "{}: line {}: taken as met, since only a server can tell",
-                    self.file, conditions.line
-                ));
+                let place = format!("{}: line {}", self.file, conditions.line);
+                let what = "taken as met, since only a server can tell";
+                history.assumed.push((place, what));
+                history.unsure = true;
                 return Ok(true);
             }
             Some(false) => {}
         }
         let then = conditions.get("onFail").unwrap_or("HALT").to_uppercase();
         match then.as_str() {
-            "MARK_RAN" | "CONTINUE" => Ok(false),
+            "MARK_RAN" => {
+                history.add(&self.key);
+                Ok(false)
+            }
+            "CONTINUE" => Ok(false),
             "WARN" => Ok(true),
             _ => {
                 let why = "the preconditions do not hold, and that stops Liquibase";
@@ -247,13 +365,26 @@ impl Writer<'_> {
             "tableExists" => Some(self.known.has_table(get("tableName")?)),
             "viewExists" => Some(self.known.has_view(get("viewName")?)),
             "columnExists" => Some(self.known.has_column(get("tableName")?, get("columnName")?)),
-            "indexExists" => Some(self.known.has_key(get("tableName"), get("indexName")?)),
+            "indexExists" => match (get("indexName"), get("columnNames")) {
+                (Some(name), _) => Some(self.known.has_key(get("tableName"), name)),
+                (None, columns) => {
+                    let columns: Vec<String> = list(columns?).map(String::from).collect();
+                    Some(self.known.has_index_on(get("tableName")?, &columns))
+                }
+            },
             "foreignKeyConstraintExists" => Some(
                 self.known
                     .has_key(get("foreignKeyTableName"), get("foreignKeyName")?),
             ),
             "uniqueConstraintExists" => {
                 Some(self.known.has_key(get("tableName"), get("constraintName")?))
+            }
+            "changeSetExecuted" => {
+                let own = &self.set.key.2;
+                let text = |name: &str| get(name).unwrap_or_default().to_string();
+                let file = get("changeLogFile").unwrap_or(own).to_string();
+                let key = (text("id"), text("author"), file);
+                self.history.map(|h| h.has(&key))
             }
             "primaryKeyExists" => match (get("tableName"), get("primaryKeyName")) {
                 (Some(table), _) => Some(self.known.primary_key(table).is_some()),
@@ -283,10 +414,7 @@ impl Writer<'_> {
             .to_string()
         };
         // An empty text is a value, too.
-        let raw = |name: &str| {
-            let own = column.attributes.iter().find(|(n, _)| n == name);
-            own.map(|(_, v)| v.as_str())
-        };
+        let raw = |name: &str| column.raw(name);
         if let Some(value) = raw("defaultValueComputed") {
             // The others have no `ON UPDATE CURRENT_TIMESTAMP`.
             let own = value.to_uppercase().find(" ON UPDATE ");
@@ -342,6 +470,12 @@ impl Writer<'_> {
 
     fn change(&mut self, change: &Element) -> Done {
         let line = change.line;
+        // The tables of Liquibase itself are no part of the schema.
+        let own = ["databasechangelog", "databasechangeloglock"];
+        let table = change.get("tableName").unwrap_or_default().to_lowercase();
+        if own.contains(&table.as_str()) {
+            return Ok(());
+        }
         if change
             .get("dbms")
             .is_some_and(|d| !is_for(d, self.engine()))
@@ -728,8 +862,8 @@ impl Writer<'_> {
             "sql" => {
                 let inside = change.child("sql");
                 let from = inside.unwrap_or(change);
-                let (text, at) = match change.attributes.iter().find(|(n, _)| n == "sql") {
-                    Some((_, text)) => (text.as_str(), line),
+                let (text, at) = match change.raw("sql") {
+                    Some(text) => (text, line),
                     None => (from.text.as_str(), from.text_line),
                 };
                 self.script(text, at, change.get("endDelimiter"));
@@ -768,7 +902,8 @@ impl Writer<'_> {
             "insert" | "loadData" | "loadUpdateData" | "tagDatabase" | "empty" | "output"
             | "setTableRemarks" | "createSequence" | "dropSequence" | "alterSequence"
             | "renameSequence" | "dropProcedure" | "dropFunction" | "dropTrigger"
-            | "enableTrigger" | "disableTrigger" | "executeCommand" | "setViewRemarks" => Ok(()),
+            | "enableTrigger" | "disableTrigger" | "executeCommand" | "setViewRemarks"
+            | "customChange" => Ok(()),
             other => Err(format!(
                 "the change `{other}` is not known, so the schema after it is not either"
             )),
@@ -1160,10 +1295,7 @@ impl Writer<'_> {
             let about = ["dbms", "context", "contextFilter", "applyToRollback"];
             let edits = change.children.iter();
             for edit in edits.filter(|e| !about.contains(&e.name.as_str())) {
-                let raw = |name: &str| {
-                    let own = edit.attributes.iter().find(|(n, _)| n == name);
-                    own.map_or("", |(_, v)| v.as_str())
-                };
+                let raw = |name: &str| edit.raw(name).unwrap_or_default();
                 for (_, sql) in &mut self.out {
                     match edit.name.as_str() {
                         "append" => sql.push_str(raw("value")),

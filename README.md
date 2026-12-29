@@ -98,11 +98,15 @@ the change. This also shows what a change set does besides its purpose: on MySQL
 - `migration` leaves out the change sets of the changelog given with `--schema`. If that is
   a dump, give the old changelog with `--known`.
 - `--contexts test,dev` chooses change sets. Without it all of them run, as in Liquibase.
-- Preconditions ask the schema so far. Those that only a server can answer, such as
-  `sqlCheck`, count as met, and Weir says so.
-- `customChange`, a `regExpReplace` in `modifySql`, and a filter in Java for `includeAll`
-  stop Weir with their place. There is no filter by
-  label.
+- Preconditions ask the schema so far, and `changeSetExecuted` the changelog. Those that
+  only a server can answer, such as `sqlCheck`, count as met, unless the change is
+  impossible then. Weir says where it assumed that.
+- A `customChange` in Java is taken to leave tables and indexes as they are, which Weir
+  says as well. If one of them does more, take a dump.
+- In a project with several modules, included files are also looked for in
+  `src/main/resources` of the others.
+- A `regExpReplace` in `modifySql` and a filter in Java for `includeAll` stop Weir with
+  their place. There is no filter by label.
 
 SQL Server and Oracle need a dump as the schema, and `migration` takes a changelog for
 them as well.

@@ -3,6 +3,21 @@
 use crate::chunk::spell;
 use sqlparser::tokenizer::Token;
 
+/// Where the lines of a text start, so that the line of a place is found without
+/// counting from the first one each time.
+pub struct Lines(Vec<usize>);
+
+impl Lines {
+    pub fn new(text: &str) -> Lines {
+        Lines(text.match_indices('\n').map(|(at, _)| at + 1).collect())
+    }
+
+    /// The first line is 1.
+    pub fn of(&self, at: usize) -> u32 {
+        self.0.partition_point(|start| *start <= at) as u32 + 1
+    }
+}
+
 /// The words and signs of a statement, one after another.
 #[derive(Clone)]
 pub struct Words<'a> {

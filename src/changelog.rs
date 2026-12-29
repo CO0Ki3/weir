@@ -4,8 +4,10 @@
 //! the SQL that it writes, which `scripts/fuzz_liquibase.py` compares with this.
 
 use crate::rules::{Engine, Rules};
+use crate::words::Lines;
 use roxmltree::{Document, ParsingOptions};
 use saphyr_parser::{Event, Parser, ScalarStyle};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -22,15 +24,23 @@ pub struct Element {
 }
 
 impl Element {
+    /// An attribute as it is written, even if it is empty. Capital letters in its name make
+    /// no difference.
+    pub fn raw(&self, name: &str) -> Option<&str> {
+        let mut all = self.attributes.iter();
+        all.find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
     /// An attribute, which can also be an element that holds only text.
     pub fn get(&self, name: &str) -> Option<&str> {
-        let own = self.attributes.iter().find(|(n, _)| n == name);
+        let own = self.raw(name);
         let inside = || {
-            let child = self.children.iter().find(|c| c.name == name)?;
+            let mut children = self.children.iter();
+            let child = children.find(|c| c.name.eq_ignore_ascii_case(name))?;
             (child.attributes.is_empty() && child.children.is_empty()).then_some(&child.text)
         };
-        own.map(|(_, v)| v.as_str())
-            .or_else(|| inside().map(|t| t.trim()))
+        own.or_else(|| inside().map(|t| t.trim()))
             .filter(|v| !v.is_empty())
     }
 
@@ -90,8 +100,8 @@ fn read_xml(text: &str) -> Result<Element, String> {
         ..ParsingOptions::default()
     };
     let document = Document::parse_with_options(text, options).map_err(|e| e.to_string())?;
-    fn convert(node: roxmltree::Node) -> Element {
-        let line = |at: usize| u64::from(node.document().text_pos_at(at).row);
+    fn convert(node: roxmltree::Node, lines: &Lines) -> Element {
+        let line = |at: usize| u64::from(lines.of(at));
         let texts = node.children().filter(|c| c.is_text());
         let first = texts.clone().next().map(|t| t.range().start);
         // As written behind `<`, without a prefix such as `ext:`
@@ -108,7 +118,7 @@ fn read_xml(text: &str) -> Result<Element, String> {
             children: node
                 .children()
                 .filter(|c| c.is_element())
-                .map(convert)
+                .map(|c| convert(c, lines))
                 .collect(),
             text: {
                 // A comment in between takes lines, too.
@@ -128,7 +138,8 @@ fn read_xml(text: &str) -> Result<Element, String> {
             text_line: line(first.unwrap_or(node.range().start)),
         }
     }
-    Ok(convert(document.root_element()))
+    let lines = Lines::new(document.input_text());
+    Ok(convert(document.root_element(), &lines))
 }
 
 /// A value of YAML with its line.
@@ -276,17 +287,22 @@ fn element(name: String, value: Value) -> Element {
     found
 }
 
+/// The id, the author, and the file of a change set.
+pub type Key = (String, String, String);
+
 /// A change set that runs, with its changes in order.
 #[derive(Debug, Clone)]
 pub struct ChangeSet {
     pub file: String,
     pub line: u64,
-    /// What Liquibase knows it by: the id, the author, and the file.
-    pub key: (String, String, String),
+    /// What Liquibase knows it by.
+    pub key: Key,
     pub changes: Vec<Element>,
     /// `runAlways`, and `runOnChange`
     pub always: bool,
     pub on_change: bool,
+    /// `failOnError="false"`: the ones behind it run even if it fails.
+    pub can_fail: bool,
     pub modify: Vec<Element>,
     pub preconditions: Option<Element>,
     /// `runOrder` moves it to the start or the end.
@@ -329,6 +345,8 @@ struct Reader<'a> {
     properties: Vec<Property>,
     sets: Vec<ChangeSet>,
     open: Vec<PathBuf>,
+    /// The resources of the other modules, once a file needs them.
+    modules: OnceCell<Vec<PathBuf>>,
 }
 
 fn extension(path: &Path) -> String {
@@ -374,6 +392,7 @@ pub fn read(
         properties: vec![],
         sets: vec![],
         open: vec![],
+        modules: OnceCell::new(),
     };
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     reader.file(path, &name)?;
@@ -493,8 +512,8 @@ impl Reader<'_> {
             });
         };
         if let Some(name) = entry.get("name") {
-            let value = entry.attributes.iter().find(|(n, _)| n == "value");
-            add(name, value.map_or("", |(_, v)| v.as_str()));
+            let value = entry.raw("value");
+            add(name, value.unwrap_or_default());
         } else if let Some(file) = entry.get("file") {
             let found = self.find(file, entry.is("relativeToChangelogFile"), path);
             let text = read_text(&found?)?;
@@ -535,14 +554,38 @@ impl Reader<'_> {
             };
             around.push(up.join(file));
         }
+        let folders = around.len();
         around.push(own.join(file));
-        let found = around.into_iter().find(|p| p.exists());
-        found.ok_or(format!(
-            "`{file}` is not there, nor in a folder around the changelog"
-        ))
+        if let Some(found) = around.iter().find(|p| p.exists()) {
+            return Ok(found.clone());
+        }
+        let resources = self.modules.get_or_init(|| {
+            let ups: Vec<PathBuf> = around[..folders]
+                .iter()
+                .map(|p| p.ancestors().nth(Path::new(file).components().count()))
+                .map(|p| p.unwrap_or(Path::new("")).to_path_buf())
+                .collect();
+            other_modules(&root, &ups)
+        });
+        let mut found = resources.iter().map(|r| r.join(file));
+        let mut found = found.by_ref().filter(|p| p.exists());
+        match (found.next(), found.next()) {
+            (Some(one), None) => Ok(one),
+            (Some(one), Some(two)) => Err(format!(
+                "`{file}` is in two modules: {} and {}",
+                one.display(),
+                two.display()
+            )),
+            _ => Err(format!(
+                "`{file}` is not there, nor in a folder around the changelog"
+            )),
+        }
     }
 
     fn include_all(&mut self, path: &Path, known: &str, entry: &Element) -> Result<(), String> {
+        if !self.runs(entry) {
+            return Ok(());
+        }
         let folder = entry.get("path").ok_or("includeAll without a path")?;
         if entry
             .get("filter")
@@ -557,9 +600,6 @@ impl Reader<'_> {
             Err(_) if entry.get("errorIfMissingOrEmpty").is_some_and(is_no) => return Ok(()),
             Err(e) => return Err(e),
         };
-        if !self.runs(entry) {
-            return Ok(());
-        }
         let mut files = vec![];
         list(&found, &mut files).map_err(|e| format!("{}: {e}", found.display()))?;
         let kinds = ["xml", "yaml", "yml", "json", "sql"];
@@ -611,9 +651,15 @@ impl Reader<'_> {
             "changes",
         ];
         let (always, on_change) = (entry.is("runAlways"), entry.is("runOnChange"));
+        let can_fail = entry.get("failOnError").is_some_and(is_no);
         let (line, mut changes) = (entry.line, vec![]);
         let (mut modify, mut preconditions) = (vec![], None);
         // YAML can have `rollback` and `modifySql` among the changes.
+        let order = match entry.raw("runOrder") {
+            Some(o) if o.eq_ignore_ascii_case("first") => 0,
+            Some(o) if o.eq_ignore_ascii_case("last") => 2,
+            _ => 1,
+        };
         let children = entry.children.into_iter();
         let children = children.flat_map(|c| match c.name.as_str() {
             "changes" => c.children,
@@ -627,11 +673,6 @@ impl Reader<'_> {
                 _ => changes.push(child),
             }
         }
-        let order = match entry.attributes.iter().find(|(n, _)| n == "runOrder") {
-            Some((_, o)) if o.eq_ignore_ascii_case("first") => 0,
-            Some((_, o)) if o.eq_ignore_ascii_case("last") => 2,
-            _ => 1,
-        };
         for change in &mut changes {
             let views = change.name == "createView" && change.get("path").is_some();
             if change.name != "sqlFile" && !views {
@@ -654,6 +695,7 @@ impl Reader<'_> {
             changes,
             always,
             on_change,
+            can_fail,
             modify,
             preconditions,
             order,
@@ -804,8 +846,71 @@ impl Reader<'_> {
     }
 }
 
+/// The folders `src/main/resources` of a project with several modules, which are one class
+/// path when it runs. `root` is a folder in one of them, and `ups` are the ways to it and
+/// the folders around it.
+fn other_modules(root: &Path, ups: &[PathBuf]) -> Vec<PathBuf> {
+    let is_project = |folder: &Path| {
+        let files = [
+            ".git",
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+            "settings.gradle",
+            "settings.gradle.kts",
+        ];
+        files.iter().any(|f| folder.join(f).exists())
+    };
+    let own = root
+        .ancestors()
+        .position(|p| p.ends_with("src/main/resources"));
+    let Some(module) = own.map(|i| i + 3) else {
+        return vec![];
+    };
+    let around = |i: usize| ups.get(i).filter(|p| is_project(p)).is_some();
+    let mut top = module;
+    while !ups.get(top).is_some_and(|p| p.join(".git").exists()) && around(top + 1) {
+        top += 1;
+    }
+    // Only the resources can be there, as `git archive` leaves them.
+    if top == module && !around(module) {
+        top += 1;
+    }
+    fn walk(folder: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+        let resources = folder.join("src/main/resources");
+        if resources.is_dir() {
+            found.push(resources);
+        }
+        // The current folder has no name here.
+        let named = match folder == Path::new("") {
+            true => Path::new("."),
+            false => folder,
+        };
+        let inside = std::fs::read_dir(named).into_iter().flatten().flatten();
+        let mut inside: Vec<PathBuf> = inside.map(|e| e.path()).collect();
+        inside.sort();
+        for path in inside {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let other = ["src", "target", "build", "out", "node_modules"];
+            if depth > 0
+                && !name.starts_with('.')
+                && !other.contains(&name.as_ref())
+                && path.is_dir()
+                && !path.is_symlink()
+            {
+                walk(&path, depth - 1, found);
+            }
+        }
+    }
+    let mut found = vec![];
+    if let Some(top) = ups.get(top) {
+        walk(top, 5, &mut found);
+    }
+    found
+}
+
 /// Splits a path in the way of Liquibase: without a class path and `..`.
-fn known_path(file: &str, relative: bool, from: &str) -> String {
+pub fn known_path(file: &str, relative: bool, from: &str) -> String {
     let file = plain_path(file);
     let whole = match (relative, from.rsplit_once('/')) {
         (true, Some((folder, _))) => format!("{folder}/{file}"),
