@@ -185,7 +185,8 @@ with several statements holds until its end.
 What `DO` blocks, prepared statements and procedures do inside is checked on MySQL,
 MariaDB and PostgreSQL, on the line of the block or the call. If that is not clear, the
 report says `unclear-script`. The same problem of three or more statements in one file is
-written once, with the lines of the others. `--json` has all of them.
+written once, with the lines of the others. `--json` has all of them, and `--github`
+writes commands that show them on the lines of a pull request.
 
 ## Collecting queries
 
@@ -299,7 +300,15 @@ For PostgreSQL, `scripts/example-app.sh` shows the same steps.
 In place of a log, `before-log` and `after-log` also take a `.sql` file, such as the
 output of `weir mybatis`. An empty log fails the check, since nothing would look worse.
 
-New migrations are checked as well, from the same logs.
+New migrations are checked as well, from the same logs. To see their problems on the
+lines of the pull request, name the folder or the changelog of your migrations:
+
+```yaml
+    migrations: db/migration  # or src/main/resources/db/changelog.xml
+```
+
+What the base commit has is left out. This needs no permission, and works for the
+databases whose migrations Weir can read from files.
 
 The report goes to the job summary and to one comment that later pushes update.
 The comment needs `pull-requests: write` and is skipped for forks. It contains

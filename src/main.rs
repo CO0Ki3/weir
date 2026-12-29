@@ -25,7 +25,7 @@ usage: weir check --schema <schema.sql> [--config <weir.toml>] [--json] <query.s
        weir diff --before <schema.sql> --after <schema.sql> [--json|--mermaid] [query.sql]...
        weir diff --before <schema.sql> --after <schema.sql>
                  --before-queries <query.sql> --after-queries <query.sql> [--strict] [--config <weir.toml>] [--json|--mermaid]
-       weir migration --schema <schema.sql> [--known <sql or changelog>] [--strict] [--config <weir.toml>] [--json] <migration.sql or folder>...
+       weir migration --schema <schema.sql> [--known <sql, folder or changelog>] [--strict] [--config <weir.toml>] [--json|--github] <migration.sql or folder>...
        weir indexes --schema <schema.sql> [--json] [query.sql]...
        weir collect [--migrations] <log>...
        weir mybatis [--bare] <mapper.xml or folder>...
@@ -44,7 +44,8 @@ change sets. Without it, all of them run.
 migration tells which statements block a table, given the schema before them. It
 exits with 1 for those only with --strict. A folder is read in the order of its
 file names. Statements in the file given with --known have run before, and so have the
-change sets of a changelog given with --known or --schema.
+files of a folder and the change sets of a changelog given with --known or --schema.
+With --github it writes commands that show problems on the lines of a pull request.
 
 indexes lists those that another index makes unnecessary, unless one of the queries
 would get slower without it.
@@ -112,6 +113,8 @@ struct Args {
     contexts: Vec<String>,
     migrations: bool,
     json: bool,
+    /// Problems as commands of GitHub Actions.
+    github: bool,
     mermaid: bool,
     files: Vec<String>,
 }
@@ -145,6 +148,7 @@ fn run() -> Result<ExitCode, String> {
             ("collect", "--migrations") => parsed.migrations = true,
             ("mybatis", "--bare") => parsed.bare = true,
             ("check" | "diff" | "indexes" | "migration", "--json") => parsed.json = true,
+            ("migration", "--github") => parsed.github = true,
             ("diff" | "map", "--mermaid") => parsed.mermaid = true,
             (_, "--database") => {
                 let name = value()?;
@@ -482,16 +486,39 @@ fn migrate_after(args: Args, history: &mut History) -> Result<ExitCode, String> 
             ran.insert(set.key.clone(), set.content());
         }
     }
-    let known = args.known.as_ref();
+    // Files that ran before, from the folder of the old version.
+    let mut old: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for folder in [Some(&path), args.known.as_ref()].into_iter().flatten() {
+        let folder = Path::new(folder);
+        let mut inside = vec![];
+        if folder.is_dir() {
+            migration_files(folder, &mut inside)?;
+        }
+        for file in inside {
+            let text = read(&file.display().to_string())?;
+            let name = file.strip_prefix(folder).unwrap_or(&file).to_path_buf();
+            old.insert(name, text);
+        }
+    }
+    let known = args.known.as_ref().filter(|p| !Path::new(p).is_dir());
     if let Some(path) = known.filter(|p| !changelog::is_changelog(Path::new(p))) {
         migrations
             .know(&read(path)?)
             .map_err(|e| format!("{path}: {e}"))?;
     }
     let mut files = vec![];
+    let mut ran_files: BTreeMap<PathBuf, String> = BTreeMap::new();
     for file in &args.files {
         let before = files.len();
         migration_files(Path::new(file), &mut files)?;
+        let folder = Path::new(file);
+        for file in files[before..].iter().filter(|_| folder.is_dir()) {
+            if let Ok(name) = file.strip_prefix(folder)
+                && let Some(text) = old.get(name)
+            {
+                ran_files.insert(file.clone(), text.clone());
+            }
+        }
         if files.len() == before {
             return Err(format!(
                 "{file}: there are no .sql files in it, and a changelog has to be given itself"
@@ -511,6 +538,14 @@ fn migrate_after(args: Args, history: &mut History) -> Result<ExitCode, String> 
     let mut found = vec![];
     for file in &files {
         let name = file.display().to_string();
+        if let Some(text) = ran_files.get(file) {
+            if *text == read(&name)? {
+                continue;
+            }
+            // Only what the new version adds is left.
+            let known = migrations.know(text);
+            known.map_err(|e| format!("{name}: {e}"))?;
+        }
         if !changelog::is_changelog(file) {
             let new = migrations.read(&read(&name)?, &name);
             found.extend(new.map_err(|e| format!("{name}: {e}"))?);
@@ -549,6 +584,10 @@ fn migrate_after(args: Args, history: &mut History) -> Result<ExitCode, String> 
         print_json(&found)?;
         return Ok(code);
     }
+    if args.github {
+        print_for_github(&found);
+        return Ok(code);
+    }
     print_findings(&found);
     match count {
         1 => println!("1 statement gets in the way of others"),
@@ -557,8 +596,8 @@ fn migrate_after(args: Args, history: &mut History) -> Result<ExitCode, String> 
     Ok(code)
 }
 
-/// The same problem of many statements in one file is written once.
-fn print_findings(found: &[Finding]) {
+/// Statements of one file with the same problem and advice.
+fn alike(found: &[Finding]) -> Vec<Vec<&Finding>> {
     // Without the names of tables
     let kind = |f: &Finding| {
         let problems = f.problems.iter().map(|d| {
@@ -575,7 +614,50 @@ fn print_findings(found: &[Finding]) {
             None => groups.push((own, vec![f])),
         }
     }
-    for (_, same) in groups {
+    groups.into_iter().map(|(_, same)| same).collect()
+}
+
+/// GitHub shows these on the lines of a pull request, but only ten of each kind.
+fn print_for_github(found: &[Finding]) {
+    let safe = |text: &str| {
+        let text = text.replace('%', "%25").replace('\r', "%0D");
+        text.replace('\n', "%0A")
+    };
+    let mut lines = vec![];
+    for same in alike(found) {
+        let (first, rest) = (same[0], &same[1..]);
+        for d in first.problems.iter().filter(|d| d.ignored.is_none()) {
+            let warns = d.severity == analyze::Severity::Warning;
+            let mut text = d.message.clone();
+            for note in &d.notes {
+                text.push_str(&format!("\n- {note}"));
+            }
+            for (table, lines) in by_table(rest) {
+                let word = if lines.contains(',') { "lines" } else { "line" };
+                text.push_str(&format!("\n- the same for {table} on {word} {lines}"));
+            }
+            let file = first.loc.file.trim_start_matches("./");
+            let file = safe(file).replace(':', "%3A").replace(',', "%2C");
+            let kind = if warns { "warning" } else { "notice" };
+            lines.push((
+                !warns,
+                format!(
+                    "::{kind} file={file},line={}::{}: {}",
+                    first.loc.line,
+                    d.code,
+                    safe(&text)
+                ),
+            ));
+        }
+    }
+    // The first ones are shown.
+    lines.sort_by_key(|(quiet, _)| *quiet);
+    lines.iter().for_each(|(_, line)| println!("{line}"));
+}
+
+/// The same problem of many statements in one file is written once.
+fn print_findings(found: &[Finding]) {
+    for same in alike(found) {
         // Two are easier to read on their own.
         let (shown, rest) = same.split_at(if same.len() > 2 { 1 } else { same.len() });
         for f in shown {

@@ -16,6 +16,9 @@ inputs:
   after-log:
     description: The same of the tests on the pull request
     required: true
+  migrations:
+    description: Folder or changelog of your migrations in the repository, to show problems on their lines in the pull request
+    default: ""
   config:
     description: File with the problems to ignore. By default weir.toml, if there is one
     default: ""
@@ -40,6 +43,8 @@ runs:
         AFTER_SCHEMA: ${{ inputs.after-schema }}
         BEFORE_LOG: ${{ inputs.before-log }}
         AFTER_LOG: ${{ inputs.after-log }}
+        MIGRATIONS: ${{ inputs.migrations }}
+        BASE: ${{ github.event.pull_request.base.sha }}
         CONFIG: ${{ inputs.config }}
         STRICT: ${{ inputs.strict }}
         COMMENT: ${{ inputs.comment }}

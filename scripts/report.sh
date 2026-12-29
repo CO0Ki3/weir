@@ -46,6 +46,21 @@ case "$DATABASE $BEFORE_LOG $AFTER_LOG" in
     fi
     ;;
 esac
+# The files in the repository have lines that GitHub can mark. Those of the base commit
+# have run already. This only adds to the report, so a mistake here is no reason to fail.
+if [ -n "${MIGRATIONS:-}" ] && [ -n "${BASE:-}" ]; then
+  marked=(--database "$DATABASE" --github --schema "$BEFORE_SCHEMA")
+  if [ -n "${CONFIG:-}" ]; then marked+=(--config "$CONFIG"); fi
+  if { git cat-file -e "$BASE^{commit}" 2> /dev/null || git fetch --quiet --depth 1 origin "$BASE"; } &&
+    mkdir "$work/base" && git archive "$BASE" | tar -x -C "$work/base"; then
+    # There can be no migrations before the first one.
+    if [ -e "$work/base/$MIGRATIONS" ]; then marked+=(--known "$work/base/$MIGRATIONS"); fi
+    "$WEIR" migration "${marked[@]}" "$MIGRATIONS" ||
+      echo "::warning::could not read $MIGRATIONS, so no lines are marked"
+  else
+    echo "::warning::could not get the base commit, so no lines are marked"
+  fi
+fi
 "$WEIR" diff "${args[@]}" --mermaid > "$work/diagram" 2> /dev/null || true
 
 marker="<!-- weir -->"
