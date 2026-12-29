@@ -842,3 +842,49 @@ fn the_first_option_of_formatted_sql_counts() {
         ["log.sql:5"]
     );
 }
+
+#[test]
+fn a_comment_does_not_move_lines() {
+    let start = set(
+        "1",
+        "",
+        "<createTable tableName=\"t\"><column name=\"a\" type=\"varchar(20)\"/></createTable>",
+    );
+    let change = format!("<sql><!-- one\n two\n three -->\nselect 1;\n{LONGER}</sql>");
+    let more = xml(&(start.clone() + &set("2", "", &change)));
+    let (places, _) = new_problems(&[("log.xml", &xml(&start))], &[("log.xml", &more)], &[]);
+    assert_eq!(places, ["log.xml:8"]);
+}
+
+#[test]
+fn a_folder_of_changelogs_is_refused() {
+    let folder = Folder::new(&[
+        ("db/log.xml", &xml(&set("1", "", &table("t")))),
+        ("s.sql", "create table t (id int);"),
+    ]);
+    let done = Command::new(env!("CARGO_BIN_EXE_weir"))
+        .args(["migration", "--schema", "s.sql", "db"])
+        .current_dir(&folder.0)
+        .output()
+        .unwrap();
+    let said = String::from_utf8(done.stderr).unwrap();
+    assert!(
+        said.contains("a changelog has to be given itself"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_foreign_key_can_cascade_in_two_ways() {
+    let key = |more: &str| {
+        let change = format!(
+            "<addForeignKeyConstraint baseTableName=\"t\" baseColumnNames=\"a\" constraintName=\"f\" referencedTableName=\"p\" referencedColumnNames=\"id\" {more}/>"
+        );
+        let folder = Folder::new(&[("log.xml", &xml(&set("1", "", &change)))]);
+        let sets = changelog::read(&folder.0.join("log.xml"), &MYSQL, &[]).unwrap();
+        let known = Replay::new(&MYSQL).unwrap();
+        sets[0].sql(&sets[0].changes[0], &MYSQL, &known).unwrap().1
+    };
+    assert_eq!(key("deleteCascade=\"true\""), key("onDelete=\"CASCADE\""));
+    assert!(!key("").contains("CASCADE"));
+}
