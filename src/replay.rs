@@ -8,6 +8,7 @@ use crate::chunk::{Chunk, spell, split_definitions, without_routines};
 use crate::rules::{Engine, Rules};
 use crate::words::{Words, is, is_name};
 use sqlparser::tokenizer::{Token, Word};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -68,6 +69,8 @@ pub struct Replay {
     after: Vec<String>,
     /// Temporary tables, which are gone in the end.
     temporary: Vec<String>,
+    /// Every name that an index or a constraint has had, to know quickly that one is free.
+    used: HashSet<String>,
     /// The schema or database that names without one belong to.
     current: Option<String>,
     /// Whether the constraints read now belong to one CREATE TABLE.
@@ -178,6 +181,7 @@ impl Replay {
             before: vec![],
             after: vec![],
             temporary: vec![],
+            used: HashSet::new(),
             current: None,
             creating: false,
         })
@@ -334,10 +338,11 @@ impl Replay {
         if words.eat("ALTER") {
             if words.eat("INDEX") {
                 words.eat("IF EXISTS");
-                let old = words.name().ok_or("no name")?;
+                let (schema, old) = words.path().ok_or("no name")?;
                 if words.eat("RENAME TO") {
                     let new = words.name().ok_or("no name")?;
-                    self.rename_index(&old, &new);
+                    let home = self.home(schema, &old);
+                    self.rename_index(&home, &old, &new);
                 }
                 return Ok(());
             }
@@ -525,7 +530,7 @@ impl Replay {
             .collect();
         for index in indexes {
             let name = self.index_name(&name, &index.text);
-            self.indexes.push(Index {
+            self.add_index(Index {
                 name,
                 table: self.tables.last().expect("just added").name.clone(),
                 ..index
@@ -575,7 +580,7 @@ impl Replay {
             words.eat("CONCURRENTLY");
             let maybe = words.eat("IF EXISTS");
             for mut part in words.parts() {
-                let name = part.name()?;
+                let (schema, name) = part.path()?;
                 if part.eat("ON") {
                     let table = self.known(&mut part)?;
                     if let Err(e) = self.drop_item(
@@ -588,7 +593,9 @@ impl Replay {
                     continue;
                 }
                 let before = self.indexes.len();
-                self.indexes.retain(|i| i.name != name);
+                let home = self.home(schema, &name);
+                self.indexes
+                    .retain(|i| i.name != name || schema_part(&i.table) != home);
                 if self.indexes.len() == before && !maybe {
                     return Some(Err(format!("index `{name}` is not known at this point")));
                 }
@@ -646,11 +653,35 @@ impl Replay {
         Ok(name)
     }
 
-    fn rename_index(&mut self, old: &str, new: &str) {
-        for index in self.indexes.iter_mut().filter(|i| i.name == old) {
-            index.name = new.to_string();
+    /// The schema of the index with this name, empty for the default one. Names of
+    /// indexes belong to a schema, like those of tables.
+    fn home(&self, schema: Option<String>, name: &str) -> String {
+        if let Some(schema) = schema {
+            return schema_part(&self.key((Some(schema), name.to_string()))).to_string();
         }
-        for item in self.tables.iter_mut().flat_map(|t| &mut t.items) {
+        let own = self.indexes.iter().filter(|i| i.name == name);
+        let keys = self.tables.iter().filter(|t| {
+            let is_key = |i: &Item| matches!(i.kind, Kind::Primary | Kind::Unique);
+            t.items.iter().any(|i| is_key(i) && i.name == name)
+        });
+        let homes = own.map(|i| &i.table).chain(keys.map(|t| &t.name));
+        let homes: Vec<&str> = homes.map(|t| schema_part(t)).collect();
+        let current = self.current.as_deref().unwrap_or_default();
+        let first = [current, ""].into_iter().find(|s| homes.contains(s));
+        let first = first.or(homes.first().copied());
+        first.unwrap_or_default().to_string()
+    }
+
+    fn rename_index(&mut self, home: &str, old: &str, new: &str) {
+        self.used.insert(new.to_string());
+        for index in &mut self.indexes {
+            if index.name == old && schema_part(&index.table) == home {
+                index.name = new.to_string();
+            }
+        }
+        let tables = self.tables.iter_mut();
+        let tables = tables.filter(|t| schema_part(&t.name) == home);
+        for item in tables.flat_map(|t| &mut t.items) {
             if matches!(item.kind, Kind::Primary | Kind::Unique) && item.name == old {
                 item.name = new.to_string();
             }
@@ -686,7 +717,7 @@ impl Replay {
         if self.rules.is_postgres() {
             if name
                 .as_ref()
-                .is_some_and(|n| self.indexes.iter().any(|i| i.name == *n))
+                .is_some_and(|n| self.has_index(schema_part(&table), n))
             {
                 return match maybe {
                     true => Ok(()),
@@ -708,7 +739,7 @@ impl Replay {
             for (i, table) in [table].into_iter().chain(children).enumerate() {
                 let given = name.clone().filter(|_| i == 0);
                 let name = given.unwrap_or_else(|| self.index_name(&table, words.left));
-                self.indexes.push(Index {
+                self.add_index(Index {
                     name,
                     table,
                     unique,
@@ -1057,7 +1088,9 @@ impl Replay {
         }
         if postgres && words.eat("USING INDEX") {
             let index = words.name().ok_or("no index")?;
-            let at = self.indexes.iter().position(|i| i.name == index);
+            let home = schema_part(table);
+            let same = |i: &Index| i.name == index && schema_part(&i.table) == home;
+            let at = self.indexes.iter().position(same);
             let index = self
                 .indexes
                 .remove(at.ok_or(format!("index `{index}` is not known at this point"))?);
@@ -1154,7 +1187,9 @@ impl Replay {
         }
         if item.name.is_empty() {
             item.name = match (postgres, item.kind) {
-                (true, Kind::Primary) => self.free_name(format!("{}_pkey", last_part(table))),
+                (true, Kind::Primary) => {
+                    self.free_name(table, format!("{}_pkey", last_part(table)))
+                }
                 (true, kind) => {
                     let mut columns = match kind {
                         Kind::Check => self.columns_in(table, &item.text),
@@ -1174,7 +1209,7 @@ impl Replay {
                         .chain(columns)
                         .chain([end.into()])
                         .collect();
-                    self.free_name(parts.join("_"))
+                    self.free_name(table, parts.join("_"))
                 }
                 (false, Kind::Foreign) => self.numbered(table, "ibfk_"),
                 (false, Kind::Check) => match self.rules.engine {
@@ -1218,7 +1253,9 @@ impl Replay {
                 .filter(of_key)
                 .for_each(|i| require(&mut i.text));
         }
+        let name = item.name.clone();
         items.push(item);
+        self.used.insert(name);
         Ok(())
     }
 
@@ -1279,19 +1316,31 @@ impl Replay {
     }
 
     /// PostgreSQL puts a number behind a name that is taken.
-    fn free_name(&self, name: String) -> String {
+    fn free_name(&self, table: &str, name: String) -> String {
+        let home = schema_part(table);
         let taken = |n: &String| {
-            self.indexes.iter().any(|i| i.name == *n)
-                || self
-                    .tables
-                    .iter()
-                    .flat_map(|t| &t.items)
-                    .any(|i| i.kind != Kind::Column && i.name == *n)
+            let has = |t: &Table| {
+                schema_part(&t.name) == home
+                    && t.items
+                        .iter()
+                        .any(|i| i.kind != Kind::Column && i.name == *n)
+            };
+            self.used.contains(n) && (self.has_index(home, n) || self.tables.iter().any(has))
         };
         let names = [name.clone()]
             .into_iter()
             .chain((1..).map(|n| format!("{name}{n}")));
         names.into_iter().find(|n| !taken(n)).expect("endless")
+    }
+
+    fn has_index(&self, home: &str, name: &str) -> bool {
+        let same = |i: &Index| i.name == name && schema_part(&i.table) == home;
+        self.used.contains(name) && self.indexes.iter().any(same)
+    }
+
+    fn add_index(&mut self, index: Index) {
+        self.used.insert(index.name.clone());
+        self.indexes.push(index);
     }
 
     fn index_name(&self, table: &str, tokens: &[Token]) -> String {
@@ -1300,7 +1349,7 @@ impl Replay {
             .chain(columns_of(tokens))
             .chain(["idx".into()])
             .collect();
-        self.free_name(parts.join("_"))
+        self.free_name(table, parts.join("_"))
     }
 
     /// Names such as `orders_ibfk_1`, one above the highest.
@@ -1611,9 +1660,10 @@ impl Replay {
                     .filter(|i| constraint || !matches!(i.kind, Kind::Foreign | Kind::Check))
                     .find(|i| i.name == old);
                 let item = item.ok_or(format!("`{old}` is not known at this point on `{name}`"))?;
-                item.name = new;
+                item.name = new.clone();
                 // It belongs to the user from now on.
                 item.implied = false;
+                self.used.insert(new);
                 return Ok(true);
             }
             let column = words.eat("COLUMN");
@@ -2030,7 +2080,7 @@ impl Replay {
                 };
                 if !self.indexes.iter().any(there) {
                     let name = self.index_name(&child, &index.text);
-                    self.indexes.push(Index {
+                    self.add_index(Index {
                         name,
                         table: child.clone(),
                         ..index
@@ -2347,6 +2397,11 @@ fn is_constraint(words: &Words) -> bool {
     ];
     let mut words = words.clone();
     starts.iter().any(|s| words.eat(s))
+}
+
+/// The schema in front of the name of a table, or nothing for the default one.
+fn schema_part(name: &str) -> &str {
+    name.rsplit_once('.').map_or("", |(schema, _)| schema)
 }
 
 /// The name of a table without its schema.

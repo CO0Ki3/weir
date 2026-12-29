@@ -123,6 +123,16 @@ impl<'a> Migrations<'a> {
         rules: &'static Rules,
         ignores: &'a Ignores,
     ) -> Result<Migrations<'a>, String> {
+        Migrations::from(dump, Catalog::read(dump, rules)?, ignores)
+    }
+
+    /// Like `new`, with the dump as it was read.
+    pub fn from(
+        dump: &str,
+        schema: Catalog,
+        ignores: &'a Ignores,
+    ) -> Result<Migrations<'a>, String> {
+        let rules = schema.rules;
         if !rules.is_mysql() && !rules.is_postgres() {
             return Err(format!(
                 "migrations of {} are not supported yet",
@@ -130,7 +140,7 @@ impl<'a> Migrations<'a> {
             ));
         }
         Ok(Migrations {
-            schema: Catalog::read(dump, rules)?,
+            schema,
             ignores,
             fresh: BTreeSet::new(),
             checks_keys: true,
@@ -260,8 +270,8 @@ impl<'a> Migrations<'a> {
         if words.eat("DROP INDEX") {
             words.eat("CONCURRENTLY");
             words.eat("IF EXISTS");
-            if let Some(name) = words.name() {
-                self.drop_index(&name);
+            if let Some((schema, name)) = words.path() {
+                self.drop_index(schema.as_deref(), &name);
             }
             return vec![];
         }
@@ -365,7 +375,9 @@ impl<'a> Migrations<'a> {
                 return vec![];
             }
             let table = match index {
-                true => words.name().and_then(|n| self.table_of_index(&n)),
+                true => words
+                    .path()
+                    .and_then(|(s, n)| self.table_of_index(s.as_deref(), &n)),
                 false => self.table_name(&mut words),
             };
             let why = "REINDEX without CONCURRENTLY";
@@ -451,15 +463,22 @@ impl<'a> Migrations<'a> {
         }]
     }
 
-    fn table_of_index(&self, index: &str) -> Option<String> {
+    /// The table with this index. Without a schema, that of the default one comes first.
+    fn table_of_index(&self, schema: Option<&str>, index: &str) -> Option<String> {
         let has = |t: &Table| t.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(index));
-        let mut tables = self.schema.tables().filter(|(_, t)| has(t));
-        tables.next().map(|(name, _)| name.clone())
+        let tables = || self.schema.tables().filter(|(_, t)| has(t));
+        let default = |t: &Table| matches!(t.schema.as_deref(), None | Some("public"));
+        let own = tables().find(|(_, t)| match schema {
+            Some(_) => t.schema.as_deref() == schema,
+            None => default(t),
+        });
+        let found = own.or_else(|| tables().next());
+        found.map(|(name, _)| name.clone())
     }
 
-    fn drop_index(&mut self, index: &str) {
+    fn drop_index(&mut self, schema: Option<&str>, index: &str) {
         if let Some(table) = self
-            .table_of_index(index)
+            .table_of_index(schema, index)
             .and_then(|t| self.schema.table_mut(&t))
         {
             table
@@ -508,9 +527,12 @@ impl<'a> Migrations<'a> {
             return vec![];
         };
         if maybe
-            && name
-                .as_ref()
-                .is_some_and(|n| self.table_of_index(n).is_some())
+            && name.as_ref().is_some_and(|n| {
+                let schema = self.schema.table(&table).and_then(|t| t.schema.as_deref());
+                let found = self.table_of_index(schema, n);
+                let found = found.and_then(|t| self.schema.table(&t));
+                found.is_some_and(|t| t.schema.as_deref() == schema)
+            })
         {
             return vec![];
         }

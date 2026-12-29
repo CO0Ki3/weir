@@ -193,3 +193,29 @@ fn other_schemas_change_nothing() {
         }
     }
 }
+
+/// As PostgreSQL 17 did with the same statements.
+#[test]
+fn names_of_indexes_belong_to_a_schema() {
+    let sql = "create table sales.items (id int primary key, sku text unique); create table stock.items (id int primary key, sku text unique);
+        create index by_sku on sales.items (sku); create index by_sku on stock.items (sku, id);
+        create index on sales.items (id); create index on stock.items (id);
+        drop index stock.by_sku; alter index sales.items_id_idx rename to other;";
+    let mut replay = Replay::new(&POSTGRESQL).unwrap();
+    replay.read(sql).unwrap();
+    let catalog = Catalog::read(&replay.script(), &POSTGRESQL).unwrap();
+    let names = |table: &str| {
+        let indexes = &catalog.table(table).unwrap().indexes;
+        let mut names: Vec<&str> = indexes.iter().map(|i| i.name.as_str()).collect();
+        names.sort();
+        names.join(" ")
+    };
+    assert_eq!(
+        names("sales.items"),
+        "by_sku items_pkey items_sku_key other"
+    );
+    assert_eq!(
+        names("stock.items"),
+        "items_id_idx items_pkey items_sku_key"
+    );
+}

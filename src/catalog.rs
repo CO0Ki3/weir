@@ -232,6 +232,8 @@ pub struct View {
 pub struct Catalog {
     pub rules: &'static Rules,
     tables: BTreeMap<String, Table>,
+    /// For names that several schemas use, or did, those schemas.
+    shared: BTreeMap<String, BTreeSet<String>>,
     /// Functions of the schema that aggregate, and those that return sets.
     pub aggregates: BTreeSet<String>,
     pub set_returning: BTreeSet<String>,
@@ -279,6 +281,7 @@ impl Catalog {
         Catalog {
             rules,
             tables: BTreeMap::new(),
+            shared: BTreeMap::new(),
             aggregates: BTreeSet::new(),
             set_returning: BTreeSet::new(),
             defaulting: BTreeSet::new(),
@@ -306,7 +309,13 @@ impl Catalog {
     pub fn place(&mut self, name: &str, table: Table) -> bool {
         let full = |t: &Table| format!("{}.{name}", t.schema.as_deref().unwrap_or_default());
         let default = self.is_default(table.schema.as_deref());
-        let key = match self.tables.get(name) {
+        let known = self.tables.get(name);
+        if known.is_some() || self.shared.contains_key(name) {
+            let schemas = self.shared.entry(name.to_string()).or_default();
+            schemas.extend(known.and_then(|t| t.schema.clone()));
+            schemas.extend(table.schema.clone());
+        }
+        let key = match known {
             Some(old) if old.schema == table.schema || old.schema.is_none() && default => {
                 return false;
             }
@@ -329,12 +338,10 @@ impl Catalog {
 
     /// The schemas of the tables with this name, if they need them to be told apart.
     pub fn schemas_with(&self, name: &str) -> Vec<&str> {
-        let tables = self.tables.iter().filter_map(|(key, table)| {
-            let schema = table.schema.as_deref()?;
-            let rest = key.strip_prefix(schema)?.strip_prefix('.')?;
-            (rest == name).then_some(schema)
-        });
-        tables.collect()
+        // Hardly any name is shared, so most lookups end here.
+        let schemas = self.shared.get(name).into_iter().flatten();
+        let there = |s: &&String| self.tables.contains_key(&format!("{s}.{name}"));
+        schemas.filter(there).map(|s| s.as_str()).collect()
     }
 
     /// The key of the table that a name means. A schema that is not in the dump does
@@ -348,8 +355,8 @@ impl Catalog {
         }
         let table = self.tables.get(name)?;
         let same = schema.is_none() || table.schema.as_deref() == schema;
-        let other = self.schemas_with(name).is_empty() || table.schema.is_none();
-        (same || other).then(|| name.to_string())
+        let other = || table.schema.is_none() || self.schemas_with(name).is_empty();
+        (same || other()).then(|| name.to_string())
     }
 
     /// Lets foreign keys name their tables like everything else.
@@ -387,6 +394,8 @@ impl Catalog {
         let Some(schema) = schema.filter(|s| !self.is_default(Some(s))) else {
             return;
         };
+        let schemas = self.shared.entry(name.to_string()).or_default();
+        schemas.insert(schema.clone());
         let full = format!("{schema}.{name}");
         let table = self.tables.remove(name).expect("just found");
         self.tables.insert(full.clone(), table);

@@ -394,9 +394,10 @@ fn migrate(args: Args) -> Result<ExitCode, String> {
         .schema
         .clone()
         .ok_or(format!("--schema is required\n{USAGE}"))?;
-    let catalog = load(args.schema.clone(), "--schema", rules)?;
+    let dump = schema(&path, rules)?;
+    let catalog = Catalog::read(&dump, rules).map_err(|e| format!("{path}: {e}"))?;
     let ignores = ignores(&args, &catalog)?;
-    let mut migrations = Migrations::new(&schema(&path, rules)?, rules, &ignores)?;
+    let mut migrations = Migrations::from(&dump, catalog, &ignores)?;
     if let Some(path) = &args.known {
         migrations
             .know(&read(path)?)
@@ -591,10 +592,25 @@ fn one_line(sql: &str) -> String {
     }
 }
 
+/// Does the same for both sides of a comparison at once.
+fn both<T: Send>(first: impl FnOnce() -> T + Send, second: impl FnOnce() -> T) -> (T, T) {
+    std::thread::scope(|scope| {
+        let builder = std::thread::Builder::new().stack_size(STACK);
+        let first = builder
+            .spawn_scoped(scope, first)
+            .expect("a thread can start");
+        let second = second();
+        (first.join().expect("already reported"), second)
+    })
+}
+
 fn compare(args: Args) -> Result<ExitCode, String> {
     let rules = args.database.unwrap_or(&MYSQL);
-    let mut before = load(args.before.clone(), "--before", rules)?;
-    let mut after = load(args.after.clone(), "--after", rules)?;
+    let (before, after) = both(
+        || load(args.before.clone(), "--before", rules),
+        || load(args.after.clone(), "--after", rules),
+    );
+    let (mut before, mut after) = (before?, after?);
     before.align(&mut after);
     let ignores = ignores(&args, &after)?;
     let mut suggester = Suggester::new(&after);
@@ -609,12 +625,13 @@ fn compare(args: Args) -> Result<ExitCode, String> {
         }
     };
     let (old, new) = match separate {
-        Some((old, new)) => (lower(old, &before)?, lower(new, &after)?),
-        None => (
-            lower_all(&args.files, &before)?,
-            lower_all(&args.files, &after)?,
+        Some((old, new)) => both(|| lower(old, &before), || lower(new, &after)),
+        None => both(
+            || lower_all(&args.files, &before),
+            || lower_all(&args.files, &after),
         ),
     };
+    let (old, new) = (old?, new?);
     let known = diff::Queries::new(&old);
     let mut queries = vec![];
     let mut added = vec![];
