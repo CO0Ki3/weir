@@ -26,7 +26,7 @@ jobs:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
           - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
     defaults:
       run:
@@ -43,16 +43,16 @@ jobs:
       # One of the crates has a little assembly.
       - if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -qy musl-tools
-      # A Mac with Apple silicon runs programs for Intel only with Rosetta.
-      - if: matrix.target != 'x86_64-apple-darwin'
-        run: cargo test --no-fail-fast --target ${{ matrix.target }}
+      - run: cargo test --no-fail-fast --target ${{ matrix.target }}
       - run: scripts/package.sh ${{ matrix.target }} dist
-      - if: matrix.target != 'x86_64-apple-darwin'
-        run: |
-          tar -xzf dist/weir-${{ matrix.target }}.tar.gz -C "$RUNNER_TEMP"
+      # Not in $RUNNER_TEMP, which tar cannot open on Windows.
+      - run: |
+          mkdir unpacked
+          tar -xzf dist/weir-${{ matrix.target }}.tar.gz -C unpacked
+          weir="$PWD/unpacked/weir-${{ matrix.target }}/weir"
+          "$weir" --version
           cd examples/mysql/limit-blocked-by-sort
-          "$RUNNER_TEMP/weir-${{ matrix.target }}/weir" --version
-          "$RUNNER_TEMP/weir-${{ matrix.target }}/weir" check --schema schema.sql query.sql | diff --strip-trailing-cr - expected.txt
+          "$weir" check --schema schema.sql query.sql | diff --strip-trailing-cr - expected.txt
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
