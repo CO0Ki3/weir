@@ -30,6 +30,7 @@ usage: weir check --schema <schema.sql> [--config <weir.toml>] [--json] <query.s
        weir collect [--migrations] <log>...
        weir mybatis [--bare] <mapper.xml or folder>...
        weir map --schema <schema.sql> [--mermaid] [query.sql]...
+       weir --version
 
 Every command takes --database mysql (the default), mariadb, postgresql,
 sqlserver, sqlite or oracle.
@@ -125,6 +126,10 @@ fn run() -> Result<ExitCode, String> {
     let mut parsed = Args::default();
     if matches!(command.as_str(), "-h" | "--help") {
         println!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if matches!(command.as_str(), "-V" | "--version") {
+        println!("weir {}", env!("CARGO_PKG_VERSION"));
         return Ok(ExitCode::SUCCESS);
     }
     while let Some(arg) = args.next() {
