@@ -62,4 +62,4 @@ ignores the problem, and `suggestion` an index that would solve it.
 | `indexes` | A list with `table`, `index` and `covered_by` |
 | `migration` | A list with `loc`, `sql` and `problems` |
 
-There is no release yet, so the format can still change.
+The format can change until 1.0. [The changelog](../CHANGELOG.md) says when it does.

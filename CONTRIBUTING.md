@@ -55,3 +55,15 @@ and the query do not decide it, say less.
 
 To support another database, start with its entry in `rules.rs` and a fuzzer. See
 [the support plan](docs/support.md).
+
+## Releasing
+
+Between releases the version in `Cargo.toml` ends in `-dev`, and the action builds from
+source. For a release:
+
+1. In a pull request, remove `-dev`, write the section of the version in `CHANGELOG.md`,
+   and put the version in the examples of `README.md`.
+2. Tag the merged commit as `v<version>` and push the tag. A workflow builds the programs,
+   tests them on each system and makes a draft.
+3. Read the draft, try an archive, and publish it.
+4. Set the next version with `-dev`.

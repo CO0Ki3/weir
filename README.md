@@ -16,6 +16,26 @@ It reads the schema of a MySQL, MariaDB, PostgreSQL, SQL Server, SQLite or
 Oracle database and the statements sent to it and reports problems that follow
 from the shape of the query.
 
+## Installing
+
+[A release](https://github.com/CO0Ki3/weir/releases) has programs for Linux, macOS and
+Windows that need nothing else:
+
+```
+curl -fL https://github.com/CO0Ki3/weir/releases/latest/download/weir-aarch64-apple-darwin.tar.gz | tar -xz
+weir-aarch64-apple-darwin/weir --help
+```
+
+| System | Archive |
+|---|---|
+| Linux | `weir-x86_64-unknown-linux-musl`, or `weir-aarch64-unknown-linux-musl` on ARM |
+| macOS | `weir-aarch64-apple-darwin`, or `weir-x86_64-apple-darwin` on Intel |
+| Windows | `weir-x86_64-pc-windows-msvc` |
+
+`gh attestation verify <archive> --repo CO0Ki3/weir` shows that an archive was built from
+this repository. With Rust, `cargo install --locked --git https://github.com/CO0Ki3/weir --tag v0.1.0`
+builds the same version. In a pull request, use [the action](#running-on-pull-requests).
+
 ## Comparing two schemas
 
 ```
@@ -295,7 +315,7 @@ the pull request, then hand over the four files:
 For PostgreSQL, `scripts/example-app.sh` shows the same steps.
 
 ```yaml
-- uses: CO0Ki3/weir@master
+- uses: CO0Ki3/weir@v0.1.0
   with:
     database: mysql  # or mariadb, postgresql, sqlserver, sqlite, oracle
     before-schema: base.sql
@@ -303,6 +323,9 @@ For PostgreSQL, `scripts/example-app.sh` shows the same steps.
     before-log: base.log
     after-log: branch.log
 ```
+
+The action downloads the program of its release, and builds one with Rust where there is
+none, such as for `@master`.
 
 `weir.toml` in the root of the repository is read, or the file in the input `config`.
 
