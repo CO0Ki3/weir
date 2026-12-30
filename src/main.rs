@@ -64,6 +64,11 @@ to ignore. --config takes another file.
 diff exits with 1 if a query got worse, or with --strict if a new query has problems
 or an old one runs more often. Any error exits with 2.";
 
+/// That of musl makes threads wait for each other, which took `diff` four times as long.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Long chains of AND and OR nest deeply, so the work gets a roomy stack.
 const STACK: usize = 256 * 1024 * 1024;
 

@@ -23,15 +23,26 @@ while todo:
             linked.add(dep["pkg"])
             todo.append(dep["pkg"])
 
+
+
+def files(package):
+    # A crate can bring a library in C with a license of its own.
+    folder = pathlib.Path(package["manifest_path"]).parent
+    names = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE")
+    return [(f.relative_to(folder).as_posix(), f) for f in sorted(folder.rglob("*"))
+            if f.is_file() and f.name.upper().startswith(names)]
+
+
 print("Weir contains the following software.")
-for p in sorted((packages[i] for i in linked), key=lambda p: p["name"]):
-    folder = pathlib.Path(p["manifest_path"]).parent
-    files = sorted(f for f in folder.iterdir()
-                   if f.is_file() and f.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE")))
-    if not files:
-        sys.exit(f"{p['name']} has no license file")
+inside = sorted((packages[i] for i in linked), key=lambda p: p["name"])
+for p in inside:
     print(f"\n{'=' * 80}\n{p['name']} {p['version']} ({p['license']})\n{p['repository']}")
-    for f in files:
-        print(f"\n--- {f.name}\n\n{f.read_text(encoding='utf-8').strip()}")
+    for name, f in files(p):
+        print(f"\n--- {name}\n\n{f.read_text(encoding='utf-8').strip()}")
+    if not files(p):
+        same = [o["name"] for o in inside if p["repository"] and o["repository"] == p["repository"] and files(o)]
+        if not same:
+            sys.exit(f"{p['name']} has no license file")
+        print(f"\nThe license is that of {same[0]}, from the same repository.")
 
 print(f"\n{'=' * 80}\nThe standard library of Rust: see COPYRIGHT-library.html")
