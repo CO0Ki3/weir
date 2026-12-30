@@ -76,7 +76,8 @@ fn error(files: &[(&str, &str)]) -> String {
 fn error_in(files: &[(&str, &str)], file: &str) -> String {
     let folder = Folder::new(files);
     let error = read(&folder, file, &MYSQL, &[]).unwrap_err();
-    error.replace(&format!("{}/", folder.0.display()), "")
+    let folder = folder.0.display().to_string().replace('\\', "/");
+    error.replace(&format!("{folder}/"), "")
 }
 
 #[test]

@@ -45,7 +45,7 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -qy musl-tools
       # A Mac with Apple silicon runs programs for Intel only with Rosetta.
       - if: matrix.target != 'x86_64-apple-darwin'
-        run: cargo test --target ${{ matrix.target }}
+        run: cargo test --no-fail-fast --target ${{ matrix.target }}
       - run: scripts/package.sh ${{ matrix.target }} dist
       - if: matrix.target != 'x86_64-apple-darwin'
         run: |

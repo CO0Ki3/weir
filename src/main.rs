@@ -10,7 +10,7 @@ use weir::suggest::Suggester;
 use weir::{
     analyze, breaks,
     catalog::Catalog,
-    changelog,
+    changelog::{self, shown},
     collect::Collector,
     diff,
     ignore::Ignores,
@@ -201,7 +201,7 @@ fn xml_files(
     seen: &mut BTreeSet<PathBuf>,
     found: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    let error = |e: std::io::Error| format!("{}: {e}", path.display());
+    let error = |e: std::io::Error| format!("{}: {e}", shown(path));
     if !path.is_dir() {
         found.push(path.to_path_buf());
         return Ok(());
@@ -254,11 +254,11 @@ fn extract(args: Args) -> Result<ExitCode, String> {
         let mut paths = vec![];
         xml_files(Path::new(root), &mut BTreeSet::new(), &mut paths)?;
         for path in paths {
-            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", shown(&path)))?;
             let label = path.strip_prefix(root).unwrap_or(&path);
             sources.push(mybatis::Source {
-                label: label.display().to_string(),
-                path: path.display().to_string(),
+                label: shown(label),
+                path: shown(&path),
                 text: decoded(&bytes),
             });
         }
@@ -329,7 +329,7 @@ fn schema_after(
     }
     let mut replay = Replay::new(rules)?;
     for file in files {
-        let name = file.display().to_string();
+        let name = shown(&file);
         let done = replay.read(&read(&name)?);
         history.guess(&name, &mut replay);
         done.map_err(|e| format!("{name}: {e}"))?;
@@ -441,7 +441,7 @@ fn migration_files(path: &Path, found: &mut Vec<PathBuf>) -> Result<(), String> 
         found.push(path.to_path_buf());
         return Ok(());
     }
-    let entries = std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let entries = std::fs::read_dir(path).map_err(|e| format!("{}: {e}", shown(path)))?;
     let mut inside: Vec<PathBuf> = entries.filter_map(|e| Some(e.ok()?.path())).collect();
     inside.sort_by_key(|p| {
         let name = p.file_name().unwrap_or_default().to_string_lossy();
@@ -505,7 +505,7 @@ fn migrate_after(args: Args, history: &mut History) -> Result<ExitCode, String> 
             migration_files(folder, &mut inside)?;
         }
         for file in inside {
-            let text = read(&file.display().to_string())?;
+            let text = read(&shown(&file))?;
             let name = file.strip_prefix(folder).unwrap_or(&file).to_path_buf();
             old.insert(name, text);
         }
@@ -538,8 +538,8 @@ fn migrate_after(args: Args, history: &mut History) -> Result<ExitCode, String> 
     if rules.is_mysql() || rules.is_postgres() {
         let mut scripts = false;
         for file in &files {
-            scripts |= changelog::is_changelog(file)
-                || Migrations::has_scripts(&read(&file.display().to_string())?);
+            scripts |=
+                changelog::is_changelog(file) || Migrations::has_scripts(&read(&shown(file))?);
         }
         if scripts && let Err(e) = migrations.follow(&dump) {
             eprintln!("{path}: {e}, so what scripts do inside is not checked");
@@ -547,7 +547,7 @@ fn migrate_after(args: Args, history: &mut History) -> Result<ExitCode, String> 
     }
     let mut found = vec![];
     for file in &files {
-        let name = file.display().to_string();
+        let name = shown(file);
         if let Some(text) = ran_files.get(file) {
             if *text == read(&name)? {
                 continue;

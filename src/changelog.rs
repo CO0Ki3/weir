@@ -70,6 +70,16 @@ impl Element {
     }
 }
 
+/// A path in a message. GitHub and Liquibase write `/` on Windows, too.
+pub fn shown(path: &Path) -> String {
+    let path = path.display().to_string();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path
+    }
+}
+
 /// XML allows `1`, and YAML several words.
 pub fn is_yes(value: &str) -> bool {
     let yes = ["true", "yes", "on", "1", "y", "t"];
@@ -83,7 +93,7 @@ pub fn is_no(value: &str) -> bool {
 
 /// Reads a text that can start with a mark, or be in Latin-1.
 fn read_text(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", shown(path)))?;
     let text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(e) => e.into_bytes().into_iter().map(char::from).collect(),
@@ -403,7 +413,7 @@ pub fn read(
 impl Reader<'_> {
     /// `known` is the path that Liquibase knows the file by.
     fn file(&mut self, path: &Path, known: &str) -> Result<(), String> {
-        let name = path.display().to_string();
+        let name = shown(path);
         let fail = |e: String| format!("{name}: {e}");
         if self.open.iter().any(|p| p == path) {
             return Err(fail("it includes itself".into()));
@@ -573,8 +583,8 @@ impl Reader<'_> {
             (Some(one), None) => Ok(one),
             (Some(one), Some(two)) => Err(format!(
                 "`{file}` is in two modules: {} and {}",
-                one.display(),
-                two.display()
+                shown(&one),
+                shown(&two)
             )),
             _ => Err(format!(
                 "`{file}` is not there, nor in a folder around the changelog"
@@ -601,7 +611,7 @@ impl Reader<'_> {
             Err(e) => return Err(e),
         };
         let mut files = vec![];
-        list(&found, &mut files).map_err(|e| format!("{}: {e}", found.display()))?;
+        list(&found, &mut files).map_err(|e| format!("{}: {e}", shown(&found)))?;
         let kinds = ["xml", "yaml", "yml", "json", "sql"];
         files.retain(|f| kinds.contains(&extension(f).as_str()));
         if let Some(end) = entry.get("endsWithFilter") {
@@ -683,13 +693,13 @@ impl Reader<'_> {
             let text = read_text(&found)?;
             change.children.push(Element {
                 name: "sql".into(),
-                attributes: vec![("file".into(), found.display().to_string())],
+                attributes: vec![("file".into(), shown(&found))],
                 text: self.replaced(&text, path),
                 ..Element::default()
             });
         }
         self.sets.push(ChangeSet {
-            file: path.display().to_string(),
+            file: shown(path),
             line,
             key,
             changes,
