@@ -1,0 +1,85 @@
+# Builds the programs of a release. For a tag they go into a draft, which is published by
+# hand. For a pull request that changes how they are built, this only shows that it works.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/install.sh
+      - scripts/licenses.py
+      - scripts/package.sh
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain
+permissions:
+  contents: read
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The expected output of the tests has the line ends of the repository.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - if: github.ref_type == 'tag'
+        run: |
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+          grep -qx "## ${GITHUB_REF_NAME#v}" CHANGELOG.md
+      - run: rustup target add ${{ matrix.target }}
+      # One of the crates has a little assembly.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy musl-tools
+      # A Mac with Apple silicon runs programs for Intel only with Rosetta.
+      - if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo test --target ${{ matrix.target }}
+      - run: scripts/package.sh ${{ matrix.target }} dist
+      - if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          tar -xzf dist/weir-${{ matrix.target }}.tar.gz -C "$RUNNER_TEMP"
+          cd examples/mysql/limit-blocked-by-sort
+          "$RUNNER_TEMP/weir-${{ matrix.target }}/weir" --version
+          "$RUNNER_TEMP/weir-${{ matrix.target }}/weir" check --schema schema.sql query.sql | diff --strip-trailing-cr - expected.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      # Proves that the archives were built here from this commit.
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*.tar.gz
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The part of the changelog about this version.
+          awk -v version="${GITHUB_REF_NAME#v}" '/^## /{on = ($2 == version); next} on' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag -t "$GITHUB_REF_NAME" -F notes.md dist/*
