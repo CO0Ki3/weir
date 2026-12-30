@@ -35,7 +35,7 @@ runs:
   using: composite
   steps:
     - shell: bash
-      run: cargo build --release --quiet --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" --target-dir "$RUNNER_TEMP/weir"
+      run: bash "$GITHUB_ACTION_PATH/scripts/install.sh"
     - shell: bash
       env:
         DATABASE: ${{ inputs.database }}
